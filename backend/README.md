@@ -4,8 +4,8 @@ Backend Python locale e indipendente per JARVIS, basato su **FastAPI** e su un'a
 
 In questa fase il backend:
 - ascolta **esclusivamente** su `127.0.0.1:8000` (solo macchina locale);
-- verifica lo stato reale di Ollama e del modello configurato;
-- gestisce il primo ciclo conversazionale (risposta completa, non ancora streaming token-per-token);
+- verifica lo stato reale di Ollama, del modello configurato e dell'infrastruttura vocale (V2);
+- gestisce conversazioni con streaming reale NDJSON da Ollama (V1) e cancellazione lato server;
 - accetta già `conversation_id` e `history` con ruoli `system`, `user`, `assistant` senza ancora salvare nulla su SQLite;
 - non esegue comandi di sistema, non modifica file e non scrive prompt o risposte nei log.
 
@@ -91,4 +91,5 @@ Invoke-RestMethod http://127.0.0.1:8000/api/v1/providers/ollama/health
 - `GET /api/v1/health` — stato reale di backend, Ollama e modello configurato
 - `GET /api/v1/providers/ollama/health` — dettaglio specifico del provider Ollama e lista modelli installati
 - `POST /api/v1/chat` — risposta JSON completa (`conversation_id`, `message_id`, `role`, `reply`, `provider`, `model`, `duration_ms`, `streamed`)
-- `POST /api/v1/chat/stream` — endpoint compatibile con `HttpAdapter.stream()` del frontend esistente; in Fase 1 restituisce risposta completa `text/plain` con header `X-Jarvis-Streamed: false`
+- `POST /api/v1/chat/stream` — streaming reale NDJSON da Ollama (V1) inoltrato in `text/plain` con header `X-Jarvis-Streamed: true` e cancellazione lato server
+- `GET /api/v1/voice/health` — stato reale dell'infrastruttura vocale locale V2 (`disabled`, `unconfigured`, `degraded`, `ready`, `error`)

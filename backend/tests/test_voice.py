@@ -188,6 +188,11 @@ class _FakeSessionManager(VoiceSessionManager):
         self.closed = True
 
 
+def _make_settings(**overrides: object) -> Settings:
+    """Crea Settings isolati ignorando un eventuale backend/.env locale."""
+    return Settings(_env_file=None, **overrides)  # type: ignore[arg-type]
+
+
 def test_audio_buffer_duration_calculation() -> None:
     fmt = AudioFormat(sample_rate=16000, channels=1, sample_width_bytes=2)
     buf = AudioBuffer(data=b"\x00" * 32000, format=fmt)
@@ -201,19 +206,21 @@ def test_registry_is_isolated_and_supports_registration() -> None:
 
     assert "fake_stt" in r1.list_stt_providers()
     assert "fake_stt" not in r2.list_stt_providers()
-    assert isinstance(r1.create_stt("FAKE_STT", Settings()), _FakeSTT)
+    assert isinstance(r1.create_stt("FAKE_STT", _make_settings()), _FakeSTT)
     assert r1.list_tts_providers() == ["disabled"]
     assert r1.list_vad_providers() == ["disabled"]
 
 
-def test_registry_raises_on_missing_or_blank_provider() -> None:
+def test_registry_raises_on_missing_or_invalid_provider() -> None:
     registry = VoiceRegistry()
     with pytest.raises(VoiceProviderNotFoundError) as exc:
-        registry.create_stt("inesistente", Settings())
+        registry.create_stt("inesistente", _make_settings())
     assert exc.value.code == "voice_stt_provider_missing"
 
     with pytest.raises(ValueError):
         registry.register_tts("   ", lambda _s: _FakeTTS())
+    with pytest.raises(ValueError):
+        registry.register_stt("../bad", lambda _s: _FakeSTT())
 
 
 async def test_disabled_providers_never_simulate_operations() -> None:
@@ -253,7 +260,7 @@ async def test_disabled_providers_never_simulate_operations() -> None:
 
 
 def test_voice_config_valid_and_invalid() -> None:
-    defaults = Settings()
+    defaults = _make_settings()
     assert defaults.voice_enabled is False
     assert defaults.voice_stt_provider == "disabled"
     assert defaults.voice_tts_provider == "disabled"
@@ -264,7 +271,7 @@ def test_voice_config_valid_and_invalid() -> None:
     assert defaults.voice_sample_rate == 16000
     assert defaults.voice_channels == 1
 
-    custom = Settings(
+    custom = _make_settings(
         voice_enabled=True,
         voice_stt_provider=" Faster_Whisper ",
         voice_mode="continuous",
@@ -278,21 +285,21 @@ def test_voice_config_valid_and_invalid() -> None:
     assert custom.voice_language == "it-it"
 
     with pytest.raises(ValidationError):
-        Settings(voice_sample_rate=12345)
+        _make_settings(voice_sample_rate=12345)
     with pytest.raises(ValidationError):
-        Settings(voice_channels=3)
+        _make_settings(voice_channels=3)
     with pytest.raises(ValidationError):
-        Settings(voice_stt_provider="../bad")
+        _make_settings(voice_stt_provider="../bad")
     with pytest.raises(ValidationError):
-        Settings(voice_language="italiano_invalid")
+        _make_settings(voice_language="italiano_invalid")
     with pytest.raises(ValidationError):
-        Settings(voice_max_session_seconds=30, voice_max_audio_seconds=60)
+        _make_settings(voice_max_session_seconds=30, voice_max_audio_seconds=60)
     with pytest.raises(ValidationError):
-        Settings(voice_mode="invalid")  # type: ignore[arg-type]
+        _make_settings(voice_mode="invalid")
 
 
 def test_voice_health_endpoint_disabled_by_default() -> None:
-    app = create_app(settings=Settings(), provider=StubModelProvider())
+    app = create_app(settings=_make_settings(), provider=StubModelProvider())
     client = TestClient(app)
 
     response = client.get("/api/v1/voice/health")
@@ -313,8 +320,19 @@ def test_voice_health_endpoint_disabled_by_default() -> None:
     assert chat_response.status_code == 200
 
 
+async def test_voice_disabled_flag_overrides_injected_provider_availability() -> None:
+    stt = _FakeSTT()
+    service = VoiceService(settings=_make_settings(voice_enabled=False), stt_provider=stt)
+    health = await service.check_health()
+    assert health.enabled is False
+    assert health.status == "disabled"
+    assert health.capabilities == []
+    assert health.stt.available is False
+    assert health.stt.status == "disabled"
+
+
 def test_voice_health_enabled_with_placeholders_reports_unconfigured() -> None:
-    settings = Settings(voice_enabled=True)
+    settings = _make_settings(voice_enabled=True)
     app = create_app(settings=settings, provider=StubModelProvider())
     client = TestClient(app)
 
@@ -329,7 +347,7 @@ def test_voice_health_enabled_with_placeholders_reports_unconfigured() -> None:
 
 
 def test_voice_health_reports_missing_provider_without_crashing_startup() -> None:
-    settings = Settings(voice_enabled=True, voice_stt_provider="faster_whisper")
+    settings = _make_settings(voice_enabled=True, voice_stt_provider="faster_whisper")
     app = create_app(settings=settings, provider=StubModelProvider())
     client = TestClient(app)
 
@@ -345,15 +363,31 @@ def test_voice_health_reports_missing_provider_without_crashing_startup() -> Non
 
 
 def test_voice_health_supports_dependency_injection_and_degraded_state() -> None:
-    stt = _FakeSTT()
-    tts = _FakeTTS()
-    vad = _FakeVAD()
-    registry = build_default_voice_registry()
-    registry.register_stt("fake_stt", lambda _s: stt)
-    registry.register_tts("fake_tts", lambda _s: tts)
-    registry.register_vad("fake_vad", lambda _s: vad)
+    created_stt: list[_FakeSTT] = []
+    created_tts: list[_FakeTTS] = []
+    created_vad: list[_FakeVAD] = []
 
-    full_settings = Settings(
+    def _build_stt(_s: Settings) -> _FakeSTT:
+        instance = _FakeSTT()
+        created_stt.append(instance)
+        return instance
+
+    def _build_tts(_s: Settings) -> _FakeTTS:
+        instance = _FakeTTS()
+        created_tts.append(instance)
+        return instance
+
+    def _build_vad(_s: Settings) -> _FakeVAD:
+        instance = _FakeVAD()
+        created_vad.append(instance)
+        return instance
+
+    registry = build_default_voice_registry()
+    registry.register_stt("fake_stt", _build_stt)
+    registry.register_tts("fake_tts", _build_tts)
+    registry.register_vad("fake_vad", _build_vad)
+
+    full_settings = _make_settings(
         voice_enabled=True,
         voice_stt_provider="fake_stt",
         voice_tts_provider="fake_tts",
@@ -369,11 +403,11 @@ def test_voice_health_supports_dependency_injection_and_degraded_state() -> None
         assert body["status"] == "ready"
         assert set(body["capabilities"]) == {"stt", "tts", "vad", "push_to_talk", "continuous"}
     # Il shutdown FastAPI ha chiuso tutti i provider.
-    assert stt.closed is True
-    assert tts.closed is True
-    assert vad.closed is True
+    assert created_stt[0].closed is True
+    assert created_tts[0].closed is True
+    assert created_vad[0].closed is True
 
-    partial_settings = Settings(
+    partial_settings = _make_settings(
         voice_enabled=True,
         voice_stt_provider="fake_stt",
         voice_tts_provider="disabled",
@@ -389,6 +423,7 @@ def test_voice_health_supports_dependency_injection_and_degraded_state() -> None
         body = client.get("/api/v1/voice/health").json()
         assert body["status"] == "degraded"
         assert body["capabilities"] == ["stt"]
+    assert created_stt[1].closed is True
 
 
 async def test_voice_service_handles_init_health_errors_and_safe_aclose() -> None:
@@ -399,7 +434,7 @@ async def test_voice_service_handles_init_health_errors_and_safe_aclose() -> Non
 
     registry.register_stt("broken_stt", _broken_factory)
     service = VoiceService(
-        settings=Settings(voice_enabled=True, voice_stt_provider="broken_stt"),
+        settings=_make_settings(voice_enabled=True, voice_stt_provider="broken_stt"),
         registry=registry,
     )
     health = await service.check_health()
@@ -412,7 +447,7 @@ async def test_voice_service_handles_init_health_errors_and_safe_aclose() -> Non
     ok_vad = _FakeVAD()
     session_mgr = _FakeSessionManager()
     service2 = VoiceService(
-        settings=Settings(voice_enabled=True),
+        settings=_make_settings(voice_enabled=True),
         stt_provider=failing_stt,
         tts_provider=failing_tts,
         vad_provider=ok_vad,

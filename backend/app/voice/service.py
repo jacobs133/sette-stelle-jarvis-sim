@@ -196,10 +196,35 @@ class VoiceService:
     def _resolve_session_manager(self) -> VoiceSessionManager:
         try:
             return self._registry.create_session_manager("disabled", self._settings)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Fallback al session manager disabilitato per errore di inizializzazione",
+                extra={
+                    "event": "voice_session_init_error",
+                    "voice_component": "session_manager",
+                    "error_code": "voice_session_init_error",
+                },
+                exc_info=exc,
+            )
             return DisabledVoiceSessionManager()
 
     async def _inspect_component(self, component: VoiceComponent) -> VoiceComponentHealth:
+        if not self._settings.voice_enabled:
+            return VoiceComponentHealth(
+                kind=component.kind,
+                provider=component.name,
+                status="disabled",
+                configured=False,
+                initialized=False,
+                available=False,
+                capabilities=(),
+                message=(
+                    f"{component.kind.upper()} disabilitato dalla configurazione "
+                    "(JARVIS_VOICE_ENABLED=false)."
+                ),
+                error_code=None,
+            )
+
         init_error = self._init_errors.get(component.kind)
         if init_error is not None:
             return init_error

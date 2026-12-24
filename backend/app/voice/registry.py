@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import TypeVar
 
@@ -21,6 +22,7 @@ from app.voice.disabled import (
 )
 
 _T = TypeVar("_T")
+_PROVIDER_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 STTFactory = Callable[[Settings], SpeechToTextProvider]
 TTSFactory = Callable[[Settings], TextToSpeechProvider]
@@ -32,6 +34,10 @@ def _normalize_name(name: str) -> str:
     cleaned = name.strip().lower()
     if not cleaned:
         raise ValueError("Il nome del provider vocale non può essere vuoto.")
+    if not _PROVIDER_NAME_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            "Il nome del provider vocale accetta solo lettere minuscole, numeri, '-' e '_'."
+        )
     return cleaned
 
 

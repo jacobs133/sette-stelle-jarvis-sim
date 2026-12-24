@@ -131,7 +131,8 @@ class DisabledTextToSpeechProvider(TextToSpeechProvider):
                 "Streaming Text-to-Speech non ancora configurato: previsto nella fase V3.",
                 code="voice_tts_unconfigured",
             )
-            yield  # pragma: no cover
+            if False:  # pragma: no cover
+                yield
 
         return _empty_error()
 
