@@ -10,33 +10,115 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AgentiRouteImport } from './routes/agenti'
+import { Route as AttivitaRouteImport } from './routes/attivita'
+import { Route as ConversazioneRouteImport } from './routes/conversazione'
+import { Route as ImpostazioniRouteImport } from './routes/impostazioni'
+import { Route as MemoriaRouteImport } from './routes/memoria'
+import { Route as SistemaRouteImport } from './routes/sistema'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AgentiRoute = AgentiRouteImport.update({
+  id: '/agenti',
+  path: '/agenti',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AttivitaRoute = AttivitaRouteImport.update({
+  id: '/attivita',
+  path: '/attivita',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ConversazioneRoute = ConversazioneRouteImport.update({
+  id: '/conversazione',
+  path: '/conversazione',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ImpostazioniRoute = ImpostazioniRouteImport.update({
+  id: '/impostazioni',
+  path: '/impostazioni',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MemoriaRoute = MemoriaRouteImport.update({
+  id: '/memoria',
+  path: '/memoria',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SistemaRoute = SistemaRouteImport.update({
+  id: '/sistema',
+  path: '/sistema',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/agenti': typeof AgentiRoute
+  '/attivita': typeof AttivitaRoute
+  '/conversazione': typeof ConversazioneRoute
+  '/impostazioni': typeof ImpostazioniRoute
+  '/memoria': typeof MemoriaRoute
+  '/sistema': typeof SistemaRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/agenti': typeof AgentiRoute
+  '/attivita': typeof AttivitaRoute
+  '/conversazione': typeof ConversazioneRoute
+  '/impostazioni': typeof ImpostazioniRoute
+  '/memoria': typeof MemoriaRoute
+  '/sistema': typeof SistemaRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/agenti': typeof AgentiRoute
+  '/attivita': typeof AttivitaRoute
+  '/conversazione': typeof ConversazioneRoute
+  '/impostazioni': typeof ImpostazioniRoute
+  '/memoria': typeof MemoriaRoute
+  '/sistema': typeof SistemaRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/'
+  fullPaths:
+    | '/'
+    | '/agenti'
+    | '/attivita'
+    | '/conversazione'
+    | '/impostazioni'
+    | '/memoria'
+    | '/sistema'
   fileRoutesByTo: FileRoutesByTo
-  to: '/'
-  id: '__root__' | '/'
+  to:
+    | '/'
+    | '/agenti'
+    | '/attivita'
+    | '/conversazione'
+    | '/impostazioni'
+    | '/memoria'
+    | '/sistema'
+  id:
+    | '__root__'
+    | '/'
+    | '/agenti'
+    | '/attivita'
+    | '/conversazione'
+    | '/impostazioni'
+    | '/memoria'
+    | '/sistema'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AgentiRoute: typeof AgentiRoute
+  AttivitaRoute: typeof AttivitaRoute
+  ConversazioneRoute: typeof ConversazioneRoute
+  ImpostazioniRoute: typeof ImpostazioniRoute
+  MemoriaRoute: typeof MemoriaRoute
+  SistemaRoute: typeof SistemaRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -48,11 +130,59 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/agenti': {
+      id: '/agenti'
+      path: '/agenti'
+      fullPath: '/agenti'
+      preLoaderRoute: typeof AgentiRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/attivita': {
+      id: '/attivita'
+      path: '/attivita'
+      fullPath: '/attivita'
+      preLoaderRoute: typeof AttivitaRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/conversazione': {
+      id: '/conversazione'
+      path: '/conversazione'
+      fullPath: '/conversazione'
+      preLoaderRoute: typeof ConversazioneRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/impostazioni': {
+      id: '/impostazioni'
+      path: '/impostazioni'
+      fullPath: '/impostazioni'
+      preLoaderRoute: typeof ImpostazioniRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/memoria': {
+      id: '/memoria'
+      path: '/memoria'
+      fullPath: '/memoria'
+      preLoaderRoute: typeof MemoriaRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sistema': {
+      id: '/sistema'
+      path: '/sistema'
+      fullPath: '/sistema'
+      preLoaderRoute: typeof SistemaRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AgentiRoute: AgentiRoute,
+  AttivitaRoute: AttivitaRoute,
+  ConversazioneRoute: ConversazioneRoute,
+  ImpostazioniRoute: ImpostazioniRoute,
+  MemoriaRoute: MemoriaRoute,
+  SistemaRoute: SistemaRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

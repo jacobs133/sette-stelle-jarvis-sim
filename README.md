@@ -1,29 +1,13 @@
-# Welcome to your Lovable project
-
-This project was built with [Lovable](https://lovable.dev).
-
-## Build with Lovable
-
-Open your project in the [Lovable editor](https://lovable.dev) and keep building.
-
-- **Ship faster**: describe what you want to build and Lovable handles the code.
-- **Stay in sync**: connect the project to GitHub and every change made in Lovable is committed straight to your repository.
-- **Full ownership**: this code is yours. Push to your repository and your changes sync back into Lovable, ready for your next prompt.
-
-## Development
-
-Prefer working locally? You need Node.js and npm — [install with nvm](https://github.com/nvm-sh/nvm#installing-and-updating).
+# JARVIS — centro di comando personale
+Frontend italiano, privato e local-first. Nessuna AI o backend simulata come reale. Sette sezioni, Core animato, demo interattiva e contratti per un backend Python futuro.
 
 ```sh
-git clone <this-repository-url>
-cd <repository-name>
-npm i
-npm run dev
+npm install
+npm run dev:standalone
+npm test -- --maxWorkers=2
+npm run build:standalone
+npm run start:standalone
 ```
+La piattaforma ha imposto TanStack Start sopra React/Vite: la configurazione standalone usa solo plugin aperti. Il progetto non richiede Cloud, servizi AI esterni o account Lovable per funzionare localmente. Dati demo solo nella sessione, non persistenti.
 
-## Built with
-
-- TanStack Start
-- TypeScript
-- React
-- Tailwind CSS
+Consultare [Guida di sviluppo](docs/DEVELOPMENT_GUIDE.md), [Architettura](docs/ARCHITECTURE.md), [Specifica API](docs/API_SPECIFICATION.md), [Sicurezza](docs/SECURITY.md), [Visione](docs/PROJECT_VISION.md), [Roadmap](docs/DEVELOPMENT_ROADMAP.md) e [Decisioni tecnologiche](docs/TECHNOLOGY_DECISIONS.md).

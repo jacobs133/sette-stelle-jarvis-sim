@@ -28,3 +28,9 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## JARVIS architecture
+- Keep presentation in src/components/jarvis, application context in src/lib/jarvis/store.tsx, and API contracts/adapters in src/lib/jarvis; this isolates the future independent Python backend.
+- Use React, TypeScript, Vite, Tailwind and TanStack file routes; the platform requires TanStack Start, while vite.standalone.config.ts provides an open-source development/build path without Lovable plugins.
+- No Cloud, hosted database, cloud AI, automatic external requests or browser persistence; this personal local-first frontend uses explicitly labeled session-only demonstration data until the local Python backend exists.
+- Keep hardware values unavailable without real telemetry; native functionality goes behind PlatformPort, never simulated as operational.
