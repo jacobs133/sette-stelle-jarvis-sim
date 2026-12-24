@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 
 from fastapi.testclient import TestClient
@@ -26,6 +27,9 @@ class StubModelProvider(ModelProvider):
         health: ProviderHealth | None = None,
         reply: str = "Risposta di test dal provider isolato.",
         error: Exception | None = None,
+        stream_chunks: list[str] | None = None,
+        stream_error: Exception | None = None,
+        stream_delay: float = 0.0,
     ) -> None:
         self._health = health or ProviderHealth(
             provider="stub",
@@ -38,11 +42,20 @@ class StubModelProvider(ModelProvider):
         )
         self._reply = reply
         self._error = error
+        self._stream_chunks = stream_chunks
+        self._stream_error = stream_error
+        self._stream_delay = stream_delay
+        self.stream_closed = False
+        self.stream_calls = 0
         self.last_request: GenerationRequest | None = None
 
     @property
     def name(self) -> str:
         return self._health.provider
+
+    @property
+    def default_model(self) -> str:
+        return self._health.configured_model
 
     async def check_health(self) -> ProviderHealth:
         return self._health
@@ -64,8 +77,22 @@ class StubModelProvider(ModelProvider):
         )
 
     def stream(self, request: GenerationRequest) -> AsyncIterator[str]:
+        self.last_request = request
+        self.stream_calls += 1
+        self.stream_closed = False
+        chunks = [self._reply] if self._stream_chunks is None else list(self._stream_chunks)
+        err = self._stream_error if self._stream_error is not None else self._error
+
         async def _iter() -> AsyncIterator[str]:
-            yield self._reply
+            try:
+                if err is not None:
+                    raise err
+                for chunk in chunks:
+                    if self._stream_delay > 0:
+                        await asyncio.sleep(self._stream_delay)
+                    yield chunk
+            finally:
+                self.stream_closed = True
 
         return _iter()
 

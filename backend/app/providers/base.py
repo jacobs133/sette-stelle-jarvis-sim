@@ -76,7 +76,9 @@ class ModelProvider(ABC):
 
     @abstractmethod
     def stream(self, request: GenerationRequest) -> AsyncIterator[str]:
-        """Predisposizione per lo streaming token-per-token (Fase 2).
+        """Restituisce in streaming incrementale i soli chunk di testo destinati all'utente.
 
-        In Fase 1 i provider non simulano streaming fittizio.
+        Eventuali campi interni di ragionamento (es. ``thinking``) devono essere
+        filtrati dal provider e la chiusura dell'iteratore deve interrompere la
+        richiesta sottostante verso il runtime locale.
         """

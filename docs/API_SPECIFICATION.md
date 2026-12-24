@@ -9,7 +9,7 @@ Base locale: `http://127.0.0.1:8000` (configurabile nel frontend tramite `VITE_J
 | `GET` | `/api/v1/health` | **Implementato (Fase 1)** | Stato reale del backend, Ollama e modello: `{ connected, status, message, backend_version, provider, model, ollama_available, model_available, installed_models, checked_at }` |
 | `GET` | `/api/v1/providers/ollama/health` | **Implementato (Fase 1)** | Verifica dettagliata di Ollama: `{ provider, status, available, model_available, configured_model, installed_models, message, checked_at }` |
 | `POST` | `/api/v1/chat` | **Implementato (Fase 1)** | Risposta JSON completa (non-streaming) con `conversation_id`, `message_id`, `role`, `reply`, `provider`, `model`, `duration_ms`, `streamed: false` |
-| `POST` | `/api/v1/chat/stream` | **Implementato (compatibilità Fase 1)** | Mantiene la compatibilità con `HttpAdapter.stream()`: accetta `ChatRequest` e restituisce la risposta completa in blocco unico `text/plain; charset=utf-8` con header `X-Jarvis-Streamed: false` |
+| `POST` | `/api/v1/chat/stream` | **Implementato (Streaming reale V1)** | Streaming incrementale reale da Ollama (NDJSON `POST /api/chat` con `stream: true`) inoltrato in `text/plain; charset=utf-8` per piena compatibilità con `HttpAdapter.stream()`; restituisce header `X-Jarvis-Streamed: true` |
 
 ## Stati di disponibilità (`status`)
 
@@ -42,15 +42,34 @@ Base locale: `http://127.0.0.1:8000` (configurabile nel frontend tramite `VITE_J
 - Campi extra non previsti vengono rifiutati (`HTTP 422`).
 - Il parametro `model` è disabilitato di default (`JARVIS_ALLOW_MODEL_OVERRIDE=false`).
 
-## Formato streaming futuro (Fase 2 — SSE consigliato)
+## Streaming reale (V1) e futura evoluzione SSE / TTS
 
-In Fase 1 `/api/v1/chat/stream` **non** simula streaming: invia la risposta completa in un unico blocco `text/plain` e segnala `X-Jarvis-Streamed: false`.
+### Comportamento attuale di `POST /api/v1/chat/stream`
 
-Per la Fase 2 lo standard consigliato è **Server-Sent Events (`text/event-stream`)**, perché consente di trasmettere token incrementali **e** metadati strutturati sulla stessa connessione HTTP compatibile con `AbortController`:
+- Utilizza lo streaming NDJSON nativo di Ollama (`POST /api/chat` con `stream: true`) tramite `OllamaProvider.stream()` e `ChatService.stream_message()`.
+- Trasmette il testo incrementale visibile in `text/plain; charset=utf-8` (compatibile senza modifiche con `HttpAdapter.stream()` del frontend).
+- **Header di risposta:**
+  - `X-Jarvis-Conversation-Id`: identificativo conversazione
+  - `X-Jarvis-Message-Id`: identificativo messaggio assistente
+  - `X-Jarvis-Provider`: provider locale attivo (es. `ollama`)
+  - `X-Jarvis-Model`: modello configurato (es. `qwen3.5:27b`)
+  - `X-Jarvis-Streamed: true`
+  - `X-Accel-Buffering: no`
+  - `Cache-Control: no-store`
+- **Filtro del ragionamento interno (`thinking`):** il campo `message.thinking` di Ollama viene ignorato e gli eventuali tag `<think>...</think>` vengono filtrati in modalità streaming-safe (anche se spezzati tra più chunk), evitando che il ragionamento interno raggiunga l'utente o il futuro TTS.
+- **Cancellazione reale:** quando il client chiude la connessione o interrompe la generazione (`AbortController`), il backend chiude `ChatStream` e la socket HTTP verso Ollama, fermando la generazione lato modello ed evitando di registrare turni incompleti in `MemoryManager`.
+- **Gestione errori:**
+  - *Prima del primo chunk*: l'endpoint attende il primo chunk visibile prima di inviare `HTTP 200`, così errori di connessione, timeout, modello mancante, risposta vuota o stream invalido restituiscono ancora risposte JSON standard (`404`, `502`, `503`, `504`).
+  - *Durante lo streaming (dopo `HTTP 200`)*: poiché gli header HTTP sono già stati inviati, un eventuale errore del provider registra solo metadati nei log e chiude il flusso senza esporre stack trace.
+- **Riutilizzo per voce (TTS) e SSE futuro:** `ChatService.stream_message()` restituisce `ChatStream` (`conversation_id`, `message_id`, `provider`, `model`, `stream`, `aclose()`), riutilizzabile direttamente sia dal futuro endpoint SSE sia dal futuro chunker testuale per la sintesi vocale (Piper).
+
+### Formato streaming strutturato futuro (SSE consigliato)
+
+Per trasmettere token incrementali **ed** eventi strutturati (inclusi errori a metà flusso) sulla stessa connessione HTTP compatibile con `AbortController`:
 
 ```text
 event: meta
-data: {"conversation_id":"...","message_id":"...","provider":"ollama","model":"llama3.1:8b"}
+data: {"conversation_id":"...","message_id":"...","provider":"ollama","model":"qwen3.5:27b"}
 
 event: token
 data: {"delta":"Ciao"}

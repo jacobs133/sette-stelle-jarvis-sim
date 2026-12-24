@@ -1,16 +1,20 @@
 """Endpoint conversazionali v1.
 
 - ``POST /api/v1/chat`` restituisce risposta JSON strutturata completa.
-- ``POST /api/v1/chat/stream`` mantiene piena compatibilità con l'HTTP Adapter
-  già presente nel frontend. In Fase 1 restituisce la risposta completa in un
-  unico blocco ``text/plain`` (header ``X-Jarvis-Streamed: false``). Lo
-  streaming incrementale token-per-token (SSE) è previsto nella Fase 2.
+- ``POST /api/v1/chat/stream`` inoltra lo streaming reale token-per-token dal
+  provider locale in ``text/plain; charset=utf-8`` mantenendo piena
+  compatibilità con ``HttpAdapter.stream()`` del frontend esistente.
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request, Response
+import asyncio
+from collections.abc import AsyncIterator
 
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+
+from app.errors import JarvisError, ProviderResponseError
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.services.chat import ChatService
 
@@ -29,23 +33,55 @@ async def post_chat(payload: ChatRequest, request: Request) -> ChatResponse:
 
 
 @router.post("/chat/stream")
-async def post_chat_stream_compat(payload: ChatRequest, request: Request) -> Response:
-    """Endpoint compatibile con ``HttpAdapter.stream()`` del frontend esistente.
+async def post_chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
+    """Inoltra in streaming reale la risposta del modello locale al client.
 
-    Nota: in Fase 1 non viene simulato streaming fittizio; la risposta viene
-    restituita completa in blocco unico ``text/plain`` UTF-8 e segnalata con
-    l'header ``X-Jarvis-Streamed: false``.
+    Legge il primo chunk prima di inviare HTTP 200 così da restituire errori
+    JSON coerenti (404/502/503/504) se Ollama non è pronto o fallisce subito.
+    Alla chiusura della connessione client chiude l'iteratore sottostante per
+    interrompere realmente la generazione lato Ollama.
     """
     service = _get_chat_service(request)
-    result = await service.send_message(payload)
-    return Response(
-        content=result.reply,
+    chat_stream = await service.stream_message(payload)
+
+    try:
+        first_chunk = await chat_stream.stream.__anext__()
+    except StopAsyncIteration as exc:
+        await chat_stream.aclose()
+        raise ProviderResponseError(
+            "Il provider locale ha restituito una risposta vuota.",
+            code="empty_stream_response",
+        ) from exc
+    except BaseException:
+        await chat_stream.aclose()
+        raise
+
+    async def _body() -> AsyncIterator[str]:
+        try:
+            yield first_chunk
+            async for chunk in chat_stream.stream:
+                if await request.is_disconnected():
+                    break
+                yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except JarvisError:
+            # Gli header HTTP 200 sono già stati inviati: chiude il flusso senza
+            # esporre stack trace interni (errore già registrato nei log metadati).
+            return
+        finally:
+            await chat_stream.aclose()
+
+    return StreamingResponse(
+        _body(),
         media_type="text/plain; charset=utf-8",
         headers={
-            "X-Jarvis-Conversation-Id": result.conversation_id,
-            "X-Jarvis-Message-Id": result.message_id,
-            "X-Jarvis-Provider": result.provider,
-            "X-Jarvis-Model": result.model,
-            "X-Jarvis-Streamed": "false",
+            "X-Jarvis-Conversation-Id": chat_stream.conversation_id,
+            "X-Jarvis-Message-Id": chat_stream.message_id,
+            "X-Jarvis-Provider": chat_stream.provider,
+            "X-Jarvis-Model": chat_stream.model,
+            "X-Jarvis-Streamed": "true",
+            "X-Accel-Buffering": "no",
+            "Cache-Control": "no-store",
         },
     )

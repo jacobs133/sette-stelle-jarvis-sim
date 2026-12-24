@@ -6,13 +6,13 @@ Comunica esclusivamente con l'URL configurato lato server tramite HTTP REST
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import AsyncIterator
 
 import httpx
 
 from app.errors import (
-    FeatureNotImplementedError,
     ModelNotFoundError,
     ProviderResponseError,
     ProviderTimeoutError,
@@ -24,6 +24,75 @@ from app.providers.base import (
     ModelProvider,
     ProviderHealth,
 )
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+class _ThinkingTagFilter:
+    """Filtra blocchi ``<think>...</think>`` anche quando spezzati tra più chunk."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buffer = ""
+
+    def _trailing_prefix_len(self, text: str, tag: str) -> int:
+        lower = text.lower()
+        max_len = min(len(text), len(tag) - 1)
+        for length in range(max_len, 0, -1):
+            if tag.startswith(lower[-length:]):
+                return length
+        return 0
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buffer += chunk
+        output: list[str] = []
+
+        while self._buffer:
+            lower = self._buffer.lower()
+            if self._in_think:
+                close_idx = lower.find(_THINK_CLOSE)
+                if close_idx != -1:
+                    self._buffer = self._buffer[close_idx + len(_THINK_CLOSE) :]
+                    self._in_think = False
+                    continue
+                keep = self._trailing_prefix_len(self._buffer, _THINK_CLOSE)
+                self._buffer = self._buffer[-keep:] if keep else ""
+                break
+
+            open_idx = lower.find(_THINK_OPEN)
+            if open_idx != -1:
+                if open_idx > 0:
+                    output.append(self._buffer[:open_idx])
+                self._buffer = self._buffer[open_idx + len(_THINK_OPEN) :]
+                self._in_think = True
+                continue
+
+            keep = self._trailing_prefix_len(self._buffer, _THINK_OPEN)
+            if keep:
+                output.append(self._buffer[:-keep])
+                self._buffer = self._buffer[-keep:]
+                break
+
+            output.append(self._buffer)
+            self._buffer = ""
+
+        return "".join(output)
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._buffer = ""
+            return ""
+        remaining = self._buffer
+        self._buffer = ""
+        return remaining
+
+
+def _strip_thinking_tags(text: str) -> str:
+    flt = _ThinkingTagFilter()
+    return flt.feed(text) + flt.flush()
 
 
 def _model_matches(configured: str, installed: list[str]) -> bool:
@@ -71,6 +140,17 @@ class OllamaProvider(ModelProvider):
             follow_redirects=False,
             transport=self._transport,
         )
+
+    def _chat_payload(
+        self, request: GenerationRequest, *, stream: bool
+    ) -> tuple[str, dict[str, object]]:
+        model_name = (request.model or self._default_model).strip()
+        payload: dict[str, object] = {
+            "model": model_name,
+            "stream": stream,
+            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+        }
+        return model_name, payload
 
     async def list_models(self) -> list[str]:
         try:
@@ -164,14 +244,8 @@ class OllamaProvider(ModelProvider):
         )
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
-        model_name = (request.model or self._default_model).strip()
+        model_name, payload = self._chat_payload(request, stream=False)
         started = time.perf_counter()
-
-        payload = {
-            "model": model_name,
-            "stream": False,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-        }
 
         try:
             async with self._client(self._chat_timeout) as client:
@@ -200,8 +274,12 @@ class OllamaProvider(ModelProvider):
             raise ProviderResponseError("Risposta JSON non valida da Ollama (/api/chat).") from exc
 
         message_obj = data.get("message")
-        content = message_obj.get("content") if isinstance(message_obj, dict) else None
-        if not isinstance(content, str) or not content.strip():
+        raw_content = message_obj.get("content") if isinstance(message_obj, dict) else None
+        if not isinstance(raw_content, str):
+            raise ProviderResponseError("Ollama ha restituito una risposta vuota o inattesa.")
+
+        content = _strip_thinking_tags(raw_content).strip()
+        if not content:
             raise ProviderResponseError("Ollama ha restituito una risposta vuota o inattesa.")
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -214,11 +292,100 @@ class OllamaProvider(ModelProvider):
         )
 
     def stream(self, request: GenerationRequest) -> AsyncIterator[str]:
-        async def _not_ready() -> AsyncIterator[str]:
-            raise FeatureNotImplementedError(
-                "Lo streaming token-per-token da Ollama sarà attivato nella Fase 2 (SSE).",
-                code="streaming_not_implemented",
-            )
-            yield ""  # pragma: no cover
+        model_name, payload = self._chat_payload(request, stream=True)
 
-        return _not_ready()
+        async def _ndjson_stream() -> AsyncIterator[str]:
+            thinking_filter = _ThinkingTagFilter()
+            emitted_visible = False
+            saw_done = False
+
+            try:
+                async with (
+                    self._client(self._chat_timeout) as client,
+                    client.stream("POST", "/api/chat", json=payload) as response,
+                ):
+                    if response.status_code == 404:
+                        raise ModelNotFoundError(
+                            f"Il modello '{model_name}' non è installato in Ollama."
+                        )
+                    if response.status_code != 200:
+                        raise ProviderResponseError(
+                            "Errore di Ollama durante lo streaming "
+                            f"(HTTP {response.status_code})."
+                        )
+
+                    async for line in response.aiter_lines():
+                        cleaned = line.strip()
+                        if not cleaned:
+                            continue
+
+                        try:
+                            data = json.loads(cleaned)
+                        except ValueError as exc:
+                            raise ProviderResponseError(
+                                "Chunk NDJSON non valido ricevuto da Ollama.",
+                                code="invalid_stream_chunk",
+                            ) from exc
+
+                        if not isinstance(data, dict):
+                            raise ProviderResponseError(
+                                "Formato chunk non valido ricevuto da Ollama.",
+                                code="invalid_stream_chunk",
+                            )
+
+                        error_text = data.get("error")
+                        if isinstance(error_text, str) and error_text.strip():
+                            lower_error = error_text.lower()
+                            if "not found" in lower_error:
+                                raise ModelNotFoundError(
+                                    f"Il modello '{model_name}' non è installato in Ollama."
+                                )
+                            raise ProviderResponseError(
+                                "Ollama ha segnalato un errore durante la generazione.",
+                                code="provider_stream_error",
+                            )
+
+                        # Il campo message.thinking viene intenzionalmente ignorato:
+                        # non deve essere esposto all'utente né al futuro TTS.
+                        message_obj = data.get("message")
+                        if isinstance(message_obj, dict):
+                            raw_delta = message_obj.get("content")
+                            if isinstance(raw_delta, str) and raw_delta:
+                                visible = thinking_filter.feed(raw_delta)
+                                if visible:
+                                    if not emitted_visible and not visible.strip():
+                                        # Evita spazi/a capo iniziali subito dopo thinking.
+                                        continue
+                                    emitted_visible = True
+                                    yield visible
+
+                        if data.get("done") is True:
+                            saw_done = True
+                            break
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeoutError(
+                    "Ollama ha superato il tempo limite durante lo streaming della risposta."
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise ProviderUnavailableError(
+                    "Connessione interrotta o Ollama non raggiungibile durante lo streaming."
+                ) from exc
+
+            if not saw_done:
+                raise ProviderResponseError(
+                    "Lo streaming di Ollama si è interrotto prima del completamento.",
+                    code="incomplete_stream",
+                )
+
+            tail = thinking_filter.flush()
+            if tail and (emitted_visible or tail.strip()):
+                emitted_visible = True
+                yield tail
+
+            if not emitted_visible:
+                raise ProviderResponseError(
+                    "Ollama ha restituito una risposta vuota.",
+                    code="empty_stream_response",
+                )
+
+        return _ndjson_stream()
