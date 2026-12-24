@@ -1,7 +1,14 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { defaultSettings } from "./api";
 import { memories as initialMemories, tasks as initialTasks } from "./demo";
-import type { Memory, Task, Settings, CoreState } from "./contracts";
+import {
+  initialBackendStatus,
+  type Memory,
+  type Task,
+  type Settings,
+  type CoreState,
+  type HealthStatus,
+} from "./contracts";
 export interface Message {
   id: string;
   role: "user" | "assistant";
@@ -22,6 +29,7 @@ function useJarvisState() {
   ]);
   const [activeConversation, setActiveConversation] = useState("initial");
   const [core, setCore] = useState<CoreState>("inattivo");
+  const [backendStatus, setBackendStatus] = useState<HealthStatus>(initialBackendStatus);
   return {
     memories,
     setMemories,
@@ -35,6 +43,8 @@ function useJarvisState() {
     setActiveConversation,
     core,
     setCore,
+    backendStatus,
+    setBackendStatus,
   };
 }
 const Context = createContext<ReturnType<typeof useJarvisState> | null>(null);

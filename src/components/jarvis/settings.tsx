@@ -64,7 +64,7 @@ function Toggle({
   );
 }
 export function SettingsPage() {
-  const { settings, setSettings } = useJarvis();
+  const { settings, setSettings, setBackendStatus } = useJarvis();
   const [draft, setDraft] = useState<Settings>(settings);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState("");
@@ -78,7 +78,7 @@ export function SettingsPage() {
     }
     if (draft.offline) {
       setResult(
-        "La modalità offline blocca la connessione. Disattivala per autorizzare una richiesta al servizio indicato.",
+        "La modalità offline blocca anche le richieste al backend locale. Disattivala per autorizzare una richiesta all’indirizzo indicato.",
       );
       return;
     }
@@ -86,14 +86,26 @@ export function SettingsPage() {
     setResult("");
     try {
       const status = await new HttpAdapter(draft.endpoint).health();
+      setBackendStatus(status);
+      const installedHint =
+        status.status === "model_missing" && status.installedModels?.length
+          ? ` Modelli rilevati: ${status.installedModels.join(", ")}.`
+          : "";
+      setResult(`${status.message}${installedHint}`);
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : "Backend non raggiungibile. Verifica indirizzo, servizio locale e autorizzazione CORS.";
+      setBackendStatus({
+        connected: false,
+        status: "backend_unreachable",
+        message: "Backend non raggiungibile.",
+      });
       setResult(
-        status.connected
-          ? "Backend raggiungibile. La compatibilità degli altri contratti deve essere verificata."
-          : "Backend non operativo.",
-      );
-    } catch {
-      setResult(
-        "Backend non raggiungibile. Verifica indirizzo, servizio locale e autorizzazione CORS.",
+        message.includes("Failed to fetch")
+          ? "Backend non raggiungibile. Verifica che il servizio locale sia avviato su 127.0.0.1:8000 e che CORS autorizzi questa origine."
+          : message,
       );
     } finally {
       setTesting(false);
@@ -264,7 +276,7 @@ export function SettingsPage() {
           <div className="settings-section">
             <Toggle
               label="Modalità offline"
-              description="Blocca le richieste dell’app al backend HTTP. Le risposte demo restano disponibili."
+              description="Blocca tutte le richieste HTTP dell’app, compreso il backend locale. Disattivala per collegarti a 127.0.0.1:8000."
               checked={draft.offline}
               onChange={(v) =>
                 setDraft((prev) => ({ ...prev, offline: v, internet: v ? false : prev.internet }))

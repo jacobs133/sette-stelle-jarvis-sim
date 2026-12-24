@@ -32,9 +32,19 @@ export function Shell({ children }: { children: ReactNode }) {
   const [menu, setMenu] = useState(false);
   const [notice, setNotice] = useState(false);
   const [ready, setReady] = useState(false);
-  const { settings } = useJarvis();
+  const { settings, backendStatus } = useJarvis();
   useEffect(() => setReady(true), []);
   const current = navigation.find((n) => n.to === path)?.label ?? "JARVIS";
+  const backendBadgeLabel =
+    backendStatus.status === "model_ready"
+      ? "BACKEND PRONTO"
+      : backendStatus.status === "model_missing"
+        ? "MODELLO MANCANTE"
+        : backendStatus.status === "ollama_unreachable"
+          ? "OLLAMA OFFLINE"
+          : backendStatus.connected
+            ? "BACKEND ONLINE"
+            : "BACKEND OFFLINE";
   return (
     <div
       className={`app-shell ${settings.theme === "chiaro" ? "light-theme" : ""}`}
@@ -114,7 +124,10 @@ export function Shell({ children }: { children: ReactNode }) {
             </span>
             <span className="top-divider" />
             <span className="mono backend-top">
-              <span className="status-dot amber" /> BACKEND OFFLINE
+              <span
+                className={`status-dot ${backendStatus.status === "model_ready" ? "" : "amber"}`}
+              />{" "}
+              {backendBadgeLabel}
             </span>
             <button
               className="icon-button notification"
@@ -144,9 +157,13 @@ export function Shell({ children }: { children: ReactNode }) {
           <div className="notification-card">
             <WifiOff size={22} />
             <div>
-              <strong>Backend non collegato</strong>
+              <strong>
+                {backendStatus.connected ? backendBadgeLabel : "Backend non collegato"}
+              </strong>
               <p>
-                L’interfaccia è in modalità dimostrativa. Nessun modello AI o agente è operativo.
+                {backendStatus.connected
+                  ? backendStatus.message
+                  : "L’interfaccia è in modalità dimostrativa. Nessun modello AI o agente è operativo."}
               </p>
             </div>
           </div>

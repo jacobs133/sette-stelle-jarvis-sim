@@ -1,0 +1,167 @@
+"""Entry point FastAPI per il backend locale di JARVIS."""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app import __version__
+from app.api.v1.router import api_v1_router
+from app.config import Settings, get_settings
+from app.errors import JarvisError
+from app.logging_config import configure_logging
+from app.memory.base import MemoryManager, NoOpMemoryManager
+from app.providers.base import ModelProvider
+from app.providers.registry import create_model_provider
+from app.services.chat import ChatService
+
+logger = logging.getLogger("jarvis.http")
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    provider: ModelProvider | None = None,
+    memory_manager: MemoryManager | None = None,
+) -> FastAPI:
+    """Factory dell'app FastAPI, utile sia in produzione locale sia nei test."""
+    active_settings = settings or get_settings()
+    configure_logging(active_settings.log_level)
+
+    active_provider = provider or create_model_provider(active_settings)
+    active_memory = memory_manager or NoOpMemoryManager()
+    chat_service = ChatService(
+        provider=active_provider,
+        settings=active_settings,
+        memory_manager=active_memory,
+    )
+
+    app = FastAPI(
+        title=active_settings.app_name,
+        version=__version__,
+        description="Backend locale e indipendente per JARVIS (Fase 1).",
+    )
+
+    app.state.settings = active_settings
+    app.state.provider = active_provider
+    app.state.memory_manager = active_memory
+    app.state.chat_service = chat_service
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=active_settings.cors_origin_list,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Accept", "X-Request-Id"],
+        expose_headers=[
+            "X-Request-Id",
+            "X-Jarvis-Conversation-Id",
+            "X-Jarvis-Message-Id",
+            "X-Jarvis-Provider",
+            "X-Jarvis-Model",
+            "X-Jarvis-Streamed",
+        ],
+    )
+
+    @app.middleware("http")
+    async def request_context_middleware(request: Request, call_next):
+        request_id = str(uuid.uuid4())
+        request.state.request_id = request_id
+        started = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = int((time.perf_counter() - started) * 1000)
+
+        response.headers["X-Request-Id"] = request_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+
+        logger.info(
+            "Richiesta HTTP completata",
+            extra={
+                "event": "http_request",
+                "request_id": request_id,
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+            },
+        )
+        return response
+
+    @app.exception_handler(JarvisError)
+    async def handle_jarvis_error(request: Request, exc: JarvisError) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", None)
+        logger.warning(
+            "Errore applicativo gestito",
+            extra={
+                "event": "jarvis_error",
+                "request_id": request_id,
+                "path": request.url.path,
+                "status_code": exc.status_code,
+                "error_code": exc.code,
+            },
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.message, "code": exc.code, "request_id": request_id},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", None)
+        # Non restituire o loggare i valori raw inviati (potrebbero contenere testo dell'utente).
+        fields = [
+            ".".join(str(part) for part in err.get("loc", []) if part != "body")
+            for err in exc.errors()
+        ]
+        logger.warning(
+            "Validazione richiesta fallita",
+            extra={
+                "event": "validation_error",
+                "request_id": request_id,
+                "path": request.url.path,
+                "status_code": 422,
+                "error_code": "validation_error",
+            },
+        )
+        detail = f"Campi non validi: {', '.join(f for f in fields if f)}." if any(fields) else "Richiesta non valida."
+        return JSONResponse(
+            status_code=422,
+            content={"error": detail, "code": "validation_error", "request_id": request_id},
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", None)
+        logger.error(
+            "Errore interno imprevisto",
+            extra={
+                "event": "internal_error",
+                "request_id": request_id,
+                "path": request.url.path,
+                "status_code": 500,
+                "error_code": "internal_error",
+            },
+            exc_info=exc,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "Errore interno del backend locale.",
+                "code": "internal_error",
+                "request_id": request_id,
+            },
+        )
+
+    app.include_router(api_v1_router)
+    return app
+
+
+app = create_app()

@@ -1,12 +1,25 @@
 # Sicurezza e privacy
-- Nessun Lovable Cloud, Supabase, Firebase, database ospitato, API AI esterna o sincronizzazione obbligatoria.
-- Nessuna chiamata automatica del codice applicativo a servizi esterni. Nessun font remoto. Il rendering Markdown non abilita HTML raw.
-- Modalità offline attiva per impostazione predefinita. L'accesso Internet è disattivato e non è implementata navigazione automatica.
-- Nessuna credenziale nel frontend o negli URL del backend. `.env.example` contiene solo un endpoint pubblico locale.
-- Le memorie e conversazioni demo sono nello stato React della sessione. Non sono un archivio sicuro o persistente; evitare di inserirvi segreti.
-- Eliminazione memorie e annullamento attività richiedono conferma esplicita.
-- Nessun accesso nativo al sistema operativo, ai processi o al microfono. Permessi agenti descrittivi, non grant effettivi.
-- Nella preview, l'editor può inserire strumenti di ispezione propri. La configurazione standalone non usa tali plugin. Il codice applicativo non invia contenuti a telemetria esterna.
 
-## Prima del backend reale
-Richiedere autenticazione per tutti i dati personali, limitare CORS a origini fidate, verificare grant nel server, confermare operazioni distruttive, connettere solo host fidati. HTTPS e pairing per client remoti; non esporre una API locale senza protezione. Implementare backup cifrati e audit locali senza segreti. SQLite, cifratura, auth e pairing non sono inclusi.
+## Principi applicati nel frontend
+- Nessun Lovable Cloud, Supabase, Firebase, database ospitato, API AI esterna o sincronizzazione obbligatoria.
+- Nessuna chiamata automatica a servizi esterni o al backend al caricamento della pagina. Nessun font remoto.
+- Il rendering Markdown non abilita HTML raw.
+- Modalità offline attiva per impostazione predefinita (blocca tutte le richieste HTTP, incluso il backend locale).
+- Nessuna credenziale nel frontend o negli URL del backend. `.env.example` contiene solo `VITE_JARVIS_API_URL`.
+- Le risposte di `/api/v1/health` sono validate a runtime con Zod prima di aggiornare lo stato in UI.
+- Eliminazione memorie e annullamento attività demo richiedono conferma esplicita.
+
+## Protezioni implementate nel backend (Fase 1)
+- **Solo loopback:** `backend/app/config.py` rifiuta l'avvio se `JARVIS_HOST` non è `127.0.0.1`, `localhost` o `::1`.
+- **Nessun URL Ollama dal client:** l'indirizzo di Ollama (`JARVIS_OLLAMA_URL`) è letto esclusivamente dalla configurazione server e validato (solo `http`/`https`, senza credenziali, query o frammenti). I redirect HTTP automatici sono disabilitati.
+- **CORS ristretto:** ammesse solo origini esplicite configurate in `JARVIS_CORS_ORIGINS` (mai `*`, credenziali disabilitate, metodi limitati a `GET`, `POST`, `OPTIONS`).
+- **Logging privo di contenuti personali:** i log JSON strutturati registrano solo metadati tecnici (`request_id`, stato, durata, provider, modello, ID conversazione/messaggio, codice errore) — **mai** testo dei prompt, risposte o cronologia.
+- **Validazione rigorosa degli input:** schemi Pydantic con `extra="forbid"`, ruoli ammessi (`system`, `user`, `assistant`), regex su `conversation_id` e `model`, limiti su lunghezza messaggio, numero di messaggi e dimensione totale del contesto. Override modello per singola richiesta disabilitato di default.
+- **Nessuna esecuzione di comandi o accesso a file:** il backend non utilizza shell, sottoprocessi, accesso al filesystem né tool calling in questa fase.
+- **Header sicuri:** `X-Content-Type-Options: nosniff` e `Cache-Control: no-store` su tutte le risposte `/api/`.
+
+## Da aggiungere prima dell'accesso remoto (Android / iOS / rete locale)
+- Autenticazione / pairing sicuro con token e revoca dispositivi.
+- Trasporto cifrato (HTTPS / TLS).
+- Persistenza SQLite con backup locali cifrati.
+- Verifica server-side dei permessi e conferme obbligatorie prima di qualsiasi azione su file, processi o Internet.

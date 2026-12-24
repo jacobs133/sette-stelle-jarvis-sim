@@ -16,6 +16,7 @@ export function ChatPage() {
     settings,
     setCore,
     core,
+    backendStatus,
   } = useJarvis();
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -59,6 +60,10 @@ export function ChatPage() {
     if (busy || !text.trim() || !conversation) return;
     const content = text.trim();
     const id = conversation.id;
+    const history = conversation.messages
+      .filter((m) => m.content.trim().length > 0)
+      .slice(-30)
+      .map((m) => ({ role: m.role, content: m.content }));
     const abort = new AbortController();
     controller.current = abort;
     setBusy(true);
@@ -85,7 +90,10 @@ export function ChatPage() {
         );
       const adapter =
         settings.adapter === "demo" ? new MockAdapter() : new HttpAdapter(settings.endpoint);
-      for await (const chunk of adapter.stream(content, abort.signal)) {
+      for await (const chunk of adapter.stream(content, abort.signal, {
+        conversationId: id,
+        history,
+      })) {
         reply.content += chunk;
         setCore("conversazione");
         update(id, { ...reply });
@@ -107,6 +115,22 @@ export function ChatPage() {
       setBusy(false);
     }
   }
+  const badgeTone =
+    settings.adapter === "demo"
+      ? "amber"
+      : backendStatus.status === "model_ready"
+        ? "success"
+        : "amber";
+  const badgeLabel =
+    settings.adapter === "demo"
+      ? "MOCK ADAPTER · DEMO"
+      : backendStatus.status === "model_ready"
+        ? `BACKEND LOCALE · ${backendStatus.model ?? "PRONTO"}`
+        : backendStatus.status === "model_missing"
+          ? "MODELLO MANCANTE"
+          : backendStatus.status === "ollama_unreachable"
+            ? "OLLAMA NON RAGGIUNGIBILE"
+            : "BACKEND LOCALE · NON VERIFICATO";
   return (
     <div className="page">
       <PageHeading
@@ -139,9 +163,7 @@ export function ChatPage() {
           <div className="chat-top">
             <span className="status-dot" />
             <strong>{conversation?.title}</strong>
-            <Badge tone="amber">
-              {settings.adapter === "demo" ? "MOCK ADAPTER · DEMO" : "BACKEND LOCALE"}
-            </Badge>
+            <Badge tone={badgeTone}>{badgeLabel}</Badge>
           </div>
           <div className="messages">
             {!conversation?.messages.length ? (

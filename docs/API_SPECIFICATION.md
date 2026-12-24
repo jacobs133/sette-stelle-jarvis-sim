@@ -1,25 +1,76 @@
-# Specifica API proposta — v1
-Questi contratti sono proposte frontend, non un backend disponibile. Base: `VITE_JARVIS_API_URL`, predefinito `http://localhost:8000`; prefisso `/api/v1`. JSON UTF-8. Nessuna credenziale nell'URL. Non aprire l'API della workstation a Internet.
+# Specifica API — v1 (Fase 1 implementata)
 
-| Metodo | Percorso | Risposta/uso |
-| --- | --- | --- |
-| GET | /health | `{connected:boolean,message:string}` |
-| GET | /system | `SystemStatus`: backend, model, cpu, gpu, ram, vram, storage; valori sconosciuti null |
-| GET | /tasks | Array Task: id, title, agent, status, priority, detail |
-| GET | /agents | Array Agent: name, description, permissions; estendere con stati operativi nel backend |
-| GET | /memories | Array Memory: id, title, content, category, source, created, modified |
-| GET | /settings | Partial Settings |
-| PUT | /settings | Settings JSON; risposta JSON di conferma |
-| POST | /chat/stream | `{message:string}`; body testo UTF-8 incrementale, Content-Type text/plain |
+Base locale: `http://127.0.0.1:8000` (configurabile nel frontend tramite `VITE_JARVIS_API_URL`, predefinito `http://localhost:8000`). Prefisso: `/api/v1`. Formato: JSON UTF-8 (eccetto `/chat/stream` di compatibilità). Nessuna credenziale nell'URL.
 
-## Streaming
-HttpAdapter decodifica chunk UTF-8 senza perdere caratteri multibyte. Il protocollo corrente è testo puro incrementale, non SSE. AbortSignal interrompe il client e libera il reader; il backend futuro deve interrompere anche l'inferenza. WebSocket è previsto per telemetria/eventi futuri, non implementato.
+## Endpoint implementati nel backend Python (`backend/`)
+
+| Metodo | Percorso | Stato | Risposta / uso |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/health` | **Implementato (Fase 1)** | Stato reale del backend, Ollama e modello: `{ connected, status, message, backend_version, provider, model, ollama_available, model_available, installed_models, checked_at }` |
+| `GET` | `/api/v1/providers/ollama/health` | **Implementato (Fase 1)** | Verifica dettagliata di Ollama: `{ provider, status, available, model_available, configured_model, installed_models, message, checked_at }` |
+| `POST` | `/api/v1/chat` | **Implementato (Fase 1)** | Risposta JSON completa (non-streaming) con `conversation_id`, `message_id`, `role`, `reply`, `provider`, `model`, `duration_ms`, `streamed: false` |
+| `POST` | `/api/v1/chat/stream` | **Implementato (compatibilità Fase 1)** | Mantiene la compatibilità con `HttpAdapter.stream()`: accetta `ChatRequest` e restituisce la risposta completa in blocco unico `text/plain; charset=utf-8` con header `X-Jarvis-Streamed: false` |
+
+## Stati di disponibilità (`status`)
+
+| Stato | Significato |
+| --- | --- |
+| `backend_unreachable` | Gestito dal frontend quando la richiesta HTTP fallisce o la modalità offline è attiva |
+| `backend_ready` | Backend operativo (verifica generica senza stato dettagliato del provider) |
+| `ollama_unreachable` | Backend operativo, ma Ollama non risponde su `JARVIS_OLLAMA_URL` |
+| `model_missing` | Ollama raggiungibile, ma il modello configurato non è installato (`installed_models` elenca quelli presenti) |
+| `model_ready` | Backend operativo, Ollama raggiungibile e modello configurato pronto |
+
+## Contratto conversazionale (`ChatRequest`)
+
+```json
+{
+  "conversation_id": "conv-123 (opzionale, generato dal server se omesso)",
+  "message": "Ciao JARVIS",
+  "history": [
+    { "role": "system", "content": "..." },
+    { "role": "user", "content": "..." },
+    { "role": "assistant", "content": "..." }
+  ],
+  "model": null
+}
+```
+
+- `conversation_id` accetta solo lettere, numeri, `-` e `_` (max 100 caratteri).
+- `message` è obbligatorio (1–10.000 caratteri non vuoti).
+- `history` è opzionale e predisposta per conversazioni multi-turno prima dell'introduzione di SQLite.
+- Campi extra non previsti vengono rifiutati (`HTTP 422`).
+- Il parametro `model` è disabilitato di default (`JARVIS_ALLOW_MODEL_OVERRIDE=false`).
+
+## Formato streaming futuro (Fase 2 — SSE consigliato)
+
+In Fase 1 `/api/v1/chat/stream` **non** simula streaming: invia la risposta completa in un unico blocco `text/plain` e segnala `X-Jarvis-Streamed: false`.
+
+Per la Fase 2 lo standard consigliato è **Server-Sent Events (`text/event-stream`)**, perché consente di trasmettere token incrementali **e** metadati strutturati sulla stessa connessione HTTP compatibile con `AbortController`:
+
+```text
+event: meta
+data: {"conversation_id":"...","message_id":"...","provider":"ollama","model":"llama3.1:8b"}
+
+event: token
+data: {"delta":"Ciao"}
+
+event: done
+data: {"duration_ms":842,"finish_reason":"stop"}
+
+event: error
+data: {"code":"provider_timeout","error":"Il modello ha superato il tempo limite."}
+```
+
+## Endpoint non ancora implementati (fasi successive)
+
+- `GET /api/v1/system` (telemetria hardware reale CPU/GPU/VRAM/RAM/Storage)
+- `GET/POST/PATCH/DELETE /api/v1/memories` (richiede SQLite)
+- `GET /api/v1/tasks`, `POST /api/v1/tasks/:id/cancel`
+- `GET /api/v1/agents`, `GET /api/v1/agents/:id/runs`
+- `GET/PUT /api/v1/settings` persistente
+- CRUD `/api/v1/conversations` e WebSocket `/events`
 
 ## Errori e sicurezza
-HTTP non 2xx produce errore visibile. Richieste JSON hanno timeout 5 secondi. Streaming cancellabile dall'utente e su uscita dalla pagina. Il test connessione è solo GET /health. Modalità offline impedisce le richieste dell'interfaccia. Nessuna richiesta avviene al caricamento; test e invio HTTP richiedono una scelta esplicita. L'autorizzazione Internet è distinta dalla connessione locale e non abilita ricerche.
 
-## Limiti effettivi
-CRUD memoria, annullamenti attività e salvataggi delle impostazioni sono esclusivamente di sessione: i metodi remoti non sono cablati a questi controlli. Dashboard, agenti e liste restano demo anche selezionando HTTP, chiaramente etichettati. Solo test health e conversazione HTTP usano un backend reale se presente. Integrare CRUD/versionamento, ID conversazioni, storici e validazione delle risposte prima di abilitare modalità completa reale. TypeScript definisce contratti ma non valida runtime i dati ricevuti.
-
-## Contratti futuri da sviluppare insieme al backend
-POST/PATCH/DELETE /memories; POST /tasks/:id/cancel; CRUD /conversations; GET /agents/:id/runs; WebSocket /events. Autenticazione/pairing, grant dei permessi e conferme devono essere verificati dal backend, non affidati solo all'interfaccia.
+Risposte di errore uniformi: `{ "error": "Messaggio leggibile", "code": "codice_stabile", "request_id": "..." }`. Le richieste JSON nel frontend hanno timeout di 5 secondi e vengono validate a runtime su `/health` con Zod. Nessuna richiesta viene inviata automaticamente al caricamento della pagina.

@@ -23,7 +23,7 @@ import { agents } from "@/lib/jarvis/demo";
 import { PageHeading, Panel, Badge } from "./shared";
 import { JarvisCore } from "./core";
 export function Dashboard() {
-  const { core, memories, tasks } = useJarvis();
+  const { core, memories, tasks, backendStatus } = useJarvis();
   return (
     <div className="page dashboard-page">
       <PageHeading
@@ -141,14 +141,32 @@ export function Dashboard() {
                 <PlugZap size={23} />
               </div>
               <div>
-                <strong>Backend non connesso</strong>
-                <p>In attesa del servizio locale</p>
+                <strong>
+                  {backendStatus.status === "model_ready"
+                    ? "Backend e modello pronti"
+                    : backendStatus.status === "model_missing"
+                      ? "Modello non installato"
+                      : backendStatus.status === "ollama_unreachable"
+                        ? "Ollama non raggiungibile"
+                        : backendStatus.connected
+                          ? "Backend operativo"
+                          : "Backend non connesso"}
+                </strong>
+                <p>{backendStatus.message}</p>
               </div>
-              <span className="status-dot amber" />
+              <span
+                className={`status-dot ${backendStatus.status === "model_ready" ? "" : "amber"}`}
+              />
             </div>
             <div className="system-row">
               <span>Modello AI</span>
-              <span>Non disponibile</span>
+              <span>
+                {backendStatus.status === "model_ready"
+                  ? (backendStatus.model ?? "Pronto")
+                  : backendStatus.status === "model_missing"
+                    ? "Non installato"
+                    : "Non disponibile"}
+              </span>
             </div>
             <div className="system-row">
               <span>Agenti operativi</span>

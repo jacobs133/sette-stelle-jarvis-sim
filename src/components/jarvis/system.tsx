@@ -1,7 +1,22 @@
 import { Cpu, CircuitBoard, MemoryStick, HardDrive, Network, PlugZap } from "lucide-react";
+import { useJarvis } from "@/lib/jarvis/store";
 import { PageHeading, Panel, Badge } from "./shared";
 import { Link } from "@tanstack/react-router";
 export function SystemPage() {
+  const { backendStatus } = useJarvis();
+  const backendLabel = backendStatus.connected ? "Operativo" : "Non collegato";
+  const ollamaLabel =
+    backendStatus.status === "model_ready" || backendStatus.status === "model_missing"
+      ? "Raggiungibile"
+      : backendStatus.status === "ollama_unreachable"
+        ? "Non raggiungibile"
+        : "Non verificato";
+  const modelLabel =
+    backendStatus.status === "model_ready"
+      ? (backendStatus.model ?? "Pronto")
+      : backendStatus.status === "model_missing"
+        ? `Assente (${backendStatus.model ?? "configurato"})`
+        : "Non disponibile";
   return (
     <div className="page">
       <PageHeading
@@ -10,7 +25,10 @@ export function SystemPage() {
         description="Monitoraggio locale. Solo dati reali, nessuna statistica inventata."
       />
       <div className="demo-notice">
-        <PlugZap size={16} /> Backend non collegato. Telemetria e processi non disponibili.
+        <PlugZap size={16} />{" "}
+        {backendStatus.connected
+          ? `${backendStatus.message} Telemetria hardware e processi non ancora disponibili.`
+          : "Backend non collegato. Telemetria e processi non disponibili."}
       </div>
       <div className="system-stats">
         {[
@@ -28,7 +46,7 @@ export function SystemPage() {
             <p>
               {name === "Rete"
                 ? "Accesso Internet non autorizzato"
-                : "Non disponibile · in attesa del backend"}
+                : "Non disponibile · telemetria prevista nelle prossime fasi"}
             </p>
           </article>
         ))}
@@ -37,15 +55,35 @@ export function SystemPage() {
         <Panel title="Servizi locali">
           <div className="system-row">
             <span>Backend Python / FastAPI</span>
-            <Badge tone="amber">Non collegato</Badge>
+            <Badge tone={backendStatus.connected ? "success" : "amber"}>{backendLabel}</Badge>
+          </div>
+          <div className="system-row">
+            <span>Ollama locale</span>
+            <Badge
+              tone={
+                ollamaLabel === "Raggiungibile"
+                  ? "success"
+                  : ollamaLabel === "Non raggiungibile"
+                    ? "amber"
+                    : "default"
+              }
+            >
+              {ollamaLabel}
+            </Badge>
           </div>
           <div className="system-row">
             <span>Modello linguistico</span>
-            <Badge>Non disponibile</Badge>
-          </div>
-          <div className="system-row">
-            <span>Ollama / llama.cpp</span>
-            <Badge>Da integrare</Badge>
+            <Badge
+              tone={
+                backendStatus.status === "model_ready"
+                  ? "success"
+                  : backendStatus.status === "model_missing"
+                    ? "amber"
+                    : "default"
+              }
+            >
+              {modelLabel}
+            </Badge>
           </div>
           <Link className="button outlined m-5" to="/impostazioni">
             Configura i servizi locali

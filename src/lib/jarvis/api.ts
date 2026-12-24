@@ -1,9 +1,53 @@
+import { z } from "zod";
 import { agents, memories, tasks } from "./demo";
-import { emptySystem, validateEndpoint, type JarvisApi, type Settings } from "./contracts";
+import {
+  emptySystem,
+  validateEndpoint,
+  type HealthStatus,
+  type JarvisApi,
+  type Settings,
+  type StreamOptions,
+} from "./contracts";
+
+const readinessSchema = z.enum([
+  "backend_unreachable",
+  "backend_ready",
+  "ollama_unreachable",
+  "model_missing",
+  "model_ready",
+]);
+
+const healthResponseSchema = z.object({
+  connected: z.boolean(),
+  status: readinessSchema.optional(),
+  message: z.string(),
+  backend_version: z.string().optional(),
+  provider: z.string().optional(),
+  model: z.string().nullable().optional(),
+  ollama_available: z.boolean().optional(),
+  model_available: z.boolean().optional(),
+  installed_models: z.array(z.string()).optional(),
+  checked_at: z.string().optional(),
+});
+
+async function extractBackendError(response: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await response.json()) as { error?: unknown };
+    if (typeof payload.error === "string" && payload.error.trim()) return payload.error.trim();
+  } catch {
+    /* Non-JSON body: keep safe fallback message. */
+  }
+  return fallback;
+}
+
 export class MockAdapter implements JarvisApi {
   readonly simulated = true;
-  async health() {
-    return { connected: false, message: "Mode demo: nessun backend collegato." };
+  async health(): Promise<HealthStatus> {
+    return {
+      connected: false,
+      status: "backend_unreachable",
+      message: "Modalità demo: nessun backend collegato.",
+    };
   }
   async system() {
     return { ...emptySystem };
@@ -23,7 +67,7 @@ export class MockAdapter implements JarvisApi {
   async saveSettings(_value: Settings) {
     /* The application context owns session configuration. */
   }
-  async *stream(_message: string, signal: AbortSignal) {
+  async *stream(_message: string, signal: AbortSignal, _options?: StreamOptions) {
     const text =
       '**Risposta dimostrativa**\n\nL’interfaccia di JARVIS è pronta. Non sono un modello AI attivo: questa risposta verifica soltanto la visualizzazione in streaming.\n\nIl futuro backend Python collegherà il tuo modello locale, mantenendo i dati sotto il tuo controllo.\n\n```python\n# Punto di integrazione futuro\nbackend = "http://localhost:8000"\n```';
     for (const part of text.match(/.{1,14}|\n/g) ?? []) {
@@ -54,11 +98,32 @@ export class HttpAdapter implements JarvisApi {
       headers: { "Content-Type": "application/json" },
       credentials: "omit",
     });
-    if (!response.ok) throw new Error(`Servizio non disponibile (${response.status}).`);
+    if (!response.ok) {
+      throw new Error(
+        await extractBackendError(response, `Servizio non disponibile (${response.status}).`),
+      );
+    }
     return (await response.json()) as T;
   }
-  health() {
-    return this.request<Awaited<ReturnType<JarvisApi["health"]>>>("/health");
+  async health(): Promise<HealthStatus> {
+    const raw = await this.request<unknown>("/health");
+    const parsed = healthResponseSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new Error("Risposta di stato del backend non valida.");
+    }
+    const data = parsed.data;
+    return {
+      connected: data.connected,
+      status: data.status ?? (data.connected ? "backend_ready" : "backend_unreachable"),
+      message: data.message,
+      backendVersion: data.backend_version,
+      provider: data.provider,
+      model: data.model,
+      ollamaAvailable: data.ollama_available,
+      modelAvailable: data.model_available,
+      installedModels: data.installed_models,
+      checkedAt: data.checked_at,
+    };
   }
   system() {
     return this.request<Awaited<ReturnType<JarvisApi["system"]>>>("/system");
@@ -78,15 +143,23 @@ export class HttpAdapter implements JarvisApi {
   async saveSettings(value: Settings) {
     await this.request("/settings", { method: "PUT", body: JSON.stringify(value) });
   }
-  async *stream(message: string, signal: AbortSignal) {
+  async *stream(message: string, signal: AbortSignal, options?: StreamOptions) {
+    const body: Record<string, unknown> = { message };
+    if (options?.conversationId) body["conversation_id"] = options.conversationId;
+    if (options?.history?.length) body["history"] = options.history;
+    if (options?.model) body["model"] = options.model;
+
     const response = await fetch(`${this.endpoint.replace(/\/$/, "")}/api/v1/chat/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify(body),
       signal,
       credentials: "omit",
     });
-    if (!response.ok || !response.body) throw new Error("Streaming non disponibile.");
+    if (!response.ok) {
+      throw new Error(await extractBackendError(response, "Generazione locale non disponibile."));
+    }
+    if (!response.body) throw new Error("Risposta vuota dal backend locale.");
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     try {
@@ -103,8 +176,12 @@ export class HttpAdapter implements JarvisApi {
     }
   }
 }
+export function resolveDefaultEndpoint(rawValue: string | undefined): string {
+  const cleaned = rawValue?.trim() ?? "";
+  return cleaned || "http://localhost:8000";
+}
 export const defaultSettings: Settings = {
-  endpoint: import.meta.env["VITE_JARVIS_API_URL"] ?? "http://localhost:8000",
+  endpoint: resolveDefaultEndpoint(import.meta.env["VITE_JARVIS_API_URL"]),
   adapter: "demo",
   offline: true,
   internet: false,

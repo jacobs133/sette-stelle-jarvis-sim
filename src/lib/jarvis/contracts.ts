@@ -49,17 +49,46 @@ export interface Settings {
   confirmations: boolean;
   startup: boolean;
 }
+export type SystemReadiness =
+  "backend_unreachable" | "backend_ready" | "ollama_unreachable" | "model_missing" | "model_ready";
+export type ChatRole = "system" | "user" | "assistant";
+export interface ChatHistoryMessage {
+  role: ChatRole;
+  content: string;
+}
+export interface StreamOptions {
+  conversationId?: string | undefined;
+  history?: ChatHistoryMessage[] | undefined;
+  model?: string | undefined;
+}
+export interface HealthStatus {
+  connected: boolean;
+  status?: SystemReadiness | undefined;
+  message: string;
+  backendVersion?: string | undefined;
+  provider?: string | undefined;
+  model?: string | null | undefined;
+  ollamaAvailable?: boolean | undefined;
+  modelAvailable?: boolean | undefined;
+  installedModels?: string[] | undefined;
+  checkedAt?: string | undefined;
+}
 export interface JarvisApi {
   readonly simulated: boolean;
-  health(): Promise<{ connected: boolean; message: string }>;
+  health(): Promise<HealthStatus>;
   system(): Promise<SystemStatus>;
   tasks(): Promise<Task[]>;
   agents(): Promise<Agent[]>;
   memories(): Promise<Memory[]>;
   settings(): Promise<Partial<Settings>>;
   saveSettings(value: Settings): Promise<void>;
-  stream(message: string, signal: AbortSignal): AsyncIterable<string>;
+  stream(message: string, signal: AbortSignal, options?: StreamOptions): AsyncIterable<string>;
 }
+export const initialBackendStatus: HealthStatus = {
+  connected: false,
+  status: "backend_unreachable",
+  message: "Backend non ancora verificato.",
+};
 export const emptySystem: SystemStatus = {
   backend: false,
   model: null,
