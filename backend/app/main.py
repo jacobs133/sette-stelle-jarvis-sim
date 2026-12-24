@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -20,6 +22,8 @@ from app.memory.base import MemoryManager, NoOpMemoryManager
 from app.providers.base import ModelProvider
 from app.providers.registry import create_model_provider
 from app.services.chat import ChatService
+from app.voice.registry import VoiceRegistry, build_default_voice_registry
+from app.voice.service import VoiceService
 
 logger = logging.getLogger("jarvis.http")
 
@@ -29,6 +33,8 @@ def create_app(
     settings: Settings | None = None,
     provider: ModelProvider | None = None,
     memory_manager: MemoryManager | None = None,
+    voice_registry: VoiceRegistry | None = None,
+    voice_service: VoiceService | None = None,
 ) -> FastAPI:
     """Factory dell'app FastAPI, utile sia in produzione locale sia nei test."""
     active_settings = settings or get_settings()
@@ -41,17 +47,32 @@ def create_app(
         settings=active_settings,
         memory_manager=active_memory,
     )
+    active_voice_registry = voice_registry or build_default_voice_registry()
+    active_voice_service = voice_service or VoiceService(
+        settings=active_settings,
+        registry=active_voice_registry,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await active_voice_service.aclose()
 
     app = FastAPI(
         title=active_settings.app_name,
         version=__version__,
-        description="Backend locale e indipendente per JARVIS (Fase 1).",
+        description="Backend locale e indipendente per JARVIS (Fase 1 + infrastruttura vocale V2).",
+        lifespan=lifespan,
     )
 
     app.state.settings = active_settings
     app.state.provider = active_provider
     app.state.memory_manager = active_memory
     app.state.chat_service = chat_service
+    app.state.voice_registry = active_voice_registry
+    app.state.voice_service = active_voice_service
 
     app.add_middleware(
         CORSMiddleware,

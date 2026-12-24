@@ -12,5 +12,15 @@
 ## Dipendenze aggiunte
 react-markdown 10.1.0 e remark-gfm 4.0.1. React, TypeScript, Vite, Tailwind, Lucide, Radix, Sonner, TanStack, Nitro e test runner erano nel template. Il package di configurazione della preview resta solo per compatibilità con l'editor; la configurazione standalone non lo importa.
 
-## Non in uso
-Tauri, Python, FastAPI, WebSocket, Ollama, llama.cpp, Whisper.cpp, SQLite, database vettoriale e cifratura: tecnologie future documentate, nessun servizio falso implementato. Nessuna dipendenza cloud AI/database introdotta.
+## In uso nel backend (`backend/`)
+- Python (>= 3.11; target locale Windows 11 Python 3.14.4) + FastAPI + Pydantic v2 / `pydantic-settings` + `httpx`.
+- Ollama locale (`127.0.0.1:11434`, modello configurato localmente dall'utente, es. `qwen3.5:27b`) con streaming reale NDJSON (V1).
+- Infrastruttura vocale astratta V2 (`backend/app/voice/`): nessuna libreria audio o motore STT/TTS/VAD installato in questa fase.
+
+## Tecnologie vocali candidate (non installate — dettagli in `VOICE_ARCHITECTURE.md`)
+- **STT (V3):** `faster-whisper` (MIT) + `CTranslate2` (MIT), inizialmente su CPU (`JARVIS_VOICE_DEVICE=cpu`) per preservare la VRAM RTX 4090 dedicata a `qwen3.5:27b`. Compatibilità Windows CPython 3.14 verificata solo a livello documentale, non ancora testata localmente.
+- **VAD (V4):** `Silero VAD` (`silero_vad.onnx`, MIT) eseguito con `onnxruntime` (MIT) **senza PyTorch**.
+- **TTS (V3):** `Piper` come eseguibile standalone locale (`rhasspy/piper` archiviato MIT vs `OHF-Voice/piper1-gpl` attivo GPL-3.0-or-later con `espeak-ng` integrato).
+
+## Non ancora in uso
+Tauri 2, WebSocket, SSE strutturato, llama.cpp, SQLite, database vettoriale, cifratura e motori vocali reali (`faster-whisper`, `onnxruntime`, `Piper`). Nessuna dipendenza cloud AI/database introdotta.

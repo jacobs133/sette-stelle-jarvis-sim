@@ -18,6 +18,13 @@
 - **Nessuna esecuzione di comandi o accesso a file:** il backend non utilizza shell, sottoprocessi, accesso al filesystem né tool calling in questa fase.
 - **Header sicuri:** `X-Content-Type-Options: nosniff` e `Cache-Control: no-store` su tutte le risposte `/api/`.
 
+## Protezioni dell'infrastruttura vocale (V2)
+- **Disabilitata di default:** `JARVIS_VOICE_ENABLED=false`, nessun microfono aperto, nessun WebSocket, nessun eseguibile o libreria vocale installati/avviati.
+- **Audio progettato solo in memoria:** `AudioBuffer` trasporta esclusivamente `bytes` in RAM; nessun percorso filesystem né scrittura automatica di audio su disco.
+- **Logging privo di dati personali/audio:** nei log JSON strutturati è ammesso solo il metadato tecnico `voice_component` (`stt`, `tts`, `vad`, `session_manager`), mai campioni audio, trascrizioni o testo da sintetizzare.
+- **Configurazione validata e CPU-first:** `JARVIS_VOICE_*` valida nomi provider, codice lingua, frequenza di campionamento, canali e limiti di durata (`max_audio_seconds <= max_session_seconds`). Predefinito `cpu` per non alterare la gestione GPU/VRAM di Ollama.
+- **Nessuna esecuzione di comandi di sistema:** nessun subprocesso o accesso arbitrario al filesystem è introdotto in V2. Per il futuro TTS standalone (V3) sarà obbligatorio usare percorsi espliciti configurati server-side e passaggio testo via `stdin` (mai shell).
+
 ## Da aggiungere prima dell'accesso remoto (Android / iOS / rete locale)
 - Autenticazione / pairing sicuro con token e revoca dispositivi.
 - Trasporto cifrato (HTTPS / TLS).

@@ -27,6 +27,7 @@ _ALLOWED_EXTRA_KEYS = frozenset(
         "message_id",
         "error_code",
         "readiness",
+        "voice_component",
     }
 )
 

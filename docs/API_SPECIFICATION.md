@@ -10,6 +10,7 @@ Base locale: `http://127.0.0.1:8000` (configurabile nel frontend tramite `VITE_J
 | `GET` | `/api/v1/providers/ollama/health` | **Implementato (Fase 1)** | Verifica dettagliata di Ollama: `{ provider, status, available, model_available, configured_model, installed_models, message, checked_at }` |
 | `POST` | `/api/v1/chat` | **Implementato (Fase 1)** | Risposta JSON completa (non-streaming) con `conversation_id`, `message_id`, `role`, `reply`, `provider`, `model`, `duration_ms`, `streamed: false` |
 | `POST` | `/api/v1/chat/stream` | **Implementato (Streaming reale V1)** | Streaming incrementale reale da Ollama (NDJSON `POST /api/chat` con `stream: true`) inoltrato in `text/plain; charset=utf-8` per piena compatibilità con `HttpAdapter.stream()`; restituisce header `X-Jarvis-Streamed: true` |
+| `GET` | `/api/v1/voice/health` | **Implementato (Infrastruttura V2)** | Stato reale del sottosistema vocale (`disabled`, `unconfigured`, `degraded`, `ready`, `error`), stato dettagliato di `stt`, `tts`, `vad`, provider selezionati, capacità realmente disponibili (`[]` in V2) ed eventuali errori di inizializzazione |
 
 ## Stati di disponibilità (`status`)
 
@@ -81,8 +82,33 @@ event: error
 data: {"code":"provider_timeout","error":"Il modello ha superato il tempo limite."}
 ```
 
+## Stato infrastruttura vocale (`GET /api/v1/voice/health` — V2)
+
+Restituisce sempre lo stato reale senza mai dichiarare disponibile un provider placeholder:
+
+```json
+{
+  "enabled": false,
+  "status": "disabled",
+  "mode": "push_to_talk",
+  "language": "it",
+  "device": "cpu",
+  "sample_rate": 16000,
+  "channels": 1,
+  "max_session_seconds": 300,
+  "max_audio_seconds": 30,
+  "capabilities": [],
+  "errors": [],
+  "stt": { "provider": "disabled", "status": "disabled", "configured": false, "initialized": false, "available": false, "capabilities": [], "message": "...", "error_code": null },
+  "tts": { "provider": "disabled", "status": "disabled", "configured": false, "initialized": false, "available": false, "capabilities": [], "message": "...", "error_code": null },
+  "vad": { "provider": "disabled", "status": "disabled", "configured": false, "initialized": false, "available": false, "capabilities": [], "message": "...", "error_code": null },
+  "checked_at": "2026-01-01T00:00:00Z"
+}
+```
+
 ## Endpoint non ancora implementati (fasi successive)
 
+- Endpoint vocali V3/V4 (trascrizione Push-to-Talk, sintesi vocale, sessioni continue / WebSocket)
 - `GET /api/v1/system` (telemetria hardware reale CPU/GPU/VRAM/RAM/Storage)
 - `GET/POST/PATCH/DELETE /api/v1/memories` (richiede SQLite)
 - `GET /api/v1/tasks`, `POST /api/v1/tasks/:id/cancel`

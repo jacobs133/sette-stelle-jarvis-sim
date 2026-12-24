@@ -8,12 +8,17 @@ e non accetta mai URL di Ollama provenienti dal frontend.
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ALLOWED_VOICE_SAMPLE_RATES = frozenset({8000, 16000, 22050, 24000, 44100, 48000})
+_VOICE_PROVIDER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_VOICE_LANGUAGE_PATTERN = re.compile(r"^[a-z]{2,3}(-[a-z]{2,4})?$")
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -52,6 +57,20 @@ class Settings(BaseSettings):
     max_history_messages: int = Field(default=30, ge=0, le=100)
     max_message_chars: int = Field(default=10_000, ge=100, le=50_000)
     max_total_context_chars: int = Field(default=40_000, ge=1_000, le=200_000)
+
+    # Infrastruttura vocale (V2): disattivata per impostazione predefinita.
+    # Dispositivo predefinito CPU per non contendere VRAM a qwen3.5:27b su RTX 4090.
+    voice_enabled: bool = False
+    voice_stt_provider: str = Field(default="disabled", min_length=1, max_length=64)
+    voice_tts_provider: str = Field(default="disabled", min_length=1, max_length=64)
+    voice_vad_provider: str = Field(default="disabled", min_length=1, max_length=64)
+    voice_mode: Literal["push_to_talk", "continuous"] = "push_to_talk"
+    voice_language: str = Field(default="it", min_length=2, max_length=16)
+    voice_device: Literal["cpu", "cuda", "auto"] = "cpu"
+    voice_max_session_seconds: int = Field(default=300, ge=10, le=3600)
+    voice_max_audio_seconds: int = Field(default=30, ge=1, le=300)
+    voice_sample_rate: int = Field(default=16000)
+    voice_channels: int = Field(default=1, ge=1, le=2)
 
     @field_validator("host")
     @classmethod
@@ -100,6 +119,42 @@ class Settings(BaseSettings):
             if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
                 raise ValueError(f"Origine CORS non valida (deve essere solo schema+host+porta): {origin}")
         return ",".join(origin.rstrip("/") for origin in origins)
+
+    @field_validator("voice_stt_provider", "voice_tts_provider", "voice_vad_provider")
+    @classmethod
+    def validate_voice_provider_name(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not _VOICE_PROVIDER_PATTERN.fullmatch(cleaned):
+            raise ValueError(
+                "I nomi provider vocali accettano solo lettere minuscole, numeri, '-' e '_'."
+            )
+        return cleaned
+
+    @field_validator("voice_language")
+    @classmethod
+    def validate_voice_language(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not _VOICE_LANGUAGE_PATTERN.fullmatch(cleaned):
+            raise ValueError(
+                "JARVIS_VOICE_LANGUAGE deve essere un codice lingua valido (es. 'it')."
+            )
+        return cleaned
+
+    @field_validator("voice_sample_rate")
+    @classmethod
+    def validate_voice_sample_rate(cls, value: int) -> int:
+        if value not in ALLOWED_VOICE_SAMPLE_RATES:
+            allowed = ", ".join(str(rate) for rate in sorted(ALLOWED_VOICE_SAMPLE_RATES))
+            raise ValueError(f"JARVIS_VOICE_SAMPLE_RATE non valido. Valori ammessi: {allowed}.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_voice_durations(self) -> Settings:
+        if self.voice_max_audio_seconds > self.voice_max_session_seconds:
+            raise ValueError(
+                "JARVIS_VOICE_MAX_AUDIO_SECONDS non può superare JARVIS_VOICE_MAX_SESSION_SECONDS."
+            )
+        return self
 
     @property
     def cors_origin_list(self) -> list[str]:

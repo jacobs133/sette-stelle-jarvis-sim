@@ -86,3 +86,27 @@ class FeatureNotImplementedError(JarvisError):
         code: str = "not_implemented",
     ) -> None:
         super().__init__(message, code=code, status_code=status.HTTP_501_NOT_IMPLEMENTED)
+
+
+class VoiceProviderNotFoundError(JarvisError):
+    """Il provider vocale richiesto non è registrato nel VoiceRegistry."""
+
+    def __init__(
+        self,
+        message: str = "Il provider vocale configurato non è disponibile.",
+        *,
+        code: str = "voice_provider_missing",
+    ) -> None:
+        super().__init__(message, code=code, status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+class VoiceComponentUnavailableError(JarvisError):
+    """Un componente vocale richiesto non è disponibile o non è inizializzato."""
+
+    def __init__(
+        self,
+        message: str = "Il componente vocale richiesto non è disponibile.",
+        *,
+        code: str = "voice_component_unavailable",
+    ) -> None:
+        super().__init__(message, code=code, status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
