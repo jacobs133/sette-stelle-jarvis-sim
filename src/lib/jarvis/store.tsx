@@ -132,6 +132,7 @@ function useJarvisState() {
   const appUpdater = useAppUpdater(
     desktopStatus?.appVersion ?? "0.2.0",
     desktopStatus?.updaterReady ?? false,
+    desktopStatus !== null,
   );
 
   return {

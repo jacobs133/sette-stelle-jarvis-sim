@@ -111,11 +111,12 @@ jobs:
             }
           }
 
-      - name: Configure Tauri Updater signing (if Secrets are set)
+      - name: Configure Tauri Updater signing
         shell: pwsh
         env:
-          TAURI_UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY || secrets.TAURI_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          REQUIRE_UPDATER_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
         run: node scripts/configure-updater.mjs
 
       - name: Build NSIS installer and publish signed GitHub Release (on tags)
@@ -128,11 +129,22 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "JARVIS Desktop ${{ github.ref_name }}"
-          releaseBody: "Aggiornamento desktop Windows NSIS (.exe) di JARVIS con supporto memoria personale persistente (V4), voce locale (V3) e auto-updater firmato."
+          releaseBody: "Aggiornamento desktop Windows NSIS (.exe) firmato di JARVIS con supporto memoria personale persistente (V4), voce locale (V3) e auto-updater Tauri 2."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
           args: --bundles nsis
+
+      - name: Verify signed updater artifacts (on tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $dir = Join-Path $PWD "src-tauri\target\release\bundle\nsis"
+          $exes = Get-ChildItem -Path $dir -Filter "*.exe" -ErrorAction SilentlyContinue
+          $sigs = Get-ChildItem -Path $dir -Filter "*.sig" -ErrorAction SilentlyContinue
+          if (-not $exes -or $exes.Count -eq 0) { throw "Installer NSIS (.exe) non trovato in $dir" }
+          if (-not $sigs -or $sigs.Count -eq 0) { throw "Firma updater (.sig) non generata in $dir" }
+          Write-Host "Artefatti firmati verificati: $($exes.Name -join ', ') | $($sigs.Name -join ', ')"
 
       - name: Build NSIS installer (manual run)
         if: "!startsWith(github.ref, 'refs/tags/v')"

@@ -55,7 +55,10 @@ pub fn save_preferences(data_dir: &Path, prefs: &UpdaterPreferences) -> Result<U
 /// Restituisce `true` solo se la configurazione Tauri incorpora una chiave pubblica
 /// Ed25519 valida e un endpoint HTTPS per gli aggiornamenti firmati.
 pub fn is_updater_configured(app: &AppHandle) -> bool {
-    let Some(cfg) = app.config().plugins.0.get("updater") else {
+    let Ok(plugins_json) = serde_json::to_value(&app.config().plugins) else {
+        return false;
+    };
+    let Some(cfg) = plugins_json.get("updater") else {
         return false;
     };
     let pubkey_ok = cfg

@@ -42,7 +42,7 @@ const DEFAULT_PREFS: UpdaterPreferences = {
   checkIntervalHours: 6,
 };
 
-export function useAppUpdater(currentVersion: string, updaterReady: boolean) {
+export function useAppUpdater(currentVersion: string, updaterReady: boolean, desktopLoaded = true) {
   const [state, setState] = useState<AppUpdaterState>({
     status: "idle",
     currentVersion,
@@ -59,6 +59,7 @@ export function useAppUpdater(currentVersion: string, updaterReady: boolean) {
     updaterReady,
   });
 
+  const [prefsLoaded, setPrefsLoaded] = useState(!isTauriDesktop());
   const pendingUpdateRef = useRef<Update | null>(null);
   const autoCheckedRef = useRef(false);
   const prefsRef = useRef<UpdaterPreferences>(DEFAULT_PREFS);
@@ -79,6 +80,9 @@ export function useAppUpdater(currentVersion: string, updaterReady: boolean) {
       })
       .catch(() => {
         /* Usa default sicuri se il file non esiste ancora */
+      })
+      .finally(() => {
+        if (!cancelled) setPrefsLoaded(true);
       });
     return () => {
       cancelled = true;
@@ -251,13 +255,14 @@ export function useAppUpdater(currentVersion: string, updaterReady: boolean) {
     await saveDesktopUpdaterPreferences(next);
   }, []);
 
-  // Controllo immediato all'avvio dell'app desktop (se abilitato).
+  // Controllo immediato all'avvio dell'app desktop (solo dopo aver caricato stato runtime e preferenze).
   useEffect(() => {
     if (!isTauriDesktop() || autoCheckedRef.current) return;
+    if (!desktopLoaded || !prefsLoaded) return;
     if (!state.preferences.autoCheckOnStart) return;
     autoCheckedRef.current = true;
     void checkForUpdates({ silentIfUpToDate: false });
-  }, [checkForUpdates, state.preferences.autoCheckOnStart, updaterReady]);
+  }, [checkForUpdates, desktopLoaded, prefsLoaded, state.preferences.autoCheckOnStart]);
 
   // Controlli periodici in background mentre l'applicazione resta aperta.
   useEffect(() => {
