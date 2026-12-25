@@ -75,7 +75,7 @@ pub fn check_ollama(endpoint: &str) -> OllamaStatus {
         }
         Err(_) => OllamaStatus {
             available: false,
-            endpoint: clean_endpoint,
+            endpoint: clean_endpoint.clone(),
             models: Vec::new(),
             error: Some(format!(
                 "Ollama non è raggiungibile su {clean_endpoint}. Verifica che Ollama sia installato e avviato."
