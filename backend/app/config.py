@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -46,6 +47,8 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535)
     cors_origins: str = DEFAULT_CORS_ORIGINS
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    # Cartella dati persistente (es. %LOCALAPPDATA%\JARVIS su Windows desktop).
+    data_dir: str | None = None
 
     model_provider: Literal["ollama"] = "ollama"
     ollama_url: str = "http://127.0.0.1:11434"
@@ -159,6 +162,16 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    def ensure_data_dirs(self) -> Path | None:
+        """Crea le sottocartelle persistenti locali se ``JARVIS_DATA_DIR`` è impostata."""
+        if not self.data_dir or not self.data_dir.strip():
+            return None
+        base = Path(self.data_dir.strip()).expanduser()
+        base.mkdir(parents=True, exist_ok=True)
+        for subdir in ("memory", "settings", "database", "voice_models", "logs"):
+            (base / subdir).mkdir(parents=True, exist_ok=True)
+        return base
 
 
 @lru_cache(maxsize=1)

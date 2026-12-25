@@ -1,3 +1,5 @@
+import { isTauriDesktop, tauriPlatform } from "./tauri-platform";
+
 /** Porte native future. Le capacità web sono dichiarate, non simulate. */
 export interface PlatformPort {
   readonly kind: "web" | "tauri" | "mobile";
@@ -16,3 +18,6 @@ export const webPlatform: PlatformPort = {
     throw new Error("Accesso nativo ai file non implementato nel client web.");
   },
 };
+export function getActivePlatform(): PlatformPort {
+  return isTauriDesktop() ? tauriPlatform : webPlatform;
+}

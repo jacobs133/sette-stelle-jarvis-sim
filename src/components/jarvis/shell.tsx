@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { useJarvis } from "@/lib/jarvis/store";
+import { DesktopStatusBanner } from "./desktop-status-banner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 export const navigation = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
@@ -32,7 +33,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const [menu, setMenu] = useState(false);
   const [notice, setNotice] = useState(false);
   const [ready, setReady] = useState(false);
-  const { settings, backendStatus } = useJarvis();
+  const { settings, backendStatus, desktopStatus } = useJarvis();
   useEffect(() => setReady(true), []);
   const current = navigation.find((n) => n.to === path)?.label ?? "JARVIS";
   const backendBadgeLabel =
@@ -96,8 +97,8 @@ export function Shell({ children }: { children: ReactNode }) {
             <Settings size={15} />
           </div>
           <div className="sidebar-version">
-            <span>JARVIS v0.1.0</span>
-            <span>FRONTEND</span>
+            <span>JARVIS v{desktopStatus?.appVersion ?? "0.1.0"}</span>
+            <span>{desktopStatus ? "DESKTOP" : "FRONTEND"}</span>
           </div>
         </div>
       </aside>
@@ -139,14 +140,16 @@ export function Shell({ children }: { children: ReactNode }) {
             </button>
           </div>
         </header>
+        <DesktopStatusBanner />
         <main>{children}</main>
         <footer className="footer">
           <span>
             <ShieldCheck size={12} /> Nessuna connessione a servizi cloud
           </span>
           <span>
-            LOCAL-FIRST <span className="tiny-dot">•</span> FRONTEND WEB{" "}
-            <span className="tiny-dot">•</span> v0.1.0
+            LOCAL-FIRST <span className="tiny-dot">•</span>{" "}
+            {desktopStatus ? "DESKTOP WINDOWS" : "FRONTEND WEB"} <span className="tiny-dot">•</span>{" "}
+            v{desktopStatus?.appVersion ?? "0.1.0"}
           </span>
         </footer>
       </div>
