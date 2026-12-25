@@ -385,8 +385,8 @@ fn pick_free_port(preferred: u16) -> Result<u16, String> {
 fn probe_jarvis_health(port: u16) -> bool {
     let url = format!("http://127.0.0.1:{port}/api/v1/health");
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(500))
-        .timeout_read(Duration::from_millis(900))
+        .timeout_connect(Duration::from_millis(800))
+        .timeout_read(Duration::from_millis(5000))
         .build();
     match agent.get(&url).call() {
         Ok(resp) if resp.status() == 200 => resp

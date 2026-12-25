@@ -63,25 +63,47 @@ jobs:
         run: |
           $exe = Join-Path $PWD "backend\dist\jarvis-backend\jarvis-backend.exe"
           if (-not (Test-Path $exe)) { throw "Binario backend non trovato: $exe" }
+          $dataDir = Join-Path $env:RUNNER_TEMP "jarvis-smoke-data"
+          New-Item -ItemType Directory -Force -Path (Join-Path $dataDir "logs") | Out-Null
+          $outLog = Join-Path $dataDir "logs\smoke-stdout.log"
+          $errLog = Join-Path $dataDir "logs\smoke-stderr.log"
+          $appLog = Join-Path $dataDir "logs\backend.log"
           $env:JARVIS_HOST = "127.0.0.1"
           $env:JARVIS_PORT = "18765"
           $env:JARVIS_CORS_ORIGINS = "http://tauri.localhost,https://tauri.localhost"
-          $env:JARVIS_DATA_DIR = Join-Path $env:RUNNER_TEMP "jarvis-smoke-data"
-          $proc = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+          $env:JARVIS_DATA_DIR = $dataDir
+          $proc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe -Parent) -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+          $lastErr = ""
           try {
             $ok = $false
-            for ($i = 0; $i -lt 40; $i++) {
-              Start-Sleep -Milliseconds 500
-              if ($proc.HasExited) { throw "Il backend impacchettato è terminato prematuramente (exit $($proc.ExitCode))" }
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($proc.HasExited) {
+                $lastErr = "Processo terminato prematuramente (exit $($proc.ExitCode))"
+                break
+              }
               try {
-                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/health" -TimeoutSec 2
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/health" -TimeoutSec 6
                 if ($null -ne $resp.message) {
                   $ok = $true
                   break
                 }
-              } catch { }
+                $lastErr = "Risposta senza campo message: $($resp | ConvertTo-Json -Compress)"
+              } catch {
+                $lastErr = $_.Exception.Message
+              }
+              Start-Sleep -Milliseconds 500
             }
-            if (-not $ok) { throw "Smoke test /api/v1/health fallito: timeout" }
+            if (-not $ok) {
+              Write-Host "=== ULTIMO ERRORE ==="
+              Write-Host $lastErr
+              foreach ($f in @($appLog, $outLog, $errLog)) {
+                if (Test-Path $f) {
+                  Write-Host "=== $f ==="
+                  Get-Content $f -Tail 120
+                }
+              }
+              throw "Smoke test /api/v1/health fallito: $lastErr"
+            }
             Write-Host "Smoke test backend OK: $($resp.message)"
           } finally {
             if ($proc -and -not $proc.HasExited) {

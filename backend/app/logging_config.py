@@ -59,9 +59,13 @@ def configure_logging(level: str = "INFO") -> None:
     logger.propagate = False
 
     if not logger.handlers:
-        handler = logging.StreamHandler(stream=sys.stdout)
-        handler.setFormatter(JsonLogFormatter())
+        if sys.stdout is not None:
+            handler: logging.Handler = logging.StreamHandler(stream=sys.stdout)
+            handler.setFormatter(JsonLogFormatter())
+        else:
+            handler = logging.NullHandler()
         logger.addHandler(handler)
     else:
         for handler in logger.handlers:
-            handler.setFormatter(JsonLogFormatter())
+            if not isinstance(handler, logging.NullHandler):
+                handler.setFormatter(JsonLogFormatter())
