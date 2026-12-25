@@ -37,7 +37,7 @@ Il percorso viene creato automaticamente sia da `src-tauri/src/storage.rs` sia d
 
 Il workflow `.github/workflows/windows-release.yml` gira su `windows-latest` e:
 
-1. Installa le dipendenze frontend (`npm install --no-audit --no-fund`).
+1. Installa le dipendenze frontend usando il lockfile bloccato del repository (`bun install --frozen-lockfile`).
 2. Compila il backend Python con PyInstaller `--onedir` (`backend/packaging/jarvis_backend.spec`).
 3. Esegue uno **smoke test reale** avviando `jarvis-backend.exe` e verificando `GET /api/v1/health`.
 4. Compila il frontend SPA (`npm run build:tauri`) e genera l'installer NSIS `.exe` (`currentUser`, italiano/inglese) con Tauri 2.
