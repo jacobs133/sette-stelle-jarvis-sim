@@ -1,0 +1,357 @@
+"""Endpoint REST per JARVIS Advanced Personal Memory (V4).
+
+Espone CRUD completo, ricerca ibrida FTS5 + semantica, collegamenti nel grafo,
+cronologia conversazioni separata, policy di auto-apprendimento, backup/ripristino,
+verifica integrità ed export/import JSON.
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from app.memory.base import ALL_MEMORY_KINDS, MemoryKind, MemoryRecord, MemoryStatus
+from app.memory.sqlite_manager import SQLiteMemoryManager
+from app.schemas.memory import (
+    MemoryCreateRequest,
+    MemoryImportRequest,
+    MemoryItemDto,
+    MemoryLinkCreateRequest,
+    MemoryLinkDto,
+    MemoryPolicyUpdateRequest,
+    MemoryRestoreRequest,
+    MemoryUpdateRequest,
+)
+
+router = APIRouter(prefix="/memory", tags=["memory"])
+
+
+def _get_manager(request: Request) -> SQLiteMemoryManager:
+    manager = getattr(request.app.state, "memory_manager", None)
+    if not isinstance(manager, SQLiteMemoryManager):
+        raise HTTPException(
+            status_code=503,
+            detail="La memoria personale persistente non è attiva in questa configurazione.",
+        )
+    return manager
+
+
+def _to_dto(record: MemoryRecord) -> MemoryItemDto:
+    return MemoryItemDto(
+        id=record.id,
+        kind=record.kind,
+        title=record.title,
+        content=record.content,
+        source=record.source,
+        epistemic_status=record.epistemic_status,
+        confidence=record.confidence,
+        importance=record.importance,
+        sensitivity=record.sensitivity,
+        status=record.status,
+        project_id=record.project_id,
+        conversation_id=record.conversation_id,
+        source_message_id=record.source_message_id,
+        supersedes_id=record.supersedes_id,
+        superseded_by_id=record.superseded_by_id,
+        valid_from=record.valid_from,
+        valid_until=record.valid_until,
+        event_date=record.event_date,
+        tags=list(record.tags),
+        access_count=record.access_count,
+        last_accessed_at=record.last_accessed_at,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+        score=record.score,
+        match_reason=record.match_reason,
+    )
+
+
+@router.get("/stats")
+async def get_memory_stats(request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    return manager.get_stats()
+
+
+@router.get("/items", response_model=list[MemoryItemDto])
+async def list_memory_items(
+    request: Request,
+    q: str = Query(default=""),
+    kind: MemoryKind | None = Query(default=None),
+    status: MemoryStatus | None = Query(default=None),
+    project_id: str | None = Query(default=None),
+    include_superseded: bool = Query(default=True),
+    include_sensitive: bool = Query(default=True),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> list[MemoryItemDto]:
+    manager = _get_manager(request)
+    if q.strip():
+        kinds = (kind,) if kind is not None else ALL_MEMORY_KINDS
+        items = await manager.search_hybrid(
+            q,
+            project_id=project_id,
+            kinds=kinds,
+            limit=limit,
+            include_sensitive=include_sensitive,
+            include_superseded=include_superseded,
+        )
+        if status is not None:
+            items = [m for m in items if m.status == status]
+        return [_to_dto(m) for m in items]
+
+    items = manager.list_memories(
+        kind=kind,
+        status=status,
+        project_id=project_id,
+        include_superseded=include_superseded,
+        include_sensitive=include_sensitive,
+        limit=limit,
+    )
+    return [_to_dto(m) for m in items]
+
+
+@router.get("/recall")
+async def recall_topic(
+    request: Request,
+    topic: str = Query(min_length=1, max_length=200),
+    limit: int = Query(default=12, ge=1, le=40),
+) -> dict[str, object]:
+    manager = _get_manager(request)
+    items = await manager.search_hybrid(
+        topic,
+        limit=limit,
+        include_sensitive=False,
+        include_superseded=True,
+    )
+    return {"topic": topic, "count": len(items), "items": [_to_dto(m).model_dump() for m in items]}
+
+
+@router.get("/items/{memory_id}", response_model=MemoryItemDto)
+async def get_memory_item(memory_id: str, request: Request) -> MemoryItemDto:
+    manager = _get_manager(request)
+    item = manager.get_memory(memory_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Ricordo non trovato.")
+    return _to_dto(item)
+
+
+@router.post("/items", response_model=MemoryItemDto, status_code=201)
+async def create_memory_item(payload: MemoryCreateRequest, request: Request) -> MemoryItemDto:
+    manager = _get_manager(request)
+    try:
+        record = await manager.create_memory(
+            kind=payload.kind,
+            title=payload.title,
+            content=payload.content,
+            source=payload.source,
+            epistemic_status=payload.epistemic_status,
+            confidence=payload.confidence,
+            importance=payload.importance,
+            sensitivity=payload.sensitivity,
+            project_id=payload.project_id,
+            valid_from=payload.valid_from,
+            valid_until=payload.valid_until,
+            event_date=payload.event_date,
+            tags=payload.tags,
+            supersedes_id=payload.supersedes_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _to_dto(record)
+
+
+@router.patch("/items/{memory_id}", response_model=MemoryItemDto)
+async def update_memory_item(
+    memory_id: str,
+    payload: MemoryUpdateRequest,
+    request: Request,
+) -> MemoryItemDto:
+    manager = _get_manager(request)
+    fields = payload.model_dump(exclude_unset=True)
+    updated = manager.update_memory(memory_id, **fields)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Ricordo non trovato.")
+    return _to_dto(updated)
+
+
+@router.delete("/items/{memory_id}")
+async def delete_memory_item(memory_id: str, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    if not manager.delete_memory(memory_id):
+        raise HTTPException(status_code=404, detail="Ricordo non trovato.")
+    return {"deleted": True, "id": memory_id}
+
+
+@router.delete("/categories/{kind}")
+async def delete_memory_category(kind: MemoryKind, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    count = manager.delete_category(kind)
+    return {"deleted": count, "kind": kind}
+
+
+@router.delete("/all")
+async def wipe_all_memory(
+    request: Request,
+    confirm: bool = Query(default=False),
+    include_conversations: bool = Query(default=False),
+) -> dict[str, object]:
+    if not confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Conferma esplicita richiesta (confirm=true) per cancellare la memoria.",
+        )
+    manager = _get_manager(request)
+    return manager.wipe_all(include_conversations=include_conversations)
+
+
+@router.get("/links", response_model=list[MemoryLinkDto])
+async def list_memory_links(
+    request: Request,
+    memory_id: str | None = Query(default=None),
+) -> list[MemoryLinkDto]:
+    manager = _get_manager(request)
+    links = manager.get_links_for_memory(memory_id) if memory_id else manager.list_all_links()
+    return [
+        MemoryLinkDto(
+            id=lnk.id,
+            source_id=lnk.source_id,
+            target_id=lnk.target_id,
+            relation=lnk.relation,
+            weight=lnk.weight,
+            reason=lnk.reason,
+            created_at=lnk.created_at,
+        )
+        for lnk in links
+    ]
+
+
+@router.post("/links", response_model=MemoryLinkDto, status_code=201)
+async def create_memory_link(payload: MemoryLinkCreateRequest, request: Request) -> MemoryLinkDto:
+    manager = _get_manager(request)
+    lnk = manager.create_link(
+        source_id=payload.source_id,
+        target_id=payload.target_id,
+        relation=payload.relation,
+        weight=payload.weight,
+        reason=payload.reason,
+    )
+    if lnk is None:
+        raise HTTPException(status_code=400, detail="Impossibile creare il collegamento richiesto.")
+    return MemoryLinkDto(
+        id=lnk.id,
+        source_id=lnk.source_id,
+        target_id=lnk.target_id,
+        relation=lnk.relation,
+        weight=lnk.weight,
+        reason=lnk.reason,
+        created_at=lnk.created_at,
+    )
+
+
+@router.delete("/links/{link_id}")
+async def delete_memory_link(link_id: str, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    if not manager.delete_link(link_id):
+        raise HTTPException(status_code=404, detail="Collegamento non trovato.")
+    return {"deleted": True, "id": link_id}
+
+
+@router.get("/policy")
+async def get_memory_policy(request: Request) -> dict[str, object]:
+    return _get_manager(request).get_policy()
+
+
+@router.post("/policy")
+async def update_memory_policy(
+    payload: MemoryPolicyUpdateRequest,
+    request: Request,
+) -> dict[str, object]:
+    manager = _get_manager(request)
+    patch = payload.model_dump(exclude_unset=True)
+    return manager.update_policy(patch)
+
+
+@router.get("/backups")
+async def list_backups(request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    return {"backups_dir": str(manager.backups_dir), "items": manager.list_backups()}
+
+
+@router.post("/backups")
+async def create_backup(request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    path = manager.create_backup(reason="manual")
+    return {"created": path.name, "items": manager.list_backups()}
+
+
+@router.post("/backups/restore")
+async def restore_backup(payload: MemoryRestoreRequest, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    try:
+        return manager.restore_backup(payload.backup_name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/integrity")
+async def check_memory_integrity(request: Request) -> dict[str, object]:
+    return _get_manager(request).check_integrity()
+
+
+@router.get("/export")
+async def export_memory(
+    request: Request,
+    include_conversations: bool = Query(default=True),
+) -> dict[str, object]:
+    return _get_manager(request).export_data(include_conversations=include_conversations)
+
+
+@router.post("/import")
+async def import_memory(payload: MemoryImportRequest, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    try:
+        return manager.import_data(payload.payload, replace=payload.replace)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/conversations")
+async def list_stored_conversations(request: Request) -> list[dict[str, object]]:
+    manager = _get_manager(request)
+    return [
+        {
+            "id": c.id,
+            "title": c.title,
+            "project_id": c.project_id,
+            "topics": list(c.topics),
+            "message_count": c.message_count,
+            "created_at": c.created_at,
+            "updated_at": c.updated_at,
+        }
+        for c in manager.conversations.list_conversations()
+    ]
+
+
+@router.get("/conversations/{conversation_id}/messages")
+async def get_conversation_messages(conversation_id: str, request: Request) -> list[dict[str, object]]:
+    manager = _get_manager(request)
+    return [
+        {
+            "id": m.id,
+            "conversation_id": m.conversation_id,
+            "role": m.role,
+            "content": m.content,
+            "provider": m.provider,
+            "model": m.model,
+            "created_at": m.created_at,
+        }
+        for m in manager.conversations.get_messages(conversation_id)
+    ]
+
+
+@router.delete("/conversations/{conversation_id}")
+async def delete_stored_conversation(conversation_id: str, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    if not manager.conversations.delete_conversation(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversazione non trovata.")
+    return {"deleted": True, "id": conversation_id}

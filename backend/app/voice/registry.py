@@ -110,11 +110,14 @@ class VoiceRegistry:
 
 
 def build_default_voice_registry() -> VoiceRegistry:
-    """Restituisce un nuovo registry con i soli provider disabilitati di V2.
+    """Restituisce un nuovo registry con provider disabilitati e provider locali V3."""
+    from app.voice.providers import (
+        FasterWhisperSttProvider,
+        LocalVoiceSessionManager,
+        PiperTtsProvider,
+        SileroVadProvider,
+    )
 
-    I provider reali (es. ``faster_whisper``, ``piper``, ``silero_vad``) verranno
-    registrati qui in V3/V4 senza modificare ``ChatService`` o gli endpoint chat.
-    """
     registry = VoiceRegistry()
     registry.register_stt(
         "disabled",
@@ -129,4 +132,33 @@ def build_default_voice_registry() -> VoiceRegistry:
         lambda settings: DisabledVoiceActivityDetector(voice_enabled=settings.voice_enabled),
     )
     registry.register_session_manager("disabled", lambda _settings: DisabledVoiceSessionManager())
+
+    registry.register_stt(
+        "faster_whisper",
+        lambda settings: FasterWhisperSttProvider(
+            model_name=settings.voice_stt_model,
+            device=settings.voice_device,
+            compute_type=settings.voice_stt_compute_type,
+            cpu_threads=settings.voice_stt_cpu_threads,
+            language=settings.voice_language,
+            models_dir=settings.resolve_whisper_models_dir(),
+            offline_only=settings.voice_offline_only,
+        ),
+    )
+    registry.register_tts(
+        "piper",
+        lambda settings: PiperTtsProvider(
+            default_voice=settings.voice_tts_voice,
+            models_dir=settings.resolve_piper_models_dir(),
+            piper_bin=settings.voice_piper_bin,
+        ),
+    )
+    registry.register_vad(
+        "silero_vad",
+        lambda settings: SileroVadProvider(
+            model_path=settings.resolve_vad_model_path(),
+            threshold=settings.voice_vad_threshold,
+        ),
+    )
+    registry.register_session_manager("local", lambda _settings: LocalVoiceSessionManager())
     return registry

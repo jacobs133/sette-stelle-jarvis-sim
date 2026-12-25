@@ -1,8 +1,9 @@
-"""Contratto astratto ``MemoryManager`` per il futuro JARVIS Personal Memory.
+"""Contratto astratto ``MemoryManager`` per JARVIS Personal Memory (V4).
 
 Permette di integrare persistenza locale (SQLite + FTS5 + ricerca semantica),
-rilevamento duplicati/contraddizioni, correzioni e protezione dei dati sensibili
-senza riscrivere ``ChatService``, ``ModelProvider`` o gli endpoint ``/api/v1/chat``.
+rilevamento duplicati/contraddizioni, memoria temporale, collegamenti semantici,
+correzioni e protezione dei dati sensibili senza riscrivere ``ChatService``,
+``ModelProvider`` o gli endpoint ``/api/v1/chat``.
 """
 
 from __future__ import annotations
@@ -13,19 +14,51 @@ from datetime import datetime
 from typing import Literal
 
 MemoryKind = Literal[
-    "episodic",
-    "semantic",
-    "preference",
+    "personal",
     "project",
+    "conversational",
+    "semantic",
+    "temporal",
+    "preference",
     "procedural",
+    "episodic",
     "working",
 ]
 
-# Distinzione esplicita richiesta tra fatti dichiarati, deduzioni e ipotesi.
-EpistemicStatus = Literal["stated_fact", "inference", "hypothesis"]
+ALL_MEMORY_KINDS: tuple[MemoryKind, ...] = (
+    "personal",
+    "preference",
+    "project",
+    "conversational",
+    "semantic",
+    "temporal",
+    "procedural",
+    "episodic",
+    "working",
+)
+
+# Distinzione esplicita tra fatti dichiarati, preferenze, deduzioni, ipotesi e note temporanee.
+EpistemicStatus = Literal[
+    "stated_fact",
+    "preference",
+    "inference",
+    "hypothesis",
+    "temporary",
+]
 
 # Classificazione della sensibilità per filtrare cosa può entrare nel prompt.
 SensitivityLevel = Literal["normal", "sensitive", "restricted"]
+
+MemoryStatus = Literal["active", "superseded", "archived", "deleted"]
+
+MemoryLinkRelation = Literal[
+    "related_to",
+    "supports",
+    "contradicts",
+    "supersedes",
+    "part_of_project",
+    "derived_from",
+]
 
 MessageRole = Literal["system", "user", "assistant"]
 
@@ -41,12 +74,37 @@ class MemoryRecord:
     source: str
     epistemic_status: EpistemicStatus
     confidence: float
+    importance: float = 0.6
     sensitivity: SensitivityLevel = "normal"
+    status: MemoryStatus = "active"
     project_id: str | None = None
     conversation_id: str | None = None
+    source_message_id: str | None = None
     supersedes_id: str | None = None
+    superseded_by_id: str | None = None
+    valid_from: str | None = None
+    valid_until: str | None = None
+    event_date: str | None = None
+    tags: tuple[str, ...] = field(default_factory=tuple)
+    access_count: int = 0
+    last_accessed_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    score: float | None = None
+    match_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryLink:
+    """Collegamento semantico/temporale esplicito tra due ricordi."""
+
+    id: str
+    source_id: str
+    target_id: str
+    relation: MemoryLinkRelation
+    weight: float = 0.7
+    reason: str | None = None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,16 +114,11 @@ class MemoryRetrievalRequest:
     conversation_id: str
     query: str
     project_id: str | None = None
-    kinds: tuple[MemoryKind, ...] = (
-        "preference",
-        "project",
-        "semantic",
-        "procedural",
-        "episodic",
-        "working",
-    )
+    kinds: tuple[MemoryKind, ...] = ALL_MEMORY_KINDS
     limit: int = 8
     include_sensitive: bool = False
+    include_superseded: bool = False
+    max_context_chars: int = 2400
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,18 +126,43 @@ class MemoryContext:
     """Risultato del recupero automatico pronto per essere inserito nel contesto."""
 
     items: tuple[MemoryRecord, ...] = field(default_factory=tuple)
+    is_recall_query: bool = False
+    recall_topic: str | None = None
 
     def format_for_prompt(self) -> str:
         """Restituisce un blocco testuale compatto etichettato per il prompt."""
         if not self.items:
+            if self.is_recall_query and self.recall_topic:
+                return (
+                    f"L'utente ha chiesto cosa ricordi su '{self.recall_topic}', "
+                    "ma nella memoria personale locale non sono presenti ricordi pertinenti. "
+                    "Dichiaralo chiaramente senza inventare informazioni."
+                )
             return ""
-        lines = [
-            "Contesto di memoria personale locale (verifica sempre affidabilità e provenienza):"
-        ]
+
+        header = (
+            "L'utente ti sta chiedendo esplicitamente cosa ricordi. "
+            "Rispondi in modo fedele usando SOLO i ricordi elencati sotto, citando "
+            "categoria, affidabilità e stato (attuale o storico):"
+            if self.is_recall_query
+            else "Contesto di memoria personale locale (verifica sempre affidabilità e provenienza):"
+        )
+        lines = [header]
         for item in self.items:
+            meta_parts = [
+                item.kind,
+                item.epistemic_status,
+                f"affidabilità={item.confidence:.2f}",
+                f"stato={item.status}",
+            ]
+            if item.event_date:
+                meta_parts.append(f"data={item.event_date}")
+            if item.valid_until:
+                meta_parts.append(f"scadenza={item.valid_until}")
+            if item.project_id:
+                meta_parts.append(f"progetto={item.project_id}")
             lines.append(
-                f"- [{item.kind} | {item.epistemic_status} | affidabilità={item.confidence:.2f}] "
-                f"{item.title}: {item.content}"
+                f"- [{' | '.join(meta_parts)}] {item.title}: {item.content} (fonte: {item.source})"
             )
         return "\n".join(lines)
 
@@ -105,15 +183,7 @@ class MemoryTurnEvent:
 
 
 class MemoryManager(ABC):
-    """Porta astratta del Personal Memory System.
-
-    Le implementazioni future (es. ``SQLiteMemoryManager``) gestiranno:
-    - persistenza locale nelle 6 categorie di memoria;
-    - ricerca ibrida (full-text + semantica);
-    - rilevamento di informazioni nuove, duplicate o contraddittorie;
-    - aggiornamento tramite catena di sostituzione (``supersedes_id``);
-    - visualizzazione, modifica, esportazione, eliminazione e tutela dati sensibili.
-    """
+    """Porta astratta del Personal Memory System."""
 
     @property
     @abstractmethod
@@ -126,11 +196,11 @@ class MemoryManager(ABC):
 
     @abstractmethod
     async def record_turn(self, event: MemoryTurnEvent) -> None:
-        """Registra/analizza un turno completato (ingestione futura asincrona)."""
+        """Registra/analizza un turno completato."""
 
 
 class NoOpMemoryManager(MemoryManager):
-    """Implementazione inattiva di Fase 1: non conserva né recupera alcun ricordo."""
+    """Implementazione inattiva: non conserva né recupera alcun ricordo."""
 
     @property
     def persistent(self) -> bool:

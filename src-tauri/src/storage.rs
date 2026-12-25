@@ -3,7 +3,15 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Manager};
 
-const SUBDIRS: &[&str] = &["memory", "settings", "database", "voice_models", "logs"];
+const SUBDIRS: &[&str] = &[
+    "memory",
+    "memory/backups",
+    "memory/embeddings",
+    "settings",
+    "database",
+    "voice_models",
+    "logs",
+];
 
 /// Restituisce la cartella dati persistente dell'utente.
 /// Su Windows utilizza esplicitamente `%LOCALAPPDATA%\JARVIS`, separata dalla

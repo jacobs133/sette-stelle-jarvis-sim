@@ -18,7 +18,8 @@
     "start:standalone": "node .output/server/index.mjs",
     "dev:tauri": "vite --config vite.tauri.config.ts",
     "build:tauri": "vite build --config vite.tauri.config.ts && node scripts/prepare-tauri-dist.mjs",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "version:bump": "node scripts/bump-version.mjs"
   },
   "overrides": {
     "rolldown": "1.2.1",
@@ -60,6 +61,8 @@
     "@tanstack/router-plugin": "1.168.43",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/cli": "^2.13.1",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
@@ -105,5 +108,5 @@
     "vite": "8.1.7",
     "vitest": "^4.1.12"
   },
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

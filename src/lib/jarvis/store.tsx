@@ -16,6 +16,7 @@ import {
   restartDesktopBackend,
   type DesktopRuntimeStatus,
 } from "./tauri-platform";
+import { useAppUpdater } from "@/hooks/use-app-updater";
 export interface Message {
   id: string;
   role: "user" | "assistant";
@@ -128,6 +129,11 @@ function useJarvisState() {
     };
   }, [syncHealthFromDesktop, pollNonce]);
 
+  const appUpdater = useAppUpdater(
+    desktopStatus?.appVersion ?? "0.2.0",
+    desktopStatus?.updaterReady ?? false,
+  );
+
   return {
     memories,
     setMemories,
@@ -147,6 +153,7 @@ function useJarvisState() {
     refreshDesktopStatus,
     restartBackend,
     refreshOllama,
+    appUpdater,
   };
 }
 const Context = createContext<ReturnType<typeof useJarvisState> | null>(null);

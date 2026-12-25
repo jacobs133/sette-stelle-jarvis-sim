@@ -49,11 +49,36 @@ export async function checkDesktopOllama(): Promise<OllamaStatus> {
   return invoke<OllamaStatus>("check_ollama");
 }
 
+export interface UpdaterPreferences {
+  autoCheckOnStart: boolean;
+  autoInstall: boolean;
+  checkIntervalHours: number;
+}
+
 export async function getDesktopDataDir(): Promise<string> {
   if (!isTauriDesktop()) {
     throw new Error("Cartella dati locale disponibile solo nell’app desktop.");
   }
   return invoke<string>("get_data_dir");
+}
+
+export async function getDesktopUpdaterPreferences(): Promise<UpdaterPreferences> {
+  if (!isTauriDesktop()) {
+    return { autoCheckOnStart: true, autoInstall: false, checkIntervalHours: 6 };
+  }
+  return invoke<UpdaterPreferences>("get_updater_preferences");
+}
+
+export async function saveDesktopUpdaterPreferences(
+  prefs: UpdaterPreferences,
+): Promise<UpdaterPreferences> {
+  if (!isTauriDesktop()) return prefs;
+  return invoke<UpdaterPreferences>("save_updater_preferences", { prefs });
+}
+
+export async function prepareDesktopForUpdateInstall(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  await invoke("prepare_for_update_install");
 }
 
 export const tauriPlatform: PlatformPort = {
@@ -62,7 +87,7 @@ export const tauriPlatform: PlatformPort = {
     files: false,
     processes: true,
     secureStorage: false,
-    microphone: false,
+    microphone: true,
   },
   async openAuthorizedFile() {
     throw new Error("Apertura nativa file non ancora abilitata in questa versione.");

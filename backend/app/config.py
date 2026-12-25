@@ -75,6 +75,22 @@ class Settings(BaseSettings):
     voice_sample_rate: int = Field(default=16000)
     voice_channels: int = Field(default=1, ge=1, le=2)
 
+    # Configurazione V3 (modelli locali in %LOCALAPPDATA%\JARVIS\voice_models).
+    voice_stt_model: str = Field(default="small", min_length=1, max_length=160)
+    voice_stt_compute_type: Literal["int8", "int8_float16", "float16", "float32"] = "int8"
+    voice_stt_cpu_threads: int = Field(default=0, ge=0, le=64)
+    voice_tts_voice: str = Field(default="it_IT-paola-medium", min_length=1, max_length=120)
+    voice_tts_models_dir: str | None = None
+    voice_stt_models_dir: str | None = None
+    voice_vad_model_path: str | None = None
+    voice_vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    voice_piper_bin: str | None = None
+    voice_offline_only: bool = True
+
+    # Configurazione V4 (Memoria Personale Avanzata locale in %LOCALAPPDATA%\JARVIS).
+    memory_enabled: bool = True
+    memory_embedding_model: str = Field(default="", max_length=120)
+
     @field_validator("host")
     @classmethod
     def validate_loopback_host(cls, value: str) -> str:
@@ -169,9 +185,47 @@ class Settings(BaseSettings):
             return None
         base = Path(self.data_dir.strip()).expanduser()
         base.mkdir(parents=True, exist_ok=True)
-        for subdir in ("memory", "settings", "database", "voice_models", "logs"):
+        for subdir in (
+            "memory",
+            "memory/backups",
+            "memory/embeddings",
+            "settings",
+            "database",
+            "voice_models",
+            "voice_models/whisper",
+            "voice_models/piper",
+            "voice_models/vad",
+            "logs",
+        ):
             (base / subdir).mkdir(parents=True, exist_ok=True)
         return base
+
+    def resolve_data_dir(self) -> Path | None:
+        if not self.data_dir or not self.data_dir.strip():
+            return None
+        return Path(self.data_dir.strip()).expanduser()
+
+    def resolve_whisper_models_dir(self) -> Path | None:
+        if self.voice_stt_models_dir and self.voice_stt_models_dir.strip():
+            return Path(self.voice_stt_models_dir.strip()).expanduser()
+        data_dir = self.resolve_data_dir()
+        return data_dir / "voice_models" / "whisper" if data_dir is not None else None
+
+    def resolve_piper_models_dir(self) -> Path | None:
+        if self.voice_tts_models_dir and self.voice_tts_models_dir.strip():
+            return Path(self.voice_tts_models_dir.strip()).expanduser()
+        data_dir = self.resolve_data_dir()
+        return data_dir / "voice_models" / "piper" if data_dir is not None else None
+
+    def resolve_vad_model_path(self) -> Path | None:
+        if self.voice_vad_model_path and self.voice_vad_model_path.strip():
+            return Path(self.voice_vad_model_path.strip()).expanduser()
+        data_dir = self.resolve_data_dir()
+        return data_dir / "voice_models" / "vad" / "silero_vad.onnx" if data_dir is not None else None
+
+    def resolve_voice_config_path(self) -> Path | None:
+        data_dir = self.resolve_data_dir()
+        return data_dir / "settings" / "voice.json" if data_dir is not None else None
 
 
 @lru_cache(maxsize=1)

@@ -1,15 +1,20 @@
 mod backend;
 mod ollama;
 mod storage;
+mod updater_prefs;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
 use backend::BackendManager;
 use ollama::{check_ollama as probe_ollama, resolve_ollama_endpoint, OllamaStatus};
+use updater_prefs::{
+    is_updater_configured, load_preferences, save_preferences, UpdaterPreferences,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,8 +56,7 @@ fn build_status(app: &AppHandle, state: &AppState) -> DesktopRuntimeStatus {
         data_dir: state.data_dir.display().to_string(),
         ollama,
         app_version: app.package_info().version.to_string(),
-        // Predisposizione per il futuro tauri-plugin-updater (GitHub Releases).
-        updater_ready: false,
+        updater_ready: is_updater_configured(app),
     }
 }
 
@@ -85,6 +89,33 @@ fn get_data_dir(state: State<'_, AppState>) -> String {
     state.data_dir.display().to_string()
 }
 
+#[tauri::command]
+fn get_updater_preferences(state: State<'_, AppState>) -> UpdaterPreferences {
+    load_preferences(&state.data_dir)
+}
+
+#[tauri::command]
+fn save_updater_preferences(
+    prefs: UpdaterPreferences,
+    state: State<'_, AppState>,
+) -> Result<UpdaterPreferences, String> {
+    save_preferences(&state.data_dir, &prefs)
+}
+
+/// Arresta in modo pulito il backend Python gestito prima dell'installazione NSIS,
+/// evitando lock su `jarvis-backend.exe` o sui file DLL in uso su Windows.
+#[tauri::command]
+async fn prepare_for_update_install(state: State<'_, AppState>) -> Result<(), String> {
+    let backend = state.backend.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        backend.stop();
+        std::thread::sleep(Duration::from_millis(700));
+    })
+    .await
+    .map_err(|e| format!("Impossibile arrestare il backend prima dell'aggiornamento: {e}"))?;
+    Ok(())
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         // Deve essere il PRIMO plugin registrato per impedire avvii duplicati su Windows.
@@ -95,10 +126,14 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
-        // Futuro hook per aggiornamenti automatici (da attivare con chiavi Ed25519 in T6):
-        // .plugin(tauri_plugin_updater::Builder::new().build())
-        // .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(desktop)]
+            if is_updater_configured(app.handle()) {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
+
             let data_dir = storage::ensure_data_dirs(app.handle())?;
             let ollama_endpoint = resolve_ollama_endpoint();
             let initial_ollama = OllamaStatus {
@@ -136,6 +171,9 @@ pub fn run() {
             restart_backend,
             check_ollama,
             get_data_dir,
+            get_updater_preferences,
+            save_updater_preferences,
+            prepare_for_update_install,
         ])
         .build(tauri::generate_context!())
         .expect("Errore durante l'inizializzazione di JARVIS Desktop");

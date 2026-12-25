@@ -1,4 +1,4 @@
-"""Servizio di orchestrazione e diagnostica del sottosistema vocale (Fase V2).
+"""Servizio di orchestrazione e diagnostica del sottosistema vocale (V2 + V3).
 
 Coordina i provider STT, TTS, VAD e ``VoiceSessionManager`` tramite dependency
 injection e ``VoiceRegistry`` senza toccare ``ChatService`` o gli endpoint chat.
@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
+from typing import Literal
 
-from app.config import Settings
-from app.errors import VoiceProviderNotFoundError
+from app.config import ALLOWED_VOICE_SAMPLE_RATES, Settings
+from app.errors import JarvisError, VoiceProviderNotFoundError
 from app.voice.base import (
+    AudioBuffer,
+    AudioFormat,
+    SpeechSynthesisRequest,
     SpeechToTextProvider,
     TextToSpeechProvider,
+    TranscriptionRequest,
     VoiceActivityDetector,
     VoiceComponent,
     VoiceComponentHealth,
@@ -27,8 +32,29 @@ from app.voice.disabled import (
     DisabledVoiceActivityDetector,
     DisabledVoiceSessionManager,
 )
+from app.voice.providers.audio_utils import pcm_to_wav_bytes
+from app.voice.providers.installer import (
+    VOICE_MODEL_CATALOG,
+    find_model_spec,
+    install_voice_model,
+    is_model_installed,
+    load_persisted_voice_config,
+    save_persisted_voice_config,
+)
+from app.voice.providers.piper_tts import list_installed_piper_voices
+from app.voice.providers.session_manager import LocalVoiceSessionManager
 from app.voice.registry import VoiceRegistry, build_default_voice_registry
-from app.voice.schemas import VoiceComponentHealthResponse, VoiceHealthResponse
+from app.voice.schemas import (
+    VoiceCatalogResponse,
+    VoiceComponentHealthResponse,
+    VoiceConfigResponse,
+    VoiceConfigUpdateRequest,
+    VoiceHealthResponse,
+    VoiceInterruptResponse,
+    VoiceModelInfo,
+    VoiceModelInstallResponse,
+    VoiceTranscribeResponse,
+)
 
 logger = logging.getLogger("jarvis.voice")
 
@@ -46,8 +72,37 @@ def _health_to_response(health: VoiceComponentHealth) -> VoiceComponentHealthRes
     )
 
 
+def apply_persisted_voice_config(settings: Settings) -> Settings:
+    """Applica le preferenze vocali salvate in ``<data_dir>/settings/voice.json`` se presenti."""
+    config_path = settings.resolve_voice_config_path()
+    persisted = load_persisted_voice_config(config_path)
+    if not persisted:
+        return settings
+    updates: dict[str, object] = {}
+    key_map = {
+        "enabled": "voice_enabled",
+        "stt_provider": "voice_stt_provider",
+        "tts_provider": "voice_tts_provider",
+        "vad_provider": "voice_vad_provider",
+        "stt_model": "voice_stt_model",
+        "tts_voice": "voice_tts_voice",
+        "language": "voice_language",
+        "device": "voice_device",
+        "vad_threshold": "voice_vad_threshold",
+    }
+    for src, dest in key_map.items():
+        if src in persisted and persisted[src] is not None:
+            updates[dest] = persisted[src]
+    if not updates:
+        return settings
+    try:
+        return settings.model_copy(update=updates)
+    except Exception:
+        return settings
+
+
 class VoiceService:
-    """Gestisce ciclo di vita, stato reale e chiusura dei componenti vocali."""
+    """Gestisce ciclo di vita, orchestrazione STT/TTS/VAD, cancellazione e stato reale."""
 
     def __init__(
         self,
@@ -62,29 +117,40 @@ class VoiceService:
         self._settings = settings
         self._registry = registry or build_default_voice_registry()
         self._init_errors: dict[VoiceComponentKind, VoiceComponentHealth] = {}
+        self._injected_stt = stt_provider
+        self._injected_tts = tts_provider
+        self._injected_vad = vad_provider
+        self._injected_session_manager = session_manager
+        self._build_components()
 
-        if not settings.voice_enabled:
-            self._stt: SpeechToTextProvider = stt_provider or DisabledSpeechToTextProvider(
-                voice_enabled=False
+    def _build_components(self) -> None:
+        self._init_errors.clear()
+        if not self._settings.voice_enabled:
+            self._stt: SpeechToTextProvider = (
+                self._injected_stt or DisabledSpeechToTextProvider(voice_enabled=False)
             )
-            self._tts: TextToSpeechProvider = tts_provider or DisabledTextToSpeechProvider(
-                voice_enabled=False
+            self._tts: TextToSpeechProvider = (
+                self._injected_tts or DisabledTextToSpeechProvider(voice_enabled=False)
             )
-            self._vad: VoiceActivityDetector = vad_provider or DisabledVoiceActivityDetector(
-                voice_enabled=False
+            self._vad: VoiceActivityDetector = (
+                self._injected_vad or DisabledVoiceActivityDetector(voice_enabled=False)
             )
             self._session_manager: VoiceSessionManager = (
-                session_manager or DisabledVoiceSessionManager()
+                self._injected_session_manager or DisabledVoiceSessionManager()
             )
         else:
-            self._stt = stt_provider or self._resolve_stt()
-            self._tts = tts_provider or self._resolve_tts()
-            self._vad = vad_provider or self._resolve_vad()
-            self._session_manager = session_manager or self._resolve_session_manager()
+            self._stt = self._injected_stt or self._resolve_stt()
+            self._tts = self._injected_tts or self._resolve_tts()
+            self._vad = self._injected_vad or self._resolve_vad()
+            self._session_manager = self._injected_session_manager or self._resolve_session_manager()
 
     @property
     def registry(self) -> VoiceRegistry:
         return self._registry
+
+    @property
+    def settings(self) -> Settings:
+        return self._settings
 
     @property
     def stt(self) -> SpeechToTextProvider:
@@ -194,19 +260,324 @@ class VoiceService:
             )
 
     def _resolve_session_manager(self) -> VoiceSessionManager:
-        try:
-            return self._registry.create_session_manager("disabled", self._settings)
-        except Exception as exc:
-            logger.warning(
-                "Fallback al session manager disabilitato per errore di inizializzazione",
-                extra={
-                    "event": "voice_session_init_error",
-                    "voice_component": "session_manager",
-                    "error_code": "voice_session_init_error",
-                },
-                exc_info=exc,
+        for candidate in ("local", "disabled"):
+            try:
+                return self._registry.create_session_manager(candidate, self._settings)
+            except Exception as exc:
+                if candidate == "disabled":
+                    logger.warning(
+                        "Fallback al session manager disabilitato per errore di inizializzazione",
+                        extra={
+                            "event": "voice_session_init_error",
+                            "voice_component": "session_manager",
+                            "error_code": "voice_session_init_error",
+                        },
+                        exc_info=exc,
+                    )
+        return DisabledVoiceSessionManager()
+
+    def _ensure_voice_enabled(self) -> None:
+        if not self._settings.voice_enabled:
+            raise JarvisError(
+                "Assistente vocale disattivato. Attivalo nella sezione Voce delle Impostazioni.",
+                code="voice_disabled",
+                status_code=503,
             )
-            return DisabledVoiceSessionManager()
+
+    def _is_turn_cancelled(self, turn_id: str | None) -> bool:
+        if isinstance(self._session_manager, LocalVoiceSessionManager):
+            return self._session_manager.is_turn_cancelled(turn_id)
+        return False
+
+    async def interrupt(self, turn_id: str | None = None) -> VoiceInterruptResponse:
+        """Interrompe immediatamente eventuale turno vocale e subprocess TTS attivo."""
+        cancelled_id: str | None = None
+        if isinstance(self._session_manager, LocalVoiceSessionManager):
+            cancelled_id = await self._session_manager.cancel_turn(turn_id)
+        elif self._session_manager.active_session is not None:
+            cancelled_id = turn_id or self._session_manager.active_session.session_id
+            await self._session_manager.stop_session(cancelled_id)
+
+        cancel_hook = getattr(self._tts, "cancel_active", None)
+        if callable(cancel_hook):
+            await cancel_hook()
+
+        return VoiceInterruptResponse(interrupted=True, turn_id=cancelled_id or turn_id)
+
+    async def transcribe_pcm(
+        self,
+        *,
+        pcm_bytes: bytes,
+        sample_rate: int | None = None,
+        channels: int | None = None,
+        language: str | None = None,
+        turn_id: str | None = None,
+    ) -> VoiceTranscribeResponse:
+        """Trascrive un buffer PCM signed 16-bit in memoria (zero file su disco)."""
+        self._ensure_voice_enabled()
+
+        rate = sample_rate or self._settings.voice_sample_rate
+        ch = channels or self._settings.voice_channels
+        if rate not in ALLOWED_VOICE_SAMPLE_RATES:
+            raise JarvisError(
+                f"Sample rate non supportato ({rate} Hz).",
+                code="voice_invalid_sample_rate",
+                status_code=400,
+            )
+        if ch not in (1, 2):
+            raise JarvisError("Sono supportati solo 1 o 2 canali audio.", code="voice_invalid_channels", status_code=400)
+
+        max_bytes = self._settings.voice_max_audio_seconds * rate * ch * 2
+        if not pcm_bytes:
+            raise JarvisError("Buffer audio vuoto.", code="voice_empty_audio", status_code=400)
+        if len(pcm_bytes) > max_bytes:
+            raise JarvisError(
+                f"Registrazione troppo lunga (limite: {self._settings.voice_max_audio_seconds}s).",
+                code="voice_audio_too_long",
+                status_code=413,
+            )
+
+        if isinstance(self._session_manager, LocalVoiceSessionManager):
+            turn = await self._session_manager.begin_turn(turn_id=turn_id, mode="push_to_talk")
+            if turn.cancelled:
+                return VoiceTranscribeResponse(
+                    text="",
+                    provider=self._stt.name,
+                    language=language or self._settings.voice_language,
+                    duration_ms=0,
+                    turn_id=turn.turn_id,
+                    speech_detected=False,
+                )
+            active_turn_id: str | None = turn.turn_id
+        else:
+            active_turn_id = turn_id
+
+        audio = AudioBuffer(
+            data=pcm_bytes,
+            format=AudioFormat(sample_rate=rate, channels=ch, sample_width_bytes=2, encoding="pcm_s16le"),
+        )
+
+        # Se VAD locale è pronto, filtra il silenzio prima di impegnare la CPU su Whisper.
+        vad_probability: float | None = None
+        vad_health = await self._inspect_component(self._vad)
+        if vad_health.available and self._vad.name != "disabled":
+            try:
+                await self._vad.reset()
+                vad_result = await self._vad.detect(audio)
+                vad_probability = round(vad_result.probability, 4)
+                if not vad_result.is_speech:
+                    return VoiceTranscribeResponse(
+                        text="",
+                        provider=self._stt.name,
+                        language=language or self._settings.voice_language,
+                        duration_ms=0,
+                        turn_id=active_turn_id,
+                        speech_detected=False,
+                        vad_probability=vad_probability,
+                    )
+            except JarvisError:
+                pass  # Se VAD non riesce a caricarsi, prosegui con STT.
+
+        if self._is_turn_cancelled(active_turn_id):
+            return VoiceTranscribeResponse(
+                text="",
+                provider=self._stt.name,
+                language=language or self._settings.voice_language,
+                duration_ms=0,
+                turn_id=active_turn_id,
+                speech_detected=False,
+                vad_probability=vad_probability,
+            )
+
+        result = await self._stt.transcribe(
+            TranscriptionRequest(audio=audio, language=language or self._settings.voice_language)
+        )
+
+        if self._is_turn_cancelled(active_turn_id):
+            return VoiceTranscribeResponse(
+                text="",
+                provider=result.provider,
+                language=result.language,
+                duration_ms=result.duration_ms,
+                turn_id=active_turn_id,
+                speech_detected=False,
+                vad_probability=vad_probability,
+            )
+
+        return VoiceTranscribeResponse(
+            text=result.text,
+            provider=result.provider,
+            language=result.language,
+            duration_ms=result.duration_ms,
+            turn_id=active_turn_id,
+            speech_detected=bool(result.text.strip()),
+            vad_probability=vad_probability,
+        )
+
+    async def synthesize_speech(
+        self,
+        *,
+        text: str,
+        voice: str | None = None,
+        language: str | None = None,
+        turn_id: str | None = None,
+    ) -> tuple[bytes, str | None]:
+        """Sintetizza testo in byte WAV in memoria rispettando cancellazioni di turno."""
+        self._ensure_voice_enabled()
+        if self._is_turn_cancelled(turn_id):
+            raise JarvisError("Turno vocale interrotto.", code="voice_turn_cancelled", status_code=409)
+
+        result = await self._tts.synthesize(
+            SpeechSynthesisRequest(
+                text=text,
+                voice=voice or self._settings.voice_tts_voice,
+                language=language or self._settings.voice_language,
+            )
+        )
+
+        if self._is_turn_cancelled(turn_id):
+            raise JarvisError("Turno vocale interrotto.", code="voice_turn_cancelled", status_code=409)
+
+        wav_bytes = pcm_to_wav_bytes(result.audio)
+        return wav_bytes, result.voice
+
+    def get_config(self) -> VoiceConfigResponse:
+        piper_dir = self._settings.resolve_piper_models_dir()
+        config_path = self._settings.resolve_voice_config_path()
+        return VoiceConfigResponse(
+            enabled=self._settings.voice_enabled,
+            stt_provider=self._settings.voice_stt_provider,
+            tts_provider=self._settings.voice_tts_provider,
+            vad_provider=self._settings.voice_vad_provider,
+            stt_model=self._settings.voice_stt_model,
+            stt_compute_type=self._settings.voice_stt_compute_type,
+            tts_voice=self._settings.voice_tts_voice,
+            language=self._settings.voice_language,
+            device=self._settings.voice_device,
+            vad_threshold=self._settings.voice_vad_threshold,
+            offline_only=self._settings.voice_offline_only,
+            installed_voices=list_installed_piper_voices(piper_dir),
+            models_dir=str(self._settings.resolve_data_dir() / "voice_models")
+            if self._settings.resolve_data_dir() is not None
+            else None,
+            persisted=config_path is not None and config_path.is_file(),
+        )
+
+    async def update_config(self, payload: VoiceConfigUpdateRequest) -> VoiceConfigResponse:
+        updates: dict[str, object] = {}
+        field_map = {
+            "enabled": "voice_enabled",
+            "stt_model": "voice_stt_model",
+            "tts_voice": "voice_tts_voice",
+            "language": "voice_language",
+            "device": "voice_device",
+            "vad_threshold": "voice_vad_threshold",
+            "stt_provider": "voice_stt_provider",
+            "tts_provider": "voice_tts_provider",
+            "vad_provider": "voice_vad_provider",
+        }
+        for src, dest in field_map.items():
+            value = getattr(payload, src)
+            if value is not None:
+                updates[dest] = value
+
+        # Quando si attiva la voce senza aver scelto provider reali, imposta i default V3 locali.
+        enabling = updates.get("voice_enabled") is True
+        if enabling:
+            if "voice_stt_provider" not in updates and self._settings.voice_stt_provider == "disabled":
+                updates["voice_stt_provider"] = "faster_whisper"
+            if "voice_tts_provider" not in updates and self._settings.voice_tts_provider == "disabled":
+                updates["voice_tts_provider"] = "piper"
+            if "voice_vad_provider" not in updates and self._settings.voice_vad_provider == "disabled":
+                updates["voice_vad_provider"] = "silero_vad"
+
+        if updates:
+            try:
+                new_settings = self._settings.model_copy(update=updates)
+            except Exception as exc:
+                raise JarvisError(
+                    "Parametri di configurazione vocale non validi.",
+                    code="voice_invalid_config",
+                    status_code=422,
+                ) from exc
+
+            await self.aclose()
+            self._settings = new_settings
+            self._build_components()
+
+            config_path = self._settings.resolve_voice_config_path()
+            if config_path is not None:
+                save_persisted_voice_config(
+                    config_path,
+                    {
+                        "enabled": self._settings.voice_enabled,
+                        "stt_provider": self._settings.voice_stt_provider,
+                        "tts_provider": self._settings.voice_tts_provider,
+                        "vad_provider": self._settings.voice_vad_provider,
+                        "stt_model": self._settings.voice_stt_model,
+                        "tts_voice": self._settings.voice_tts_voice,
+                        "language": self._settings.voice_language,
+                        "device": self._settings.voice_device,
+                        "vad_threshold": self._settings.voice_vad_threshold,
+                    },
+                )
+
+        return self.get_config()
+
+    def list_models(self) -> VoiceCatalogResponse:
+        whisper_dir = self._settings.resolve_whisper_models_dir()
+        piper_dir = self._settings.resolve_piper_models_dir()
+        vad_path = self._settings.resolve_vad_model_path()
+        data_dir = self._settings.resolve_data_dir()
+        items = [
+            VoiceModelInfo(
+                kind=spec.kind,
+                name=spec.name,
+                label=spec.label,
+                size_label=spec.size_label,
+                language=spec.language,
+                description=spec.description,
+                installed=is_model_installed(
+                    spec, whisper_dir=whisper_dir, piper_dir=piper_dir, vad_path=vad_path
+                ),
+            )
+            for spec in VOICE_MODEL_CATALOG
+        ]
+        return VoiceCatalogResponse(
+            models_dir=str(data_dir / "voice_models") if data_dir is not None else None,
+            models=items,
+        )
+
+    async def install_model(
+        self, kind: Literal["stt", "tts", "vad"], name: str
+    ) -> VoiceModelInstallResponse:
+        spec = find_model_spec(kind, name)
+        if spec is None:
+            raise JarvisError(
+                f"Modello '{name}' ({kind}) non presente nel catalogo locale supportato.",
+                code="voice_model_unknown",
+                status_code=404,
+            )
+
+        whisper_dir = self._settings.resolve_whisper_models_dir()
+        piper_dir = self._settings.resolve_piper_models_dir()
+        vad_path = self._settings.resolve_vad_model_path()
+        if whisper_dir is None or piper_dir is None or vad_path is None:
+            raise JarvisError(
+                "Cartella dati locale non configurata (imposta JARVIS_DATA_DIR o usa l'app desktop).",
+                code="voice_data_dir_missing",
+                status_code=503,
+            )
+
+        await install_voice_model(
+            spec, whisper_dir=whisper_dir, piper_dir=piper_dir, vad_path=vad_path
+        )
+        return VoiceModelInstallResponse(
+            kind=spec.kind,
+            name=spec.name,
+            installed=True,
+            message=f"Modello '{spec.label}' installato in locale. Ora funziona offline.",
+        )
 
     async def _inspect_component(self, component: VoiceComponent) -> VoiceComponentHealth:
         if not self._settings.voice_enabled:

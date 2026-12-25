@@ -13,6 +13,8 @@ import {
   SelectItem,
 } from "@/components/ui/select";
 import { PageHeading, Panel } from "./shared";
+import { VoiceSettingsPanel } from "./voice-settings-panel";
+import { UpdaterSettingsPanel } from "./updater-settings-panel";
 function Choice({
   label,
   value,
@@ -64,7 +66,7 @@ function Toggle({
   );
 }
 export function SettingsPage() {
-  const { settings, setSettings, setBackendStatus } = useJarvis();
+  const { settings, setSettings, setBackendStatus, appUpdater } = useJarvis();
   const [draft, setDraft] = useState<Settings>(settings);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState("");
@@ -236,42 +238,14 @@ export function SettingsPage() {
             </p>
           </div>
         </Panel>
-        <Panel title="Voce · futura">
-          <div className="settings-section">
-            <Choice
-              label="Microfono"
-              value="Non collegato"
-              values={["Non collegato"]}
-              onChange={() => {}}
-            />
-            <Choice
-              label="Lingua riconoscimento"
-              value="Italiano"
-              values={["Italiano"]}
-              onChange={() => {}}
-            />
-            <label className="setting-field">
-              Voce preferita
-              <input
-                className="input"
-                value={draft.voice}
-                onChange={(e) => change("voice", e.target.value)}
-              />
-            </label>
-            <label className="setting-field">
-              Parola di attivazione
-              <input
-                className="input"
-                value={draft.wakeWord}
-                onChange={(e) => change("wakeWord", e.target.value)}
-              />
-            </label>
-            <p className="muted">
-              Whisper.cpp e sintesi vocale locale da integrare. Nessun accesso al microfono viene
-              richiesto.
-            </p>
-          </div>
-        </Panel>
+        <VoiceSettingsPanel />
+        <UpdaterSettingsPanel
+          updater={appUpdater.updater}
+          onCheck={appUpdater.checkForUpdates}
+          onDownload={appUpdater.downloadUpdate}
+          onInstall={appUpdater.installUpdate}
+          onUpdatePrefs={appUpdater.updatePreferences}
+        />
         <Panel title="Privacy">
           <div className="settings-section">
             <Toggle

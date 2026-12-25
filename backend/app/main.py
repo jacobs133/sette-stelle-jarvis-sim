@@ -19,11 +19,12 @@ from app.config import Settings, get_settings
 from app.errors import JarvisError
 from app.logging_config import configure_logging
 from app.memory.base import MemoryManager, NoOpMemoryManager
+from app.memory.sqlite_manager import SQLiteMemoryManager
 from app.providers.base import ModelProvider
 from app.providers.registry import create_model_provider
 from app.services.chat import ChatService
 from app.voice.registry import VoiceRegistry, build_default_voice_registry
-from app.voice.service import VoiceService
+from app.voice.service import VoiceService, apply_persisted_voice_config
 
 logger = logging.getLogger("jarvis.http")
 
@@ -37,11 +38,22 @@ def create_app(
     voice_service: VoiceService | None = None,
 ) -> FastAPI:
     """Factory dell'app FastAPI, utile sia in produzione locale sia nei test."""
-    active_settings = settings or get_settings()
+    active_settings = settings if settings is not None else apply_persisted_voice_config(get_settings())
     configure_logging(active_settings.log_level)
 
     active_provider = provider or create_model_provider(active_settings)
-    active_memory = memory_manager or NoOpMemoryManager()
+    if memory_manager is not None:
+        active_memory: MemoryManager = memory_manager
+    elif active_settings.memory_enabled and active_settings.resolve_data_dir() is not None:
+        data_dir = active_settings.ensure_data_dirs()
+        assert data_dir is not None
+        active_memory = SQLiteMemoryManager(
+            data_dir=data_dir,
+            ollama_url=active_settings.ollama_url,
+            embedding_model=active_settings.memory_embedding_model or None,
+        )
+    else:
+        active_memory = NoOpMemoryManager()
     chat_service = ChatService(
         provider=active_provider,
         settings=active_settings,
@@ -59,11 +71,13 @@ def create_app(
             yield
         finally:
             await active_voice_service.aclose()
+            if isinstance(active_memory, SQLiteMemoryManager):
+                active_memory.close()
 
     app = FastAPI(
         title=active_settings.app_name,
         version=__version__,
-        description="Backend locale e indipendente per JARVIS (Fase 1 + infrastruttura vocale V2).",
+        description="Backend locale e indipendente per JARVIS (Chat + Voce V3 + Memoria Personale V4).",
         lifespan=lifespan,
     )
 
@@ -78,8 +92,8 @@ def create_app(
         CORSMiddleware,
         allow_origins=active_settings.cors_origin_list,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept", "X-Request-Id"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Accept", "X-Request-Id", "X-Jarvis-Turn-Id"],
         expose_headers=[
             "X-Request-Id",
             "X-Jarvis-Conversation-Id",
@@ -87,6 +101,8 @@ def create_app(
             "X-Jarvis-Provider",
             "X-Jarvis-Model",
             "X-Jarvis-Streamed",
+            "X-Jarvis-Voice",
+            "X-Jarvis-Turn-Id",
         ],
     )
 

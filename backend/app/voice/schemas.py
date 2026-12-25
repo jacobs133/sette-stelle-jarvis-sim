@@ -44,3 +44,125 @@ class VoiceHealthResponse(BaseModel):
     tts: VoiceComponentHealthResponse
     vad: VoiceComponentHealthResponse
     checked_at: datetime
+
+
+class VoiceTranscribeResponse(BaseModel):
+    """Esito della trascrizione locale in memoria (`POST /api/v1/voice/transcribe`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    provider: str
+    language: str | None = None
+    duration_ms: int = 0
+    turn_id: str | None = None
+    speech_detected: bool = True
+    vad_probability: float | None = None
+
+
+class VoiceSpeakRequest(BaseModel):
+    """Richiesta di sintesi vocale locale (`POST /api/v1/voice/speak`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=4000)
+    voice: str | None = Field(default=None, max_length=120)
+    language: str | None = Field(default=None, max_length=16)
+    turn_id: str | None = Field(default=None, max_length=128)
+
+
+class VoiceInterruptRequest(BaseModel):
+    """Richiesta di interruzione immediata di STT/TTS attivi."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    turn_id: str | None = Field(default=None, max_length=128)
+
+
+class VoiceInterruptResponse(BaseModel):
+    """Esito dell'interruzione del turno vocale."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    interrupted: bool
+    turn_id: str | None = None
+
+
+class VoiceConfigResponse(BaseModel):
+    """Configurazione vocale attiva (persistita in `%LOCALAPPDATA%\\JARVIS\\settings\\voice.json`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    stt_provider: str
+    tts_provider: str
+    vad_provider: str
+    stt_model: str
+    stt_compute_type: str
+    tts_voice: str
+    language: str
+    device: str
+    vad_threshold: float
+    offline_only: bool
+    installed_voices: list[str] = Field(default_factory=list)
+    models_dir: str | None = None
+    persisted: bool = False
+
+
+class VoiceConfigUpdateRequest(BaseModel):
+    """Aggiornamento parziale della configurazione vocale locale."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    stt_model: str | None = Field(default=None, min_length=1, max_length=120)
+    tts_voice: str | None = Field(default=None, min_length=1, max_length=120)
+    language: str | None = Field(default=None, min_length=2, max_length=16)
+    device: str | None = Field(default=None, pattern=r"^(cpu|cuda|auto)$")
+    vad_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
+    stt_provider: str | None = Field(default=None, min_length=1, max_length=64)
+    tts_provider: str | None = Field(default=None, min_length=1, max_length=64)
+    vad_provider: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class VoiceModelInfo(BaseModel):
+    """Voce del catalogo locale dei modelli STT/TTS/VAD."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    name: str
+    label: str
+    size_label: str
+    language: str
+    description: str
+    installed: bool
+
+
+class VoiceCatalogResponse(BaseModel):
+    """Catalogo e stato installazione locale dei modelli vocali."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    models_dir: str | None = None
+    models: list[VoiceModelInfo] = Field(default_factory=list)
+
+
+class VoiceModelInstallRequest(BaseModel):
+    """Richiesta esplicita utente di scaricare una tantum un modello vocale locale."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(pattern=r"^(stt|tts|vad)$")
+    name: str = Field(min_length=1, max_length=120)
+
+
+class VoiceModelInstallResponse(BaseModel):
+    """Esito del download locale del modello vocale."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    name: str
+    installed: bool
+    message: str

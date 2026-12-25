@@ -1,14 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Spec PyInstaller (--onedir) per il backend FastAPI locale di JARVIS.
+"""Spec PyInstaller (--onedir) per il backend FastAPI locale di JARVIS (con motori vocali V3).
 
-Non include modelli AI (Ollama e i modelli restano installati localmente).
+Include i runtime Python locali (faster-whisper, ctranslate2, onnxruntime, numpy, piper-tts)
+quando installati, ma NON include alcun modello AI né file .onnx/Whisper nell'installer.
+I modelli vengono scaricati una tantum in %LOCALAPPDATA%\\JARVIS\\voice_models\\.
+
 Eseguire dalla root del repository:
     python -m PyInstaller --noconfirm --clean backend/packaging/jarvis_backend.spec
 """
 
+import importlib.util
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 SPEC_DIR = Path(SPECPATH).resolve()
 BACKEND_DIR = SPEC_DIR.parent
@@ -29,13 +33,25 @@ hidden_imports += [
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
     "anyio._backends._asyncio",
+    "sqlite3",
 ]
+
+binaries = []
+datas = []
+
+# Raccoglie in modo condizionale i motori vocali CPU se installati nell'ambiente di build.
+for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "piper_tts", "piper", "espeakbridge"):
+    if importlib.util.find_spec(pkg) is not None:
+        pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
+        datas += pkg_datas
+        binaries += pkg_binaries
+        hidden_imports += pkg_hidden
 
 a = Analysis(
     [str(SPEC_DIR / "jarvis_backend.py")],
     pathex=[str(BACKEND_DIR)],
-    binaries=[],
-    datas=[],
+    binaries=binaries,
+    datas=datas,
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
@@ -45,6 +61,9 @@ a = Analysis(
         "pytest_asyncio",
         "ruff",
         "tkinter",
+        "torch",
+        "torchaudio",
+        "torchvision",
     ],
     noarchive=False,
     optimize=0,

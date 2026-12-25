@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { Plus, Send, Copy, MicOff, Square, MessageSquare } from "lucide-react";
+import { Plus, Send, Copy, Mic, MicOff, Square, MessageSquare, Volume2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
 import { useJarvis, type Message } from "@/lib/jarvis/store";
 import { MockAdapter, HttpAdapter } from "@/lib/jarvis/api";
+import { useVoiceAssistant } from "@/hooks/use-voice-assistant";
 import { PageHeading, DemoNotice, Badge, date } from "./shared";
 import { JarvisCore } from "./core";
+
 export function ChatPage() {
   const {
     conversations,
@@ -24,24 +26,9 @@ export function ChatPage() {
   const controller = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const conversation = conversations.find((c) => c.id === activeConversation) ?? conversations[0];
-  useEffect(
-    () => () => {
-      controller.current?.abort();
-      setCore("inattivo");
-    },
-    [setCore],
-  );
-  useEffect(() => {
-    bottom.current?.scrollIntoView({ behavior: "instant", block: "nearest" });
-  }, [conversation?.messages]);
-  function fresh() {
-    controller.current?.abort();
-    const id = crypto.randomUUID();
-    setConversations((prev) => [{ id, title: "Nuova conversazione", messages: [] }, ...prev]);
-    setActiveConversation(id);
-    setInput("");
-    setError("");
-  }
+  const conversationRef = useRef(conversation);
+  conversationRef.current = conversation;
+
   function update(id: string, message: Message) {
     setConversations((prev) =>
       prev.map((c) =>
@@ -56,8 +43,83 @@ export function ChatPage() {
       ),
     );
   }
+
+  const voice = useVoiceAssistant(settings, {
+    getConversationContext: () => {
+      const current = conversationRef.current;
+      if (!current) return null;
+      return {
+        conversationId: current.id,
+        history: current.messages
+          .filter((m) => m.content.trim().length > 0)
+          .slice(-30)
+          .map((m) => ({ role: m.role, content: m.content })),
+      };
+    },
+    onUserTranscript: (conversationId, text) => {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId && c.messages.length === 0
+            ? { ...c, title: text.slice(0, 35) }
+            : c,
+        ),
+      );
+      update(conversationId, {
+        id: crypto.randomUUID(),
+        role: "user",
+        content: text,
+        time: new Date().toISOString(),
+      });
+    },
+    onAssistantStart: (conversationId, messageId) => {
+      update(conversationId, {
+        id: messageId,
+        role: "assistant",
+        content: "",
+        time: new Date().toISOString(),
+      });
+    },
+    onAssistantUpdate: (conversationId, messageId, content) => {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? {
+                ...c,
+                messages: c.messages.map((m) => (m.id === messageId ? { ...m, content } : m)),
+              }
+            : c,
+        ),
+      );
+    },
+    onCoreState: setCore,
+  });
+
+  useEffect(
+    () => () => {
+      controller.current?.abort();
+      setCore("inattivo");
+    },
+    [setCore],
+  );
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ behavior: "instant", block: "nearest" });
+  }, [conversation?.messages]);
+
+  function fresh() {
+    controller.current?.abort();
+    void voice.interrupt();
+    const id = crypto.randomUUID();
+    setConversations((prev) => [{ id, title: "Nuova conversazione", messages: [] }, ...prev]);
+    setActiveConversation(id);
+    setInput("");
+    setError("");
+  }
+
   async function send(text = input) {
     if (busy || !text.trim() || !conversation) return;
+    if (voice.isVoiceActive) {
+      await voice.interrupt();
+    }
     const content = text.trim();
     const id = conversation.id;
     const history = conversation.messages
@@ -115,6 +177,17 @@ export function ChatPage() {
       setBusy(false);
     }
   }
+
+  async function handleMicClick() {
+    if (busy) {
+      controller.current?.abort();
+      setBusy(false);
+    }
+    setError("");
+    voice.clearVoiceError();
+    await voice.togglePushToTalk();
+  }
+
   const badgeTone =
     settings.adapter === "demo"
       ? "amber"
@@ -131,6 +204,29 @@ export function ChatPage() {
           : backendStatus.status === "ollama_unreachable"
             ? "OLLAMA NON RAGGIUNGIBILE"
             : "BACKEND LOCALE · NON VERIFICATO";
+
+  const voiceBadgeTone =
+    voice.voiceState === "error"
+      ? "amber"
+      : voice.voiceState === "listening" || voice.voiceState === "speaking"
+        ? "success"
+        : "muted";
+
+  const voiceHint =
+    voice.voiceState === "listening"
+      ? "Parla ora · premi di nuovo il microfono per inviare"
+      : voice.voiceState === "speaking"
+        ? "Premi il microfono per interrompere subito e fare una nuova domanda"
+        : voice.voiceState === "processing"
+          ? "Elaborazione locale in corso · premi il microfono per interrompere"
+          : voice.voiceState === "interrupted"
+            ? "Turno vocale interrotto · premi il microfono per riparlare"
+            : settings.adapter === "http" && !settings.offline
+              ? "Push-to-Talk locale · Invio per scrivere, ⇧ Invio per andare a capo"
+              : "Attiva backend locale nelle Impostazioni per il microfono";
+
+  const activeError = voice.voiceError || error;
+
   return (
     <div className="page">
       <PageHeading
@@ -141,7 +237,11 @@ export function ChatPage() {
       {settings.adapter === "demo" && <DemoNotice />}
       <div className="chat-layout">
         <aside className="panel conversation-list">
-          <button className="button outlined full-width" onClick={fresh} disabled={busy}>
+          <button
+            className="button outlined full-width"
+            onClick={fresh}
+            disabled={busy || voice.voiceState === "listening"}
+          >
             <Plus size={15} /> Nuova conversazione
           </button>
           {conversations.map((c) => (
@@ -150,8 +250,10 @@ export function ChatPage() {
               className={`conversation-item ${c.id === activeConversation ? "active" : ""}`}
               disabled={busy}
               onClick={() => {
+                if (voice.isVoiceActive) void voice.interrupt();
                 setActiveConversation(c.id);
                 setError("");
+                voice.clearVoiceError();
               }}
             >
               <MessageSquare size={13} className="inline mr-2" />
@@ -163,7 +265,12 @@ export function ChatPage() {
           <div className="chat-top">
             <span className="status-dot" />
             <strong>{conversation?.title}</strong>
-            <Badge tone={badgeTone}>{badgeLabel}</Badge>
+            <div className="flex items-center gap-2">
+              {voice.voiceState !== "idle" && (
+                <Badge tone={voiceBadgeTone}>{voice.voiceLabel}</Badge>
+              )}
+              <Badge tone={badgeTone}>{badgeLabel}</Badge>
+            </div>
           </div>
           <div className="messages">
             {!conversation?.messages.length ? (
@@ -171,8 +278,8 @@ export function ChatPage() {
                 <JarvisCore small state={core} />
                 <h2>Da dove cominciamo?</h2>
                 <p>
-                  Questa conversazione è uno spazio dimostrativo. Le risposte AI reali saranno
-                  disponibili collegando il tuo modello locale.
+                  Scrivi un messaggio o premi il microfono per parlare localmente con JARVIS. Puoi
+                  interrompere la risposta vocale in qualsiasi momento.
                 </p>
                 <div className="suggestions">
                   {["Esploriamo JARVIS", "Mostrami un esempio di codice"].map((s) => (
@@ -211,9 +318,9 @@ export function ChatPage() {
             )}
             <div ref={bottom} />
           </div>
-          {error && (
+          {activeError && (
             <p className="demo-notice" role="alert">
-              {error}
+              {activeError}
             </p>
           )}
           <form
@@ -238,28 +345,63 @@ export function ChatPage() {
               }}
             />
             <div className="composer-actions">
-              <div>
+              <div className="flex items-center gap-2">
                 <button
-                  className="icon-button"
+                  className={`icon-button ${
+                    voice.voiceState === "listening"
+                      ? "text-cyan-300 ring-2 ring-cyan-400/60"
+                      : voice.voiceState === "speaking"
+                        ? "text-emerald-300 ring-2 ring-emerald-400/60"
+                        : voice.voiceState === "error"
+                          ? "text-amber-300"
+                          : ""
+                  }`}
                   type="button"
-                  aria-label="Voce non disponibile"
-                  onClick={() =>
-                    toast.info(
-                      "La voce richiede un motore locale: integrazione non ancora implementata.",
-                    )
+                  aria-label={
+                    voice.voiceState === "listening"
+                      ? "Ferma ascolto e invia"
+                      : voice.voiceState === "speaking" || voice.voiceState === "processing"
+                        ? "Interrompi JARVIS e parla"
+                        : "Avvia dettatura vocale locale"
                   }
+                  title={voice.voiceLabel}
+                  onClick={() => void handleMicClick()}
                 >
-                  <MicOff size={17} />
+                  {voice.voiceState === "listening" ? (
+                    <Mic size={17} />
+                  ) : voice.voiceState === "speaking" ? (
+                    <Volume2 size={17} />
+                  ) : settings.adapter === "http" && !settings.offline ? (
+                    <Mic size={17} />
+                  ) : (
+                    <MicOff size={17} />
+                  )}
                 </button>
-                <span>Voce non collegata · Invio per inviare, ⇧ Invio per andare a capo</span>
+                {voice.voiceState === "listening" && (
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-2 w-14 overflow-hidden rounded-full bg-white/10"
+                  >
+                    <span
+                      className="block h-full bg-cyan-400 transition-all duration-75"
+                      style={{ width: `${Math.max(8, Math.round(voice.micLevel * 100))}%` }}
+                    />
+                  </span>
+                )}
+                <span>{voiceHint}</span>
               </div>
-              {busy ? (
+              {busy || voice.isVoiceActive ? (
                 <button
                   className="button outlined"
                   type="button"
                   onClick={() => {
                     controller.current?.abort();
-                    setCore("inattivo");
+                    setBusy(false);
+                    if (voice.isVoiceActive) {
+                      void voice.interrupt();
+                    } else {
+                      setCore("inattivo");
+                    }
                   }}
                 >
                   <Square size={13} /> Interrompi

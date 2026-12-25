@@ -206,7 +206,7 @@ class ChatService:
                 include_sensitive=False,
             )
         )
-        if memory_context.items:
+        if memory_context.items or memory_context.is_recall_query:
             gen_request = self._build_generation_request(request, conversation_id, memory_context)
 
         started = time.perf_counter()
