@@ -51,6 +51,100 @@ jobs:
         shell: pwsh
         run: bun install --frozen-lockfile
 
+      - name: Configure Tauri Updater signing
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY || secrets.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          REQUIRE_UPDATER_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+        run: node scripts/configure-updater.mjs
+
+      - name: Verify Tauri signing key & password (fail-fast)
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY || secrets.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          REQUIRE_UPDATER_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+        run: |
+          $requireSigning = ($env:REQUIRE_UPDATER_SIGNING -eq "true")
+          $keyRaw = [string]$env:TAURI_SIGNING_PRIVATE_KEY
+          if (-not $keyRaw.Trim()) {
+            if ($requireSigning) {
+              throw "TAURI_SIGNING_PRIVATE_KEY mancante per la release tag v*."
+            }
+            Write-Host "Build manuale senza chiave di firma: preflight saltato."
+            exit 0
+          }
+
+          $pwRaw = [string]$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          $pwSet = $pwRaw.Length -gt 0
+          $pwHasEdgeSpace = $pwSet -and ($pwRaw -ne $pwRaw.Trim())
+
+          # Rileva eventuale scambio accidentale chiave pubblica -> TAURI_SIGNING_PRIVATE_KEY (senza mai stampare segreti).
+          try {
+            $decodedKeyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($keyRaw.Trim()))
+            if ($decodedKeyText -match "minisign public key") {
+              throw "ERRORE: TAURI_SIGNING_PRIVATE_KEY contiene una chiave PUBBLICA (.key.pub) invece della chiave PRIVATA (.key)."
+            }
+          } catch [System.FormatException] {
+            # Potrebbe essere una chiave minisign multi-riga non base64-wrapped: lascia verificare a tauri signer.
+          }
+
+          $probe = Join-Path $env:RUNNER_TEMP "jarvis-signing-probe.bin"
+          $sig = "$probe.sig"
+          try {
+            [System.IO.File]::WriteAllText($probe, "jarvis-signing-preflight")
+            & bunx tauri signer sign $probe
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "=== DIAGNOSTICA FIRMA (senza segreti) ==="
+              Write-Host "Password secret configurata: $pwSet"
+              Write-Host "Password con spazi o newline iniziali/finali: $pwHasEdgeSpace"
+              throw "Preflight firma fallito: TAURI_SIGNING_PRIVATE_KEY_PASSWORD non corrisponde a TAURI_SIGNING_PRIVATE_KEY. Verifica il secret su GitHub (oppure rigenera una coppia con password solo alfanumerica senza spazi/caratteri speciali)."
+            }
+
+            # Verifica che la firma prodotta dalla chiave privata corrisponda al Key ID di TAURI_UPDATER_PUBLIC_KEY.
+            $pubRaw = ([string]$env:TAURI_UPDATER_PUBLIC_KEY).Trim()
+            if ($pubRaw -and (Test-Path $sig)) {
+              try {
+                $pubText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($pubRaw))
+              } catch [System.FormatException] {
+                throw "ERRORE: TAURI_UPDATER_PUBLIC_KEY non è una chiave pubblica base64 valida (copia l'intero contenuto di jarvis.key.pub)."
+              }
+              $pubLines = $pubText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 }
+              $sigText = (Get-Content -Path $sig -Raw).Trim()
+              $sigLines = $sigText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 }
+              if ($sigLines.Count -eq 1) {
+                try {
+                  $sigDecoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($sigLines[0].Trim()))
+                  $sigLines = $sigDecoded -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 }
+                } catch [System.FormatException] {
+                  $sigLines = @()
+                }
+              }
+              if ($pubLines.Count -ge 2 -and $sigLines.Count -ge 2) {
+                try {
+                  $pubBytes = [System.Convert]::FromBase64String($pubLines[1].Trim())
+                  $sigBytes = [System.Convert]::FromBase64String($sigLines[1].Trim())
+                } catch [System.FormatException] {
+                  $pubBytes = @()
+                  $sigBytes = @()
+                }
+                if ($pubBytes.Length -ge 10 -and $sigBytes.Length -ge 10) {
+                  $pubId = [BitConverter]::ToString($pubBytes[2..9])
+                  $sigId = [BitConverter]::ToString($sigBytes[2..9])
+                  if ($pubId -ne $sigId) {
+                    throw "ERRORE: TAURI_UPDATER_PUBLIC_KEY (Key ID $pubId) NON appartiene alla stessa coppia di TAURI_SIGNING_PRIVATE_KEY (Key ID $sigId)."
+                  }
+                  Write-Host "OK: Coppia di chiavi verificata (Key ID $pubId)."
+                }
+              }
+            }
+            Write-Host "OK: Preflight firma Tauri superato."
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $probe, $sig
+          }
+
       - name: Build Python backend (PyInstaller --onedir)
         shell: pwsh
         run: |
@@ -110,14 +204,6 @@ jobs:
               Stop-Process -Id $proc.Id -Force
             }
           }
-
-      - name: Configure Tauri Updater signing
-        shell: pwsh
-        env:
-          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY || secrets.TAURI_UPDATER_PUBLIC_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          REQUIRE_UPDATER_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
-        run: node scripts/configure-updater.mjs
 
       - name: Build NSIS installer and publish signed GitHub Release (on tags)
         if: startsWith(github.ref, 'refs/tags/v')
