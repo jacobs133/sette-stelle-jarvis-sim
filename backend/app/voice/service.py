@@ -32,7 +32,7 @@ from app.voice.disabled import (
     DisabledVoiceActivityDetector,
     DisabledVoiceSessionManager,
 )
-from app.voice.providers.audio_utils import pcm_to_wav_bytes
+from app.voice.providers.audio_utils import pcm_to_wav_bytes, rms_energy
 from app.voice.providers.installer import (
     VOICE_MODEL_CATALOG,
     find_model_spec,
@@ -357,15 +357,18 @@ class VoiceService:
             format=AudioFormat(sample_rate=rate, channels=ch, sample_width_bytes=2, encoding="pcm_s16le"),
         )
 
-        # Se VAD locale è pronto, filtra il silenzio prima di impegnare la CPU su Whisper.
+        # Se VAD locale è pronto, filtra soltanto il vero silenzio (RMS quasi nullo)
+        # prima di impegnare la CPU su Whisper: in Push-to-Talk esplicito la voce
+        # a basso volume non deve mai essere scartata da una soglia VAD troppo severa.
         vad_probability: float | None = None
+        signal_rms = rms_energy(pcm_bytes, "pcm_s16le")
         vad_health = await self._inspect_component(self._vad)
         if vad_health.available and self._vad.name != "disabled":
             try:
                 await self._vad.reset()
                 vad_result = await self._vad.detect(audio)
                 vad_probability = round(vad_result.probability, 4)
-                if not vad_result.is_speech:
+                if not vad_result.is_speech and signal_rms < 0.002:
                     return VoiceTranscribeResponse(
                         text="",
                         provider=self._stt.name,
@@ -375,8 +378,16 @@ class VoiceService:
                         speech_detected=False,
                         vad_probability=vad_probability,
                     )
-            except JarvisError:
-                pass  # Se VAD non riesce a caricarsi, prosegui con STT.
+            except Exception as exc:
+                logger.warning(
+                    "VAD locale fallito durante la verifica vocale: proseguo direttamente con STT",
+                    extra={
+                        "event": "voice_vad_fallback",
+                        "voice_component": "vad",
+                        "provider": self._vad.name,
+                    },
+                    exc_info=exc,
+                )
 
         if self._is_turn_cancelled(active_turn_id):
             return VoiceTranscribeResponse(

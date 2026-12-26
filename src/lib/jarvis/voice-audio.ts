@@ -160,6 +160,7 @@ export interface RecordedAudio {
   pcm: ArrayBuffer;
   sampleRate: number;
   durationSeconds: number;
+  peakLevel: number;
 }
 
 /** Acquisizione microfono in memoria con livello audio live e pulizia garantita. */
@@ -171,6 +172,7 @@ export class VoiceRecorder {
   private silentGain: GainNode | null = null;
   private chunks: Float32Array[] = [];
   private sampleRate = TARGET_SAMPLE_RATE;
+  private peakLevel = 0;
   private maxTimer: ReturnType<typeof setTimeout> | null = null;
   private active = false;
 
@@ -209,6 +211,7 @@ export class VoiceRecorder {
     silentGain.gain.value = 0;
 
     this.chunks = [];
+    this.peakLevel = 0;
     this.sampleRate = context.sampleRate;
 
     processor.onaudioprocess = (event: AudioProcessingEvent) => {
@@ -218,12 +221,17 @@ export class VoiceRecorder {
       copy.set(channel);
       this.chunks.push(copy);
 
+      let sum = 0;
+      let peak = 0;
+      for (let i = 0; i < copy.length; i += 1) {
+        const s = copy[i] ?? 0;
+        const abs = s < 0 ? -s : s;
+        if (abs > peak) peak = abs;
+        sum += s * s;
+      }
+      if (peak > this.peakLevel) this.peakLevel = peak;
+
       if (onLevel) {
-        let sum = 0;
-        for (let i = 0; i < copy.length; i += 1) {
-          const s = copy[i] ?? 0;
-          sum += s * s;
-        }
         const rms = Math.sqrt(sum / Math.max(1, copy.length));
         onLevel(Math.min(1, rms * 4.5));
       }
@@ -248,14 +256,16 @@ export class VoiceRecorder {
   async stop(): Promise<RecordedAudio> {
     const captured = this.chunks;
     const rate = this.sampleRate;
+    const peakLevel = this.peakLevel;
     await this.cleanup();
     const pcm = downsampleTo16kPcmS16Le(captured, rate, TARGET_SAMPLE_RATE);
     const durationSeconds = pcm.byteLength / (TARGET_SAMPLE_RATE * 2);
-    return { pcm, sampleRate: TARGET_SAMPLE_RATE, durationSeconds };
+    return { pcm, sampleRate: TARGET_SAMPLE_RATE, durationSeconds, peakLevel };
   }
 
   async cancel(): Promise<void> {
     this.chunks = [];
+    this.peakLevel = 0;
     await this.cleanup();
   }
 

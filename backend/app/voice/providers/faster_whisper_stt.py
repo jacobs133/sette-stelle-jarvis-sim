@@ -175,6 +175,11 @@ class FasterWhisperSttProvider(SpeechToTextProvider):
         samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         if samples.size == 0:
             return "", language
+        # Normalizzazione delicata per microfoni Windows a basso guadagno (senza amplificare rumore di fondo).
+        peak = float(np.max(np.abs(samples)))
+        if 0.005 < peak < 0.5:
+            gain = min(8.0, 0.7 / peak)
+            samples = np.clip(samples * gain, -1.0, 1.0)
         segments, info = self._model.transcribe(
             samples,
             language=language,

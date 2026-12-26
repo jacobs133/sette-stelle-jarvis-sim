@@ -42,6 +42,42 @@ const DEFAULT_PREFS: UpdaterPreferences = {
   checkIntervalHours: 6,
 };
 
+function extractRawError(err: unknown): string {
+  if (typeof err === "string") return err.trim();
+  if (err instanceof Error) return err.message.trim();
+  if (err && typeof err === "object" && "message" in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === "string") return msg.trim();
+  }
+  return "";
+}
+
+function formatUpdaterError(err: unknown, fallback: string): string {
+  const raw = extractRawError(err);
+  if (!raw) return fallback;
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("404") ||
+    lower.includes("could not fetch a valid release json") ||
+    lower.includes("status code 404")
+  ) {
+    return "Manifest degli aggiornamenti (latest.json) non trovato su GitHub Releases. Verifica che il repository sia pubblico e che la release contenga latest.json.";
+  }
+  if (
+    lower.includes("error sending request") ||
+    lower.includes("failed to connect") ||
+    lower.includes("timed out") ||
+    lower.includes("dns") ||
+    lower.includes("network")
+  ) {
+    return `Connessione a GitHub Releases non riuscita (${raw}).`;
+  }
+  if (lower.includes("signature") || lower.includes("minisign") || lower.includes("pubkey")) {
+    return `Verifica firma aggiornamento non riuscita (${raw}).`;
+  }
+  return raw;
+}
+
 export function useAppUpdater(currentVersion: string, updaterReady: boolean, desktopLoaded = true) {
   const [state, setState] = useState<AppUpdaterState>({
     status: "idle",
@@ -106,10 +142,7 @@ export function useAppUpdater(currentVersion: string, updaterReady: boolean, des
       setState((prev) => ({
         ...prev,
         status: "error",
-        error:
-          err instanceof Error
-            ? err.message
-            : "Installazione dell’aggiornamento non riuscita. Riprova.",
+        error: formatUpdaterError(err, "Installazione dell’aggiornamento non riuscita. Riprova."),
       }));
     }
   }, []);
@@ -171,10 +204,10 @@ export function useAppUpdater(currentVersion: string, updaterReady: boolean, des
         setState((prev) => ({
           ...prev,
           status: "error",
-          error:
-            err instanceof Error
-              ? err.message
-              : "Download dell’aggiornamento interrotto. Verifica la connessione e riprova.",
+          error: formatUpdaterError(
+            err,
+            "Download dell’aggiornamento interrotto. Verifica la connessione e riprova.",
+          ),
         }));
       }
     },
@@ -239,10 +272,7 @@ export function useAppUpdater(currentVersion: string, updaterReady: boolean, des
           ...prev,
           status: "error",
           lastCheckedAt: new Date().toISOString(),
-          error:
-            err instanceof Error
-              ? err.message
-              : "Impossibile verificare la presenza di aggiornamenti.",
+          error: formatUpdaterError(err, "Impossibile verificare la presenza di aggiornamenti."),
         }));
       }
     },

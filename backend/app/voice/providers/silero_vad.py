@@ -12,7 +12,9 @@ from app.voice.base import AudioBuffer, VadFrameResult, VoiceActivityDetector, V
 from app.voice.providers.audio_utils import pcm_s16le_to_float32_list
 
 SILERO_FRAME_SAMPLES_16K = 512
+SILERO_CONTEXT_SAMPLES_16K = 64
 SILERO_FRAME_SAMPLES_8K = 256
+SILERO_CONTEXT_SAMPLES_8K = 32
 
 
 def _is_ort_installed() -> bool:
@@ -35,9 +37,11 @@ class SileroVadProvider(VoiceActivityDetector):
         self._threshold = max(0.05, min(0.95, threshold))
         self._session: Any = None
         self._input_names: set[str] = set()
+        self._audio_input_name: str = "input"
         self._state: Any = None
         self._h: Any = None
         self._c: Any = None
+        self._context: Any = None
         self._initialized = False
         self._lock = asyncio.Lock()
 
@@ -52,7 +56,7 @@ class SileroVadProvider(VoiceActivityDetector):
     def _model_exists(self) -> bool:
         return self._model_path is not None and self._model_path.is_file()
 
-    def _load_sync(self) -> tuple[Any, set[str]]:
+    def _load_sync(self) -> tuple[Any, set[str], str]:
         import onnxruntime as ort
 
         assert self._model_path is not None
@@ -64,8 +68,18 @@ class SileroVadProvider(VoiceActivityDetector):
             sess_options=options,
             providers=["CPUExecutionProvider"],
         )
-        names = {inp.name for inp in session.get_inputs()}
-        return session, names
+        ordered_names = [inp.name for inp in session.get_inputs()]
+        names = set(ordered_names)
+        audio_input = "input"
+        if "input" not in names:
+            if "x" in names:
+                audio_input = "x"
+            else:
+                for cand in ordered_names:
+                    if cand not in {"sr", "state", "h", "c"}:
+                        audio_input = cand
+                        break
+        return session, names, audio_input
 
     def _reset_states_sync(self) -> None:
         import numpy as np
@@ -76,6 +90,7 @@ class SileroVadProvider(VoiceActivityDetector):
             self._h = np.zeros((2, 1, 64), dtype=np.float32)
         if "c" in self._input_names:
             self._c = np.zeros((2, 1, 64), dtype=np.float32)
+        self._context = None
 
     async def initialize(self) -> None:
         if self._initialized and self._session is not None:
@@ -96,7 +111,9 @@ class SileroVadProvider(VoiceActivityDetector):
                     code="voice_vad_model_missing",
                     status_code=503,
                 )
-            self._session, self._input_names = await asyncio.to_thread(self._load_sync)
+            self._session, self._input_names, self._audio_input_name = await asyncio.to_thread(
+                self._load_sync
+            )
             await asyncio.to_thread(self._reset_states_sync)
             self._initialized = True
 
@@ -143,7 +160,15 @@ class SileroVadProvider(VoiceActivityDetector):
     def _detect_sync(self, samples: list[float], sample_rate: int) -> float:
         import numpy as np
 
-        frame_size = SILERO_FRAME_SAMPLES_8K if sample_rate == 8000 else SILERO_FRAME_SAMPLES_16K
+        is_8k = sample_rate == 8000
+        frame_size = SILERO_FRAME_SAMPLES_8K if is_8k else SILERO_FRAME_SAMPLES_16K
+        # Silero VAD v5/v6 (identificato dall'input 'state') richiede la coda di contesto
+        # (64 campioni @ 16 kHz, 32 @ 8 kHz) prepended ad ogni chunk da 512/256 campioni.
+        use_context = "state" in self._input_names
+        context_size = SILERO_CONTEXT_SAMPLES_8K if is_8k else SILERO_CONTEXT_SAMPLES_16K
+        if use_context and (self._context is None or self._context.shape != (1, context_size)):
+            self._context = np.zeros((1, context_size), dtype=np.float32)
+
         if len(samples) < frame_size:
             samples = samples + [0.0] * (frame_size - len(samples))
 
@@ -151,8 +176,14 @@ class SileroVadProvider(VoiceActivityDetector):
         max_prob = 0.0
 
         for start in range(0, len(samples) - frame_size + 1, frame_size):
-            chunk = np.asarray([samples[start : start + frame_size]], dtype=np.float32)
-            feeds: dict[str, Any] = {"input": chunk}
+            raw_chunk = np.asarray([samples[start : start + frame_size]], dtype=np.float32)
+            if use_context:
+                chunk = np.concatenate([self._context, raw_chunk], axis=1)
+                self._context = chunk[:, -context_size:]
+            else:
+                chunk = raw_chunk
+
+            feeds: dict[str, Any] = {self._audio_input_name: chunk}
             if "sr" in self._input_names:
                 feeds["sr"] = sr_tensor
             if "state" in self._input_names:

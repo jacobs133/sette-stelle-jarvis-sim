@@ -237,6 +237,14 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
         callbacksRef.current.onCoreState("inattivo");
         return;
       }
+      if (recorded.peakLevel < 0.002) {
+        setVoiceError(
+          "Il microfono sta inviando solo silenzio. Controlla il dispositivo di input, il tasto mute e i permessi microfono su Windows.",
+        );
+        setStatus("error");
+        callbacksRef.current.onCoreState("inattivo");
+        return;
+      }
 
       const current = settingsRef.current;
       const sttAbort = new AbortController();
