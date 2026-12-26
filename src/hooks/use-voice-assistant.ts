@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HttpAdapter } from "@/lib/jarvis/api";
-import type { ChatHistoryMessage, CoreState, Settings } from "@/lib/jarvis/contracts";
+import type {
+  ChatHistoryMessage,
+  ChatStreamMeta,
+  CoreState,
+  Settings,
+} from "@/lib/jarvis/contracts";
 import {
   fetchVoiceHealth,
   sendVoiceInterrupt,
@@ -25,6 +30,7 @@ export interface VoiceTurnCallbacks {
   onUserTranscript: (conversationId: string, text: string) => void;
   onAssistantStart: (conversationId: string, messageId: string) => void;
   onAssistantUpdate: (conversationId: string, messageId: string, content: string) => void;
+  onAssistantMeta?: (conversationId: string, messageId: string, meta: ChatStreamMeta) => void;
   onCoreState: (core: CoreState) => void;
 }
 
@@ -301,6 +307,12 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
         for await (const chunk of adapter.stream(transcript, llmAbort.signal, {
           conversationId: ctx.conversationId,
           history: ctx.history,
+          inputMode: "voice",
+          onMeta: (meta) => {
+            if (myEpoch === epochRef.current) {
+              callbacksRef.current.onAssistantMeta?.(ctx.conversationId, replyId, meta);
+            }
+          },
         })) {
           if (myEpoch !== epochRef.current || llmAbort.signal.aborted) return;
           fullReply += chunk;

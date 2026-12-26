@@ -183,26 +183,45 @@ class ConversationStore:
             for row in rows
         ]
 
-    def search_messages(self, query: str, limit: int = 12) -> list[StoredMessage]:
+    def search_messages(
+        self,
+        query: str,
+        limit: int = 12,
+        *,
+        exclude_conversation_id: str | None = None,
+    ) -> list[StoredMessage]:
         cleaned = query.strip()
         if not cleaned:
             return []
+        capped_limit = max(1, min(limit, 50))
         with self._lock:
             if self._has_fts5:
                 tokens = [t for t in tokenize_for_semantics(cleaned) if not t.startswith("__")][:8]
                 if tokens:
                     fts_query = " OR ".join(f'"{t}"' for t in tokens)
                     try:
-                        rows = self._conn.execute(
-                            """
-                            SELECT m.* FROM messages_fts f
-                            JOIN messages m ON m.id = f.message_id
-                            WHERE messages_fts MATCH ?
-                            ORDER BY bm25(messages_fts)
-                            LIMIT ?
-                            """,
-                            (fts_query, max(1, min(limit, 50))),
-                        ).fetchall()
+                        if exclude_conversation_id:
+                            rows = self._conn.execute(
+                                """
+                                SELECT m.* FROM messages_fts f
+                                JOIN messages m ON m.id = f.message_id
+                                WHERE messages_fts MATCH ? AND m.conversation_id != ?
+                                ORDER BY bm25(messages_fts)
+                                LIMIT ?
+                                """,
+                                (fts_query, exclude_conversation_id, capped_limit),
+                            ).fetchall()
+                        else:
+                            rows = self._conn.execute(
+                                """
+                                SELECT m.* FROM messages_fts f
+                                JOIN messages m ON m.id = f.message_id
+                                WHERE messages_fts MATCH ?
+                                ORDER BY bm25(messages_fts)
+                                LIMIT ?
+                                """,
+                                (fts_query, capped_limit),
+                            ).fetchall()
                         if rows:
                             return [
                                 StoredMessage(
@@ -220,15 +239,58 @@ class ConversationStore:
                         pass
 
             like = f"%{cleaned}%"
+            if exclude_conversation_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE content LIKE ? AND conversation_id != ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (like, exclude_conversation_id, capped_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE content LIKE ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (like, capped_limit),
+                ).fetchall()
+        return [
+            StoredMessage(
+                id=str(r["id"]),
+                conversation_id=str(r["conversation_id"]),
+                role=str(r["role"]),
+                content=str(r["content"]),
+                provider=r["provider"],
+                model=r["model"],
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_recent_other_messages(
+        self,
+        *,
+        exclude_conversation_id: str,
+        limit: int = 8,
+    ) -> list[StoredMessage]:
+        capped_limit = max(1, min(limit, 50))
+        with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE content LIKE ?
+                WHERE conversation_id != ? AND role IN ('user', 'assistant')
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (like, max(1, min(limit, 50))),
+                (exclude_conversation_id, capped_limit),
             ).fetchall()
+        # Ordine cronologico crescente per lettura più naturale nel prompt.
+        rows.reverse()
         return [
             StoredMessage(
                 id=str(r["id"]),

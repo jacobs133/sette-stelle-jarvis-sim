@@ -3,11 +3,49 @@ import { agents, memories, tasks } from "./demo";
 import {
   emptySystem,
   validateEndpoint,
+  type ChatStreamMeta,
   type HealthStatus,
   type JarvisApi,
+  type RouterMode,
   type Settings,
   type StreamOptions,
 } from "./contracts";
+
+const VALID_ROUTER_MODES = new Set<string>(["auto", "speed", "quality", "manual"]);
+
+function safeDecodeHeader(value: string | null): string | undefined {
+  if (!value) return undefined;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function parseChatStreamMetaHeaders(headers: Headers): ChatStreamMeta | null {
+  const model = headers.get("X-Jarvis-Model")?.trim();
+  if (!model) return null;
+  const rawMode = headers.get("X-Jarvis-Router-Mode")?.trim().toLowerCase();
+  const routerMode =
+    rawMode && VALID_ROUTER_MODES.has(rawMode) ? (rawMode as RouterMode) : undefined;
+  const rawTime = headers.get("X-Jarvis-Router-Time-Ms");
+  const parsedTime = rawTime ? Number(rawTime) : NaN;
+  const rawMemoryCount = headers.get("X-Jarvis-Memory-Count")?.trim();
+  const parsedMemoryCount = rawMemoryCount ? Number(rawMemoryCount) : NaN;
+  const memoryCount =
+    Number.isInteger(parsedMemoryCount) && parsedMemoryCount >= 0 ? parsedMemoryCount : undefined;
+  return {
+    model,
+    provider: headers.get("X-Jarvis-Provider")?.trim() || undefined,
+    routerMode,
+    taskCategory: headers.get("X-Jarvis-Router-Task")?.trim() || undefined,
+    taskLabel: safeDecodeHeader(headers.get("X-Jarvis-Router-Task-Label")),
+    reason: safeDecodeHeader(headers.get("X-Jarvis-Router-Reason")),
+    fallbackUsed: headers.get("X-Jarvis-Router-Fallback") === "true",
+    selectionTimeMs: Number.isFinite(parsedTime) ? parsedTime : undefined,
+    ...(memoryCount !== undefined ? { memoryCount } : {}),
+  };
+}
 
 const readinessSchema = z.enum([
   "backend_unreachable",
@@ -148,6 +186,7 @@ export class HttpAdapter implements JarvisApi {
     if (options?.conversationId) body["conversation_id"] = options.conversationId;
     if (options?.history?.length) body["history"] = options.history;
     if (options?.model) body["model"] = options.model;
+    if (options?.inputMode) body["input_mode"] = options.inputMode;
 
     const response = await fetch(`${this.endpoint.replace(/\/$/, "")}/api/v1/chat/stream`, {
       method: "POST",
@@ -159,6 +198,8 @@ export class HttpAdapter implements JarvisApi {
     if (!response.ok) {
       throw new Error(await extractBackendError(response, "Generazione locale non disponibile."));
     }
+    const meta = parseChatStreamMetaHeaders(response.headers);
+    if (meta) options?.onMeta?.(meta);
     if (!response.body) throw new Error("Risposta vuota dal backend locale.");
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

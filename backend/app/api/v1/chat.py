@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from app.errors import JarvisError, ProviderResponseError
+from app.routing.base import TASK_CATEGORY_LABELS
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.services.chat import ChatService
 
@@ -72,16 +74,33 @@ async def post_chat_stream(payload: ChatRequest, request: Request) -> StreamingR
         finally:
             await chat_stream.aclose()
 
+    headers = {
+        "X-Jarvis-Conversation-Id": chat_stream.conversation_id,
+        "X-Jarvis-Message-Id": chat_stream.message_id,
+        "X-Jarvis-Provider": chat_stream.provider,
+        "X-Jarvis-Model": chat_stream.model,
+        "X-Jarvis-Streamed": "true",
+        "X-Jarvis-Memory-Count": str(max(0, chat_stream.memory_count)),
+        "X-Accel-Buffering": "no",
+        "Cache-Control": "no-store",
+    }
+    if chat_stream.routing is not None:
+        cat = chat_stream.routing.classification.category
+        label = TASK_CATEGORY_LABELS.get(cat, cat)
+        reason = (
+            chat_stream.fallback_reason
+            if (chat_stream.fallback_used and chat_stream.fallback_reason)
+            else chat_stream.routing.reason
+        )
+        headers["X-Jarvis-Router-Mode"] = chat_stream.routing.mode
+        headers["X-Jarvis-Router-Task"] = cat
+        headers["X-Jarvis-Router-Task-Label"] = quote(label, safe="")
+        headers["X-Jarvis-Router-Reason"] = quote(reason[:320], safe="")
+        headers["X-Jarvis-Router-Fallback"] = "true" if chat_stream.fallback_used else "false"
+        headers["X-Jarvis-Router-Time-Ms"] = str(chat_stream.routing.selection_time_ms)
+
     return StreamingResponse(
         _body(),
         media_type="text/plain; charset=utf-8",
-        headers={
-            "X-Jarvis-Conversation-Id": chat_stream.conversation_id,
-            "X-Jarvis-Message-Id": chat_stream.message_id,
-            "X-Jarvis-Provider": chat_stream.provider,
-            "X-Jarvis-Model": chat_stream.model,
-            "X-Jarvis-Streamed": "true",
-            "X-Accel-Buffering": "no",
-            "Cache-Control": "no-store",
-        },
+        headers=headers,
     )

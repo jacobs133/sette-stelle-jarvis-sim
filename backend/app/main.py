@@ -22,6 +22,10 @@ from app.memory.base import MemoryManager, NoOpMemoryManager
 from app.memory.sqlite_manager import SQLiteMemoryManager
 from app.providers.base import ModelProvider
 from app.providers.registry import create_model_provider
+from app.routing.base import RouterConfig
+from app.routing.discovery import OllamaModelDiscovery
+from app.routing.hardware import LocalHardwareMonitor
+from app.routing.service import ModelRouterService, load_persisted_router_config
 from app.services.chat import ChatService
 from app.voice.registry import VoiceRegistry, build_default_voice_registry
 from app.voice.service import VoiceService, apply_persisted_voice_config
@@ -34,6 +38,7 @@ def create_app(
     settings: Settings | None = None,
     provider: ModelProvider | None = None,
     memory_manager: MemoryManager | None = None,
+    model_router: ModelRouterService | None = None,
     voice_registry: VoiceRegistry | None = None,
     voice_service: VoiceService | None = None,
 ) -> FastAPI:
@@ -54,10 +59,41 @@ def create_app(
         )
     else:
         active_memory = NoOpMemoryManager()
+        logger.warning(
+            "Memoria personale persistente disattiva (NoOpMemoryManager): imposta JARVIS_DATA_DIR per abilitare SQLite.",
+            extra={"event": "memory_disabled_fallback"},
+        )
+
+    if model_router is not None:
+        active_router = model_router
+    else:
+        router_config_path = active_settings.resolve_router_config_path()
+        if router_config_path is not None and router_config_path.is_file():
+            initial_router_cfg = load_persisted_router_config(router_config_path)
+        else:
+            initial_router_cfg = RouterConfig(
+                enabled=active_settings.router_enabled,
+                mode=active_settings.router_default_mode,
+            )
+        active_router = ModelRouterService(
+            discovery=OllamaModelDiscovery(
+                base_url=active_settings.ollama_url,
+                timeout_seconds=active_settings.ollama_health_timeout_seconds,
+                cache_ttl_seconds=active_settings.router_discovery_ttl_seconds,
+            ),
+            default_model=active_settings.ollama_model,
+            hardware_monitor=LocalHardwareMonitor(
+                cache_ttl_seconds=active_settings.router_hardware_ttl_seconds
+            ),
+            config_path=router_config_path,
+            initial_config=initial_router_cfg,
+        )
+
     chat_service = ChatService(
         provider=active_provider,
         settings=active_settings,
         memory_manager=active_memory,
+        model_router=active_router,
     )
     active_voice_registry = voice_registry or build_default_voice_registry()
     active_voice_service = voice_service or VoiceService(
@@ -84,6 +120,7 @@ def create_app(
     app.state.settings = active_settings
     app.state.provider = active_provider
     app.state.memory_manager = active_memory
+    app.state.model_router = active_router
     app.state.chat_service = chat_service
     app.state.voice_registry = active_voice_registry
     app.state.voice_service = active_voice_service
@@ -101,8 +138,15 @@ def create_app(
             "X-Jarvis-Provider",
             "X-Jarvis-Model",
             "X-Jarvis-Streamed",
+            "X-Jarvis-Memory-Count",
             "X-Jarvis-Voice",
             "X-Jarvis-Turn-Id",
+            "X-Jarvis-Router-Mode",
+            "X-Jarvis-Router-Task",
+            "X-Jarvis-Router-Task-Label",
+            "X-Jarvis-Router-Reason",
+            "X-Jarvis-Router-Fallback",
+            "X-Jarvis-Router-Time-Ms",
         ],
     )
 

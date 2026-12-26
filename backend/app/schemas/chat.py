@@ -46,6 +46,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=10_000)
     history: list[ChatMessage] = Field(default_factory=list, max_length=100)
     model: str | None = None
+    input_mode: Literal["text", "voice"] = "text"
 
     @field_validator("conversation_id", "project_id")
     @classmethod
@@ -82,8 +83,24 @@ class ChatRequest(BaseModel):
         return cleaned
 
 
+class RoutingMeta(BaseModel):
+    """Metadati opzionali della decisione dell'Intelligent Model Router."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["auto", "speed", "quality", "manual"]
+    model: str
+    task_category: str
+    task_label: str
+    reason: str
+    selection_time_ms: float = Field(ge=0.0)
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+    alternatives: list[str] = Field(default_factory=list)
+
+
 class ChatResponse(BaseModel):
-    """Risposta strutturata del primo ciclo conversazionale."""
+    """Risposta strutturata del ciclo conversazionale."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -95,3 +112,5 @@ class ChatResponse(BaseModel):
     model: str
     duration_ms: int = Field(ge=0)
     streamed: bool = False
+    routing: RoutingMeta | None = None
+    memory_count: int = Field(default=0, ge=0)

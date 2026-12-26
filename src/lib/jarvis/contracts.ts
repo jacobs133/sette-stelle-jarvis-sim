@@ -56,10 +56,25 @@ export interface ChatHistoryMessage {
   role: ChatRole;
   content: string;
 }
+export type RouterMode = "auto" | "speed" | "quality" | "manual";
+export type InputMode = "text" | "voice";
+export interface ChatStreamMeta {
+  model: string;
+  provider?: string | undefined;
+  routerMode?: RouterMode | undefined;
+  taskCategory?: string | undefined;
+  taskLabel?: string | undefined;
+  reason?: string | undefined;
+  fallbackUsed?: boolean | undefined;
+  selectionTimeMs?: number | undefined;
+  memoryCount?: number | undefined;
+}
 export interface StreamOptions {
   conversationId?: string | undefined;
   history?: ChatHistoryMessage[] | undefined;
   model?: string | undefined;
+  inputMode?: InputMode | undefined;
+  onMeta?: ((meta: ChatStreamMeta) => void) | undefined;
 }
 export interface HealthStatus {
   connected: boolean;

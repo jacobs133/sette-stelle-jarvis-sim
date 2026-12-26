@@ -92,8 +92,8 @@ def test_sqlite_memory_crud_contradiction_backup_and_recall(tmp_path: Path) -> N
         )
         assert not any("NonSalvare123" in m.content for m in manager.list_memories())
 
-        # 5. Separazione conversazioni e integrità
-        assert len(manager.conversations.list_conversations()) == 4
+        # 5. Separazione conversazioni e integrità (conv-1, conv-2, conv-4 hanno turni salvati)
+        assert len(manager.conversations.list_conversations()) == 3
         integrity = manager.check_integrity()
         assert integrity["ok"] is True
 
@@ -109,3 +109,105 @@ def test_sqlite_memory_crud_contradiction_backup_and_recall(tmp_path: Path) -> N
         assert restore_res["integrity"]["ok"] is True
     finally:
         manager.close()
+
+
+def test_italian_short_and_compound_extraction() -> None:
+    short_city = extract_memory_candidates("Vivo a Roma")
+    assert any(c.normalized_key == "slot:user_city" for c in short_city)
+
+    short_name = extract_memory_candidates("Sono Luca")
+    assert any(c.normalized_key == "slot:user_name" for c in short_name)
+
+    # Non deve catturare aggettivi comuni come nome utente.
+    assert extract_memory_candidates("Sono stanco oggi") == []
+
+    compound = extract_memory_candidates("Mi chiamo Marco e vivo a Milano")
+    keys = {c.normalized_key for c in compound}
+    assert "slot:user_name" in keys
+    assert "slot:user_city" in keys
+
+    extra = extract_memory_candidates(
+        "Ho 25 anni. Il mio colore preferito è il blu. Ricordati che devo chiamare Paolo."
+    )
+    extra_keys = {c.normalized_key for c in extra}
+    assert "slot:user_age" in extra_keys
+    assert any(k.startswith("slot:fav:") for k in extra_keys)
+    assert any(k.startswith("explicit:") for k in extra_keys)
+
+
+def test_cross_conversation_persistence_and_broad_recall(tmp_path: Path) -> None:
+    from app.memory.extractor import detect_conversation_recall_query, is_broad_profile_recall
+
+    assert is_broad_profile_recall("Cosa sai di me?") is True
+    assert is_broad_profile_recall("Chi sono?") is True
+    assert detect_conversation_recall_query("Di cosa abbiamo parlato nell'altra chat?") is not None
+
+    # Sessione 1: salva profilo e conversazione.
+    m1 = SQLiteMemoryManager(data_dir=tmp_path)
+    try:
+        asyncio.run(
+            m1.record_turn(
+                MemoryTurnEvent(
+                    conversation_id="chat-1",
+                    user_message_id="u1",
+                    user_content="Mi chiamo Marco e vivo a Milano. Ho 28 anni. Il mio colore preferito è il verde.",
+                    assistant_message_id="a1",
+                    assistant_content="Piacere Marco, ricorderò tutto!",
+                    occurred_at=datetime.now(timezone.utc),
+                )
+            )
+        )
+        asyncio.run(
+            m1.record_turn(
+                MemoryTurnEvent(
+                    conversation_id="chat-1",
+                    user_message_id="u2",
+                    user_content="Ricorda che la mia password è SegretoNonSalvare99!",
+                    assistant_message_id="a2",
+                    assistant_content="Non salverò password.",
+                    occurred_at=datetime.now(timezone.utc),
+                )
+            )
+        )
+    finally:
+        m1.close()
+
+    # Sessione 2: nuova istanza (simula riavvio app) e nuova chat.
+    m2 = SQLiteMemoryManager(data_dir=tmp_path)
+    try:
+        # 1. Domanda ampia "Cosa sai di me?"
+        broad = asyncio.run(
+            m2.retrieve_context(MemoryRetrievalRequest(conversation_id="chat-2", query="Cosa sai di me?"))
+        )
+        assert broad.is_recall_query is True
+        assert broad.is_broad_profile is True
+        joined = " ".join(m.content for m in broad.items)
+        assert "Marco" in joined
+        assert "Milano" in joined
+        assert "28 anni" in joined
+        assert "verde" in joined
+        assert "SegretoNonSalvare99" not in joined
+
+        # 2. Nuova chat con semplice saluto: nucleo profilo comunque presente.
+        hello = asyncio.run(
+            m2.retrieve_context(MemoryRetrievalRequest(conversation_id="chat-3", query="Ciao!"))
+        )
+        hello_joined = " ".join(m.content for m in hello.items)
+        assert "Marco" in hello_joined
+        assert "Milano" in hello_joined
+
+        # 3. Richiamo di conversazioni precedenti (esclude chat corrente e filtra segreti).
+        prev_chat = asyncio.run(
+            m2.retrieve_context(
+                MemoryRetrievalRequest(
+                    conversation_id="chat-4",
+                    query="Di cosa abbiamo parlato nell'altra chat?",
+                )
+            )
+        )
+        assert len(prev_chat.recent_conversation_snippets) >= 1
+        snippets_joined = " ".join(prev_chat.recent_conversation_snippets)
+        assert "Marco" in snippets_joined
+        assert "SegretoNonSalvare99" not in snippets_joined
+    finally:
+        m2.close()

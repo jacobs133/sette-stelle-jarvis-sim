@@ -1,0 +1,321 @@
+"""Orchestratore centrale dell'Intelligent Model Router di JARVIS (v0.3.0)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+import uuid
+from collections import deque
+from dataclasses import asdict
+from pathlib import Path
+
+from app.routing.base import (
+    DiscoverySnapshot,
+    HardwareMonitor,
+    HardwareSnapshot,
+    InputMode,
+    ModelDiscoveryProvider,
+    RouterConfig,
+    RoutingDecision,
+    RoutingLogEntry,
+    TASK_CATEGORY_LABELS,
+)
+from app.routing.classifier import classify_task
+from app.routing.hardware import LocalHardwareMonitor
+from app.routing.selector import ModelSelectionEngine
+
+logger = logging.getLogger("jarvis.router")
+
+_MAX_LOG_ENTRIES = 100
+
+
+def load_persisted_router_config(config_path: Path | None) -> RouterConfig:
+    if config_path is None or not config_path.is_file():
+        return RouterConfig()
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return RouterConfig()
+        mode = str(raw.get("mode", "auto")).lower()
+        if mode not in {"auto", "speed", "quality", "manual"}:
+            mode = "auto"
+        manual = raw.get("manual_model")
+        manual_clean = str(manual).strip() if isinstance(manual, str) and manual.strip() else None
+        bias = float(raw.get("speed_quality_bias", 0.5))
+        margin = float(raw.get("stickiness_margin", 0.06))
+        return RouterConfig(
+            enabled=bool(raw.get("enabled", True)),
+            mode=mode,  # type: ignore[arg-type]
+            manual_model=manual_clean,
+            speed_quality_bias=max(0.0, min(1.0, bias)),
+            keep_loaded_preference=bool(raw.get("keep_loaded_preference", True)),
+            stickiness_margin=max(0.0, min(0.25, margin)),
+            allow_manual_fallback=bool(raw.get("allow_manual_fallback", True)),
+            voice_prefer_speed=bool(raw.get("voice_prefer_speed", True)),
+        )
+    except (OSError, ValueError, TypeError):
+        return RouterConfig()
+
+
+def save_persisted_router_config(config_path: Path | None, config: RouterConfig) -> None:
+    if config_path is None:
+        return
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(asdict(config), indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(config_path)
+
+
+class ModelRouterService:
+    """Coordina discovery modelli, hardware awareness, classificazione, selezione e log sicuri."""
+
+    def __init__(
+        self,
+        *,
+        discovery: ModelDiscoveryProvider,
+        default_model: str,
+        hardware_monitor: HardwareMonitor | None = None,
+        selector: ModelSelectionEngine | None = None,
+        config_path: Path | None = None,
+        initial_config: RouterConfig | None = None,
+    ) -> None:
+        self._discovery = discovery
+        self._default_model = default_model.strip()
+        self._hardware: HardwareMonitor = hardware_monitor or LocalHardwareMonitor()
+        self._selector = selector or ModelSelectionEngine()
+        self._config_path = config_path
+        self._config: RouterConfig = (
+            initial_config if initial_config is not None else load_persisted_router_config(config_path)
+        )
+        self._state_lock = threading.Lock()
+        self._last_decision: RoutingDecision | None = None
+        self._last_used_model: str | None = None
+        self._logs: deque[RoutingLogEntry] = deque(maxlen=_MAX_LOG_ENTRIES)
+
+    @property
+    def config(self) -> RouterConfig:
+        with self._state_lock:
+            return self._config
+
+    @property
+    def config_persisted(self) -> bool:
+        return self._config_path is not None and self._config_path.is_file()
+
+    @property
+    def last_decision(self) -> RoutingDecision | None:
+        with self._state_lock:
+            return self._last_decision
+
+    @property
+    def last_used_model(self) -> str | None:
+        with self._state_lock:
+            return self._last_used_model
+
+    def update_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        mode: str | None = None,
+        manual_model: str | None = None,
+        clear_manual_model: bool = False,
+        speed_quality_bias: float | None = None,
+        keep_loaded_preference: bool | None = None,
+        stickiness_margin: float | None = None,
+        allow_manual_fallback: bool | None = None,
+        voice_prefer_speed: bool | None = None,
+    ) -> RouterConfig:
+        with self._state_lock:
+            cur = self._config
+            next_mode = mode if mode in {"auto", "speed", "quality", "manual"} else cur.mode
+            next_manual = cur.manual_model
+            if clear_manual_model:
+                next_manual = None
+            elif manual_model is not None:
+                cleaned = manual_model.strip()
+                next_manual = cleaned or None
+
+            updated = RouterConfig(
+                enabled=cur.enabled if enabled is None else enabled,
+                mode=next_mode,  # type: ignore[arg-type]
+                manual_model=next_manual,
+                speed_quality_bias=(
+                    cur.speed_quality_bias
+                    if speed_quality_bias is None
+                    else max(0.0, min(1.0, speed_quality_bias))
+                ),
+                keep_loaded_preference=(
+                    cur.keep_loaded_preference
+                    if keep_loaded_preference is None
+                    else keep_loaded_preference
+                ),
+                stickiness_margin=(
+                    cur.stickiness_margin
+                    if stickiness_margin is None
+                    else max(0.0, min(0.25, stickiness_margin))
+                ),
+                allow_manual_fallback=(
+                    cur.allow_manual_fallback
+                    if allow_manual_fallback is None
+                    else allow_manual_fallback
+                ),
+                voice_prefer_speed=(
+                    cur.voice_prefer_speed if voice_prefer_speed is None else voice_prefer_speed
+                ),
+            )
+            self._config = updated
+
+        save_persisted_router_config(self._config_path, updated)
+        return updated
+
+    async def discover(self, *, force_refresh: bool = False) -> DiscoverySnapshot:
+        return await self._discovery.discover(force_refresh=force_refresh)
+
+    async def hardware_snapshot(self, *, force_refresh: bool = False) -> HardwareSnapshot:
+        return await asyncio.to_thread(self._hardware.snapshot, force_refresh=force_refresh)
+
+    async def route_request(
+        self,
+        *,
+        message: str,
+        history_chars: int = 0,
+        memory_items_count: int = 0,
+        is_memory_recall_query: bool = False,
+        input_mode: InputMode = "text",
+        explicit_model_override: str | None = None,
+        record_log: bool = True,
+    ) -> RoutingDecision:
+        """Esegue classificazione, rilevamento risorse e selezione del modello."""
+        cfg = self.config
+        if explicit_model_override and explicit_model_override.strip():
+            # Override per singola richiesta ha sempre priorità massima.
+            cfg = RouterConfig(
+                enabled=True,
+                mode="manual",
+                manual_model=explicit_model_override.strip(),
+                speed_quality_bias=cfg.speed_quality_bias,
+                keep_loaded_preference=cfg.keep_loaded_preference,
+                stickiness_margin=cfg.stickiness_margin,
+                allow_manual_fallback=cfg.allow_manual_fallback,
+                voice_prefer_speed=cfg.voice_prefer_speed,
+            )
+
+        task = classify_task(
+            message,
+            history_chars=history_chars,
+            memory_items_count=memory_items_count,
+            is_memory_recall_query=is_memory_recall_query,
+            input_mode=input_mode,
+        )
+
+        # Se il router automatico è disattivato e non c'è override esplicito, usa default / manual.
+        if not cfg.enabled and not explicit_model_override:
+            fallback_model = cfg.manual_model if (cfg.mode == "manual" and cfg.manual_model) else self._default_model
+            decision = RoutingDecision(
+                selected_model=fallback_model,
+                provider="ollama",
+                mode=cfg.mode,
+                classification=task,
+                reason=f"Selezione automatica disattivata: utilizzo di {fallback_model}.",
+                selection_time_ms=0.0,
+                fallback_models=(),
+                candidates=(),
+            )
+            if record_log:
+                self.record_decision(decision)
+            return decision
+
+        discovery, hardware = await asyncio.gather(
+            self._discovery.discover(force_refresh=False),
+            asyncio.to_thread(self._hardware.snapshot, force_refresh=False),
+        )
+
+        with self._state_lock:
+            last_used = self._last_used_model
+
+        decision = self._selector.select(
+            task=task,
+            models=discovery.models,
+            config=cfg,
+            default_model=self._default_model,
+            hardware=hardware,
+            last_used_model=last_used,
+        )
+
+        if record_log:
+            self.record_decision(decision)
+        return decision
+
+    def record_decision(
+        self,
+        decision: RoutingDecision,
+        *,
+        actual_model: str | None = None,
+        fallback_used: bool | None = None,
+        fallback_reason: str | None = None,
+    ) -> RoutingLogEntry:
+        """Registra solo metadati tecnici: nessun testo utente, memoria o token."""
+        chosen = actual_model or decision.selected_model
+        fb_used = decision.fallback_used if fallback_used is None else fallback_used
+        fb_reason = fallback_reason if fallback_reason is not None else decision.fallback_reason
+        hw = decision.hardware
+        alternatives = [
+            cand.model for cand in decision.candidates if cand.model != chosen
+        ][:4]
+
+        entry = RoutingLogEntry(
+            id=str(uuid.uuid4()),
+            timestamp=decision.decided_at,
+            task_category=decision.classification.category,
+            complexity=decision.classification.complexity,
+            input_mode=decision.classification.input_mode,
+            mode=decision.mode,
+            selected_model=chosen,
+            provider=decision.provider,
+            alternatives=alternatives,
+            reason=fb_reason if (fb_used and fb_reason) else decision.reason,
+            selection_time_ms=decision.selection_time_ms,
+            fallback_used=fb_used,
+            fallback_reason=fb_reason,
+            vram_available_gb=hw.vram_available_gb if hw else None,
+            ram_available_gb=hw.ram_available_gb if hw else None,
+            gpu_percent=hw.gpu_percent if hw else None,
+            cpu_percent=hw.cpu_percent if hw else None,
+            memory_items_count=decision.classification.memory_items_count,
+        )
+
+        with self._state_lock:
+            self._last_decision = decision
+            self._last_used_model = chosen
+            self._logs.appendleft(entry)
+
+        logger.info(
+            "Decisione Model Router",
+            extra={
+                "event": "router_decision",
+                "task_category": entry.task_category,
+                "task_label": TASK_CATEGORY_LABELS.get(entry.task_category, entry.task_category),
+                "mode": entry.mode,
+                "model": entry.selected_model,
+                "provider": entry.provider,
+                "selection_time_ms": entry.selection_time_ms,
+                "fallback_used": entry.fallback_used,
+            },
+        )
+        return entry
+
+    def mark_model_used(self, model_name: str) -> None:
+        cleaned = model_name.strip()
+        if cleaned:
+            with self._state_lock:
+                self._last_used_model = cleaned
+
+    def get_logs(self, *, limit: int = 40) -> list[RoutingLogEntry]:
+        safe_limit = max(1, min(_MAX_LOG_ENTRIES, limit))
+        with self._state_lock:
+            return list(self._logs)[:safe_limit]
+
+    def clear_logs(self) -> None:
+        with self._state_lock:
+            self._logs.clear()

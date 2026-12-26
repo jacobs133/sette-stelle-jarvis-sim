@@ -3,6 +3,7 @@ import { defaultSettings, HttpAdapter } from "./api";
 import { memories as initialMemories, tasks as initialTasks } from "./demo";
 import {
   initialBackendStatus,
+  type ChatStreamMeta,
   type Memory,
   type Task,
   type Settings,
@@ -22,6 +23,7 @@ export interface Message {
   role: "user" | "assistant";
   content: string;
   time: string;
+  modelMeta?: ChatStreamMeta | undefined;
 }
 export interface Conversation {
   id: string;

@@ -46,10 +46,12 @@ from app.memory.embeddings import (
     unpack_vector,
 )
 from app.memory.extractor import (
+    detect_conversation_recall_query,
     detect_polarity,
     detect_recall_query,
     detect_sensitivity,
     extract_memory_candidates,
+    is_broad_profile_recall,
     normalize_key,
 )
 from app.memory.schema import (
@@ -955,37 +957,196 @@ class SQLiteMemoryManager(MemoryManager):
 
     # --- Interfaccia MemoryManager usata da ChatService ---
 
+    def _get_core_profile_memories(
+        self,
+        *,
+        kinds: tuple[MemoryKind, ...],
+        include_sensitive: bool,
+        limit: int = 10,
+    ) -> list[MemoryRecord]:
+        """Recupera i fatti di profilo chiave attivi (nome, città, preferenze, progetti)."""
+        kind_set = set(kinds)
+        clauses = ["status = 'active'"]
+        if not include_sensitive:
+            clauses.append("sensitivity = 'normal'")
+        else:
+            clauses.append("sensitivity != 'restricted'")
+        clauses.append(
+            "(normalized_key LIKE 'slot:%' OR (kind IN ('personal', 'preference', 'project') AND importance >= 0.72))"
+        )
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM memories
+                WHERE {where_sql}
+                ORDER BY
+                    CASE WHEN normalized_key LIKE 'slot:%' THEN 1 ELSE 0 END DESC,
+                    importance DESC,
+                    updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 40)),),
+            ).fetchall()
+        return [
+            _row_to_record(r, match_reason="profilo")
+            for r in rows
+            if r["kind"] in kind_set
+        ]
+
+    def _get_broad_profile_memories(
+        self,
+        *,
+        kinds: tuple[MemoryKind, ...],
+        include_sensitive: bool,
+        limit: int = 24,
+    ) -> list[MemoryRecord]:
+        """Recupera tutti i ricordi attivi rilevanti per domande tipo 'Cosa sai di me?'."""
+        kind_set = set(kinds)
+        clauses = ["status = 'active'"]
+        if not include_sensitive:
+            clauses.append("sensitivity = 'normal'")
+        else:
+            clauses.append("sensitivity != 'restricted'")
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM memories
+                WHERE {where_sql}
+                ORDER BY
+                    CASE WHEN normalized_key LIKE 'slot:%' THEN 1 ELSE 0 END DESC,
+                    importance DESC,
+                    updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 60)),),
+            ).fetchall()
+        return [
+            _row_to_record(r, match_reason="profilo")
+            for r in rows
+            if r["kind"] in kind_set
+        ]
+
+    def _fetch_conversation_recall_snippets(
+        self,
+        *,
+        conversation_id: str,
+        topic: str,
+        allow_sensitive: bool,
+        max_chars: int,
+    ) -> tuple[str, ...]:
+        """Estrae brevi estratti sicuri da *altre* conversazioni salvate localmente."""
+        if topic == "conversazioni precedenti":
+            messages = self._conversations.get_recent_other_messages(
+                exclude_conversation_id=conversation_id,
+                limit=6,
+            )
+        else:
+            messages = self._conversations.search_messages(
+                topic,
+                limit=6,
+                exclude_conversation_id=conversation_id,
+            )
+            if not messages:
+                messages = self._conversations.get_recent_other_messages(
+                    exclude_conversation_id=conversation_id,
+                    limit=6,
+                )
+
+        snippets: list[str] = []
+        used = 0
+        for msg in messages:
+            if msg.role not in ("user", "assistant"):
+                continue
+            sensitivity = detect_sensitivity(msg.content)
+            if sensitivity == "restricted":
+                continue
+            if sensitivity == "sensitive" and not allow_sensitive:
+                continue
+            text = " ".join(msg.content.split())
+            if len(text) > 200:
+                text = text[:197].rstrip() + "..."
+            speaker = "Tu" if msg.role == "user" else "JARVIS"
+            date_label = msg.created_at[:10] if msg.created_at else "passato"
+            line = f"[{date_label} | {speaker}]: {text}"
+            if snippets and used + len(line) > max_chars:
+                break
+            snippets.append(line)
+            used += len(line)
+        return tuple(snippets)
+
     async def retrieve_context(self, request: MemoryRetrievalRequest) -> MemoryContext:
         policy = self.get_policy()
+        broad_profile = is_broad_profile_recall(request.query)
         recall_topic = detect_recall_query(request.query)
-        effective_query = recall_topic or request.query
+        conv_recall_topic = detect_conversation_recall_query(request.query)
         allow_sensitive = request.include_sensitive or bool(policy.get("allow_sensitive_in_prompt", False))
-        effective_limit = max(request.limit, 14) if recall_topic else request.limit
         max_chars = min(int(policy.get("max_context_chars", 2400)), request.max_context_chars)
 
-        items = await self.search_hybrid(
-            effective_query,
-            project_id=request.project_id,
-            kinds=request.kinds,
-            limit=effective_limit,
-            include_sensitive=allow_sensitive,
-            include_superseded=bool(recall_topic) or request.include_superseded,
-        )
+        if broad_profile:
+            candidates = self._get_broad_profile_memories(
+                kinds=request.kinds,
+                include_sensitive=allow_sensitive,
+                limit=max(request.limit, 24),
+            )
+        else:
+            effective_query = recall_topic or request.query
+            effective_limit = max(request.limit, 14) if recall_topic else request.limit
+            hits = await self.search_hybrid(
+                effective_query,
+                project_id=request.project_id,
+                kinds=request.kinds,
+                limit=effective_limit,
+                include_sensitive=allow_sensitive,
+                include_superseded=bool(recall_topic) or request.include_superseded,
+            )
+            # Inietta sempre un nucleo compatto di profilo (nome, città, preferenze, progetti chiave)
+            # così JARVIS ricorda chi è l'utente anche aprendo una nuova chat con un semplice "Ciao!".
+            core_items = self._get_core_profile_memories(
+                kinds=request.kinds,
+                include_sensitive=allow_sensitive,
+                limit=10,
+            )
+            seen_ids = {item.id for item in hits}
+            candidates = list(hits)
+            for core_item in core_items:
+                if core_item.id not in seen_ids:
+                    candidates.append(core_item)
+                    seen_ids.add(core_item.id)
+
+        # Riserva un piccolo budget per eventuali estratti da altre conversazioni se richiesti.
+        snippets: tuple[str, ...] = ()
+        memory_budget = max_chars
+        if conv_recall_topic is not None and policy.get("save_conversations", True):
+            snippet_budget = min(900, max(400, max_chars // 2))
+            snippets = self._fetch_conversation_recall_snippets(
+                conversation_id=request.conversation_id,
+                topic=conv_recall_topic,
+                allow_sensitive=allow_sensitive,
+                max_chars=snippet_budget,
+            )
+            if snippets:
+                memory_budget = max(600, max_chars - sum(len(s) + 4 for s in snippets))
 
         # Applica un budget di caratteri rigoroso: non carica mai l'intera memoria nel prompt.
         selected: list[MemoryRecord] = []
         used = 0
-        for item in items:
+        for item in candidates:
             est = len(item.title) + len(item.content) + 90
-            if selected and used + est > max_chars:
+            if selected and used + est > memory_budget:
                 break
             selected.append(item)
             used += est
 
+        is_recall = recall_topic is not None or broad_profile or conv_recall_topic is not None
+        effective_topic = recall_topic or conv_recall_topic
         return MemoryContext(
             items=tuple(selected),
-            is_recall_query=recall_topic is not None,
-            recall_topic=recall_topic,
+            is_recall_query=is_recall,
+            recall_topic=effective_topic,
+            is_broad_profile=broad_profile,
+            recent_conversation_snippets=snippets,
         )
 
     async def record_turn(self, event: MemoryTurnEvent) -> None:

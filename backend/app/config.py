@@ -91,6 +91,12 @@ class Settings(BaseSettings):
     memory_enabled: bool = True
     memory_embedding_model: str = Field(default="", max_length=120)
 
+    # Configurazione V3.0 (Intelligent Model Router locale).
+    router_enabled: bool = True
+    router_default_mode: Literal["auto", "speed", "quality", "manual"] = "auto"
+    router_discovery_ttl_seconds: float = Field(default=15.0, ge=1.0, le=300.0)
+    router_hardware_ttl_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
+
     @field_validator("host")
     @classmethod
     def validate_loopback_host(cls, value: str) -> str:
@@ -226,6 +232,10 @@ class Settings(BaseSettings):
     def resolve_voice_config_path(self) -> Path | None:
         data_dir = self.resolve_data_dir()
         return data_dir / "settings" / "voice.json" if data_dir is not None else None
+
+    def resolve_router_config_path(self) -> Path | None:
+        data_dir = self.resolve_data_dir()
+        return data_dir / "settings" / "router.json" if data_dir is not None else None
 
 
 @lru_cache(maxsize=1)

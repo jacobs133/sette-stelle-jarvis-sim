@@ -91,6 +91,18 @@ export function ChatPage() {
         ),
       );
     },
+    onAssistantMeta: (conversationId, messageId, modelMeta) => {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? {
+                ...c,
+                messages: c.messages.map((m) => (m.id === messageId ? { ...m, modelMeta } : m)),
+              }
+            : c,
+        ),
+      );
+    },
     onCoreState: setCore,
   });
 
@@ -155,6 +167,11 @@ export function ChatPage() {
       for await (const chunk of adapter.stream(content, abort.signal, {
         conversationId: id,
         history,
+        inputMode: "text",
+        onMeta: (modelMeta) => {
+          reply.modelMeta = modelMeta;
+          update(id, { ...reply });
+        },
       })) {
         reply.content += chunk;
         setCore("conversazione");
@@ -294,6 +311,34 @@ export function ChatPage() {
                 <article className={`message ${m.role}`} key={m.id}>
                   <div className="message-meta">
                     <strong>{m.role === "user" ? "Tu" : "JARVIS"}</strong>
+                    {m.role === "assistant" && m.modelMeta && (
+                      <span
+                        className={`text-[11px] ${
+                          m.modelMeta.fallbackUsed ? "text-amber-400" : "opacity-75"
+                        }`}
+                        title={[
+                          m.modelMeta.taskLabel ? `Task: ${m.modelMeta.taskLabel}` : null,
+                          m.modelMeta.reason ?? null,
+                          m.modelMeta.fallbackUsed ? "Fallback automatico attivato" : null,
+                          (m.modelMeta.memoryCount ?? 0) > 0
+                            ? "Memoria personale locale applicata"
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" — ")}
+                      >
+                        {m.modelMeta.model}
+                        {m.modelMeta.routerMode ? ` · ${m.modelMeta.routerMode.toUpperCase()}` : ""}
+                        {m.modelMeta.fallbackUsed ? " · fallback" : ""}
+                        {(m.modelMeta.memoryCount ?? 0) > 0
+                          ? ` · ${
+                              m.modelMeta.memoryCount === 1
+                                ? "1 ricordo"
+                                : `${m.modelMeta.memoryCount} ricordi`
+                            }`
+                          : ""}
+                      </span>
+                    )}
                     <span>{date(m.time)}</span>
                     <button
                       className="icon-button"

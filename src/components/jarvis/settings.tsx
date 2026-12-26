@@ -13,6 +13,7 @@ import {
   SelectItem,
 } from "@/components/ui/select";
 import { PageHeading, Panel } from "./shared";
+import { RouterSettingsPanel } from "./router-settings-panel";
 import { VoiceSettingsPanel } from "./voice-settings-panel";
 import { UpdaterSettingsPanel } from "./updater-settings-panel";
 function Choice({
@@ -238,6 +239,7 @@ export function SettingsPage() {
             </p>
           </div>
         </Panel>
+        <RouterSettingsPanel />
         <VoiceSettingsPanel />
         <UpdaterSettingsPanel
           updater={appUpdater.updater}

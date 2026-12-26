@@ -128,10 +128,17 @@ class MemoryContext:
     items: tuple[MemoryRecord, ...] = field(default_factory=tuple)
     is_recall_query: bool = False
     recall_topic: str | None = None
+    is_broad_profile: bool = False
+    recent_conversation_snippets: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def total_count(self) -> int:
+        """Numero totale di elementi di memoria (ricordi + estratti da altre chat)."""
+        return len(self.items) + len(self.recent_conversation_snippets)
 
     def format_for_prompt(self) -> str:
         """Restituisce un blocco testuale compatto etichettato per il prompt."""
-        if not self.items:
+        if not self.items and not self.recent_conversation_snippets:
             if self.is_recall_query and self.recall_topic:
                 return (
                     f"L'utente ha chiesto cosa ricordi su '{self.recall_topic}', "
@@ -140,31 +147,47 @@ class MemoryContext:
                 )
             return ""
 
-        header = (
-            "L'utente ti sta chiedendo esplicitamente cosa ricordi. "
-            "Rispondi in modo fedele usando SOLO i ricordi elencati sotto, citando "
-            "categoria, affidabilità e stato (attuale o storico):"
-            if self.is_recall_query
-            else "Contesto di memoria personale locale (verifica sempre affidabilità e provenienza):"
-        )
-        lines = [header]
-        for item in self.items:
-            meta_parts = [
-                item.kind,
-                item.epistemic_status,
-                f"affidabilità={item.confidence:.2f}",
-                f"stato={item.status}",
+        sections: list[str] = []
+        if self.items:
+            if self.is_recall_query:
+                header = (
+                    "L'utente ti sta chiedendo esplicitamente cosa ricordi. "
+                    "Rispondi in modo fedele usando SOLO i ricordi elencati sotto, "
+                    "senza inventare dettagli aggiuntivi (distinguendo stato attuale e storico):"
+                )
+            else:
+                header = (
+                    "Memoria personale locale persistente tra le conversazioni "
+                    "(usala naturalmente se pertinente, senza inventare nulla oltre ciò che è scritto):"
+                )
+            lines = [header]
+            for item in self.items:
+                meta_parts = [
+                    item.kind,
+                    item.epistemic_status,
+                    f"affidabilità={item.confidence:.2f}",
+                    f"stato={item.status}",
+                ]
+                if item.event_date:
+                    meta_parts.append(f"data={item.event_date}")
+                if item.valid_until:
+                    meta_parts.append(f"scadenza={item.valid_until}")
+                if item.project_id:
+                    meta_parts.append(f"progetto={item.project_id}")
+                lines.append(
+                    f"- [{' | '.join(meta_parts)}] {item.title}: {item.content} (fonte: {item.source})"
+                )
+            sections.append("\n".join(lines))
+
+        if self.recent_conversation_snippets:
+            snippet_lines = [
+                "Estratti pertinenti da conversazioni precedenti (archivio locale separato):"
             ]
-            if item.event_date:
-                meta_parts.append(f"data={item.event_date}")
-            if item.valid_until:
-                meta_parts.append(f"scadenza={item.valid_until}")
-            if item.project_id:
-                meta_parts.append(f"progetto={item.project_id}")
-            lines.append(
-                f"- [{' | '.join(meta_parts)}] {item.title}: {item.content} (fonte: {item.source})"
-            )
-        return "\n".join(lines)
+            for snippet in self.recent_conversation_snippets:
+                snippet_lines.append(f"- {snippet}")
+            sections.append("\n".join(snippet_lines))
+
+        return "\n\n".join(sections)
 
 
 @dataclass(frozen=True, slots=True)

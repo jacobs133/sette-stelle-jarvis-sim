@@ -1,6 +1,6 @@
 [package]
 name = "jarvis-desktop"
-version = "0.2.1"
+version = "0.3.0"
 description = "Applicazione desktop Windows locale-first per JARVIS"
 authors = ["JARVIS"]
 edition = "2021"
