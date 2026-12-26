@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Save, PlugZap, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { useJarvis } from "@/lib/jarvis/store";
@@ -67,12 +67,57 @@ function Toggle({
   );
 }
 export function SettingsPage() {
-  const { settings, setSettings, setBackendStatus, appUpdater } = useJarvis();
+  const {
+    settings,
+    settingsLoaded,
+    settingsPersisted,
+    settingsPath,
+    settingsError,
+    corruptBackupPath,
+    saveAllSettings,
+    updateSettings,
+    setBackendStatus,
+    appUpdater,
+  } = useJarvis();
   const [draft, setDraft] = useState<Settings>(settings);
   const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [result, setResult] = useState("");
-  function change<K extends keyof Settings>(key: K, value: Settings[K]) {
+  const syncedOnLoadRef = useRef(false);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (settingsLoaded && !syncedOnLoadRef.current) {
+      syncedOnLoadRef.current = true;
+      setDraft(settings);
+    }
+  }, [settingsLoaded, settings]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, []);
+
+  function queueAutoSave(patch: Partial<Settings>) {
+    if (draft.adapter !== "http" || draft.offline || patch.offline === true) return;
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => {
+      void updateSettings(patch);
+    }, 500);
+  }
+
+  function change<K extends keyof Settings>(key: K, value: Settings[K], immediate = false) {
     setDraft((prev) => ({ ...prev, [key]: value }));
+    const patch = { [key]: value } as Partial<Settings>;
+    if (immediate) {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      if (draft.adapter === "http" && !draft.offline && key !== "offline") {
+        void updateSettings(patch);
+      }
+    } else if (key !== "endpoint") {
+      queueAutoSave(patch);
+    }
   }
   async function test() {
     if (!validateEndpoint(draft.endpoint)) {
@@ -114,29 +159,65 @@ export function SettingsPage() {
       setTesting(false);
     }
   }
-  function save() {
+  async function save() {
     if (!validateEndpoint(draft.endpoint)) {
       toast.error("Indirizzo backend non valido. Non inserire credenziali.");
       return;
     }
-    setSettings({ ...draft, internet: draft.offline ? false : draft.internet });
-    toast.success("Impostazioni salvate nella sessione. I servizi futuri non vengono avviati.");
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    setSaving(true);
+    try {
+      const outcome = await saveAllSettings({
+        ...draft,
+        internet: draft.offline ? false : draft.internet,
+      });
+      if (outcome.error) {
+        toast.error(`Errore salvataggio su disco: ${outcome.error}`);
+      } else if (outcome.persisted) {
+        toast.success("Impostazioni salvate permanentemente su disco locale.");
+      } else {
+        toast.info(
+          "Impostazioni applicate solo alla sessione (collega il backend locale per salvarle su disco).",
+        );
+      }
+    } finally {
+      setSaving(false);
+    }
   }
   return (
     <div className="page">
       <PageHeading
         eyebrow="IL CONTROLLO È TUO"
         title="Impostazioni"
-        description="Configura il tuo ambiente. Connettiti soltanto quando lo decidi tu."
+        description="Configura il tuo ambiente. Le preferenze vengono salvate localmente su disco."
         action={
-          <button className="button primary" onClick={save}>
-            <Save size={15} /> Salva impostazioni
+          <button className="button primary" onClick={() => void save()} disabled={saving}>
+            <Save size={15} /> {saving ? "Salvataggio…" : "Salva impostazioni"}
           </button>
         }
       />
-      <div className="demo-notice">
-        <ShieldCheck size={15} /> Configurazione di sessione: non persistente. I controlli per
-        servizi futuri non attivano funzionalità native.
+      <div className="demo-notice" role={settingsError ? "alert" : "status"}>
+        <ShieldCheck size={15} />{" "}
+        {settingsError ? (
+          <span>Errore persistenza impostazioni: {settingsError}</span>
+        ) : draft.adapter !== "http" || draft.offline ? (
+          <span>
+            Modalità demo o offline attiva: le modifiche restano solo nella sessione corrente.
+          </span>
+        ) : !settingsLoaded ? (
+          <span>Caricamento impostazioni salvate dal disco locale…</span>
+        ) : settingsPersisted ? (
+          <span className="break-all">
+            Persistenza locale attiva su disco{settingsPath ? `: ${settingsPath}` : "."}
+          </span>
+        ) : (
+          <span>Connessione al backend locale necessaria per la persistenza su disco.</span>
+        )}
+        {corruptBackupPath && (
+          <span className="ml-2 text-amber-300">
+            (Backup di sicurezza creato: {corruptBackupPath})
+          </span>
+        )}
       </div>
       <div className="settings-grid">
         <Panel title="Generali">
@@ -151,13 +232,13 @@ export function SettingsPage() {
               label="Tema"
               value={draft.theme === "scuro" ? "Scuro" : "Chiaro"}
               values={["Scuro", "Chiaro"]}
-              onChange={(v) => change("theme", v === "Scuro" ? "scuro" : "chiaro")}
+              onChange={(v) => change("theme", v === "Scuro" ? "scuro" : "chiaro", true)}
             />
             <Toggle
               label="Preferenze di avvio"
               description="Avvio automatico previsto per il futuro client desktop."
               checked={draft.startup}
-              onChange={(v) => change("startup", v)}
+              onChange={(v) => change("startup", v, true)}
             />
           </div>
         </Panel>
@@ -226,16 +307,38 @@ export function SettingsPage() {
               <input
                 className="input"
                 type="number"
-                min="256"
-                max="131072"
+                min="512"
+                max="262144"
                 value={draft.context}
                 onChange={(e) =>
-                  change("context", Math.max(256, Math.min(131072, Number(e.target.value))))
+                  change("context", Math.max(512, Math.min(262144, Number(e.target.value) || 8192)))
+                }
+              />
+            </label>
+            <Toggle
+              label="Mostra conteggio ricordi nelle risposte"
+              description="Visualizza nella chat quanti ricordi o messaggi archiviati sono stati usati."
+              checked={draft.chatShowMemoryHint}
+              onChange={(v) => change("chatShowMemoryHint", v, true)}
+            />
+            <label className="setting-field">
+              Finestra cronologia inviata (0 = tutta, con gestione backend)
+              <input
+                className="input"
+                type="number"
+                min="0"
+                max="2000"
+                value={draft.chatHistoryWindow}
+                onChange={(e) =>
+                  change(
+                    "chatHistoryWindow",
+                    Math.max(0, Math.min(2000, Math.round(Number(e.target.value) || 0))),
+                  )
                 }
               />
             </label>
             <p className="muted">
-              Caricamento modelli non implementato. Nessun modello viene scaricato o avviato.
+              Temperature e finestra contesto vengono trasmesse direttamente alle richieste locali.
             </p>
           </div>
         </Panel>
@@ -287,7 +390,7 @@ export function SettingsPage() {
               label="Registrazione delle attività"
               description="Preferenza futura. Nessun contenuto personale viene inviato ai log dell’app."
               checked={draft.logging}
-              onChange={(v) => change("logging", v)}
+              onChange={(v) => change("logging", v, true)}
             />
           </div>
         </Panel>
@@ -297,7 +400,7 @@ export function SettingsPage() {
               label="Conferme obbligatorie per operazioni future"
               description="Preferenza per il backend. Le eliminazioni nella demo richiedono sempre conferma."
               checked={draft.confirmations}
-              onChange={(v) => change("confirmations", v)}
+              onChange={(v) => change("confirmations", v, true)}
             />
             <div className="setting-row">
               <div>

@@ -80,7 +80,7 @@ async def list_memory_items(
     project_id: str | None = Query(default=None),
     include_superseded: bool = Query(default=True),
     include_sensitive: bool = Query(default=True),
-    limit: int = Query(default=200, ge=1, le=500),
+    limit: int = Query(default=200, ge=1, le=2000),
 ) -> list[MemoryItemDto]:
     manager = _get_manager(request)
     if q.strip():
@@ -315,8 +315,67 @@ async def import_memory(payload: MemoryImportRequest, request: Request) -> dict[
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/extractions/status")
+async def get_extraction_status(request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    stats = manager.conversations.get_extraction_stats()
+    pending = manager.conversations.list_pending_extractions(limit=20)
+    return {
+        "stats": stats,
+        "pending_preview": [
+            {
+                "id": m.id,
+                "conversation_id": m.conversation_id,
+                "status": m.extraction_status,
+                "attempts": m.extraction_attempts,
+                "error": m.extraction_error,
+                "created_at": m.created_at,
+                "content_length": len(m.content),
+            }
+            for m in pending
+        ],
+    }
+
+
+@router.post("/extractions/retry")
+async def retry_failed_extractions(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+) -> dict[str, int]:
+    manager = _get_manager(request)
+    return manager.retry_pending_extractions(limit=limit)
+
+
+@router.get("/messages/{message_id}")
+async def get_archived_message(message_id: str, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    msg = manager.conversations.get_message(message_id)
+    if msg is None:
+        raise HTTPException(status_code=404, detail="Messaggio archiviato non trovato.")
+    return {
+        "id": msg.id,
+        "conversation_id": msg.conversation_id,
+        "role": msg.role,
+        "content": msg.content,
+        "provider": msg.provider,
+        "model": msg.model,
+        "input_mode": msg.input_mode,
+        "seq": msg.seq,
+        "metadata": msg.metadata or {},
+        "extraction_status": msg.extraction_status,
+        "extraction_attempts": msg.extraction_attempts,
+        "extraction_error": msg.extraction_error,
+        "extracted_count": msg.extracted_count,
+        "extracted_at": msg.extracted_at,
+        "created_at": msg.created_at,
+    }
+
+
 @router.get("/conversations")
-async def list_stored_conversations(request: Request) -> list[dict[str, object]]:
+async def list_stored_conversations(
+    request: Request,
+    limit: int = Query(default=200, ge=1, le=2000),
+) -> list[dict[str, object]]:
     manager = _get_manager(request)
     return [
         {
@@ -328,12 +387,17 @@ async def list_stored_conversations(request: Request) -> list[dict[str, object]]
             "created_at": c.created_at,
             "updated_at": c.updated_at,
         }
-        for c in manager.conversations.list_conversations()
+        for c in manager.conversations.list_conversations(limit=limit)
     ]
 
 
 @router.get("/conversations/{conversation_id}/messages")
-async def get_conversation_messages(conversation_id: str, request: Request) -> list[dict[str, object]]:
+async def get_conversation_messages(
+    conversation_id: str,
+    request: Request,
+    limit: int | None = Query(default=None, ge=1, le=10000),
+    offset: int = Query(default=0, ge=0),
+) -> list[dict[str, object]]:
     manager = _get_manager(request)
     return [
         {
@@ -343,9 +407,17 @@ async def get_conversation_messages(conversation_id: str, request: Request) -> l
             "content": m.content,
             "provider": m.provider,
             "model": m.model,
+            "input_mode": m.input_mode,
+            "seq": m.seq,
+            "metadata": m.metadata or {},
+            "extraction_status": m.extraction_status,
+            "extraction_attempts": m.extraction_attempts,
+            "extraction_error": m.extraction_error,
+            "extracted_count": m.extracted_count,
+            "extracted_at": m.extracted_at,
             "created_at": m.created_at,
         }
-        for m in manager.conversations.get_messages(conversation_id)
+        for m in manager.conversations.get_messages(conversation_id, limit=limit, offset=offset)
     ]
 
 

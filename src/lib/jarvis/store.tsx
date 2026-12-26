@@ -34,6 +34,11 @@ function useJarvisState() {
   const [memories, setMemories] = useState<Memory[]>(initialMemories);
   const [tasks, setTasks] = useState<Task[]>(initialTasks);
   const [settings, setSettings] = useState<Settings>(defaultSettings);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsPersisted, setSettingsPersisted] = useState(false);
+  const [settingsPath, setSettingsPath] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [corruptBackupPath, setCorruptBackupPath] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([
     { id: "initial", title: "Nuova conversazione", messages: [] },
   ]);
@@ -43,33 +48,154 @@ function useJarvisState() {
   const [desktopStatus, setDesktopStatus] = useState<DesktopRuntimeStatus | null>(null);
   const [pollNonce, setPollNonce] = useState(0);
 
-  const syncHealthFromDesktop = useCallback(async (status: DesktopRuntimeStatus) => {
-    setDesktopStatus(status);
-    if (!status.backendUrl) return;
-    setSettings((prev) => ({
-      ...prev,
-      adapter: "http",
-      offline: false,
-      endpoint: status.backendUrl,
-    }));
-    if (status.backendState !== "ready") return;
+  const loadSettingsFromBackend = useCallback(async (endpoint: string) => {
     try {
-      const adapter = new HttpAdapter(status.backendUrl);
-      const health = await adapter.health();
-      setBackendStatus(health);
-      if (health.model) {
-        setSettings((prev) =>
-          prev.model === "Non configurato" ? { ...prev, model: health.model ?? prev.model } : prev,
-        );
-      }
-    } catch {
-      setBackendStatus({
-        connected: false,
-        status: "backend_unreachable",
-        message: "Backend locale avviato, verifica di stato non riuscita.",
-      });
+      const adapter = new HttpAdapter(endpoint);
+      const snap = await adapter.settingsSnapshot();
+      setSettings((prev) => ({
+        ...prev,
+        ...snap.values,
+        endpoint: snap.values.endpoint ?? endpoint,
+        adapter: "http",
+      }));
+      setSettingsPersisted(snap.persisted);
+      setSettingsPath(snap.settingsPath);
+      setSettingsError(snap.lastError);
+      setCorruptBackupPath(snap.corruptBackupPath);
+      setSettingsLoaded(true);
+      return snap;
+    } catch (error) {
+      setSettingsPersisted(false);
+      setSettingsError(
+        error instanceof Error
+          ? error.message
+          : "Impossibile caricare le impostazioni salvate dal backend locale.",
+      );
+      setSettingsLoaded(true);
+      return null;
     }
   }, []);
+
+  const persistSettingsPatch = useCallback(
+    async (
+      patch: Partial<Settings>,
+      targetEndpoint?: string,
+      forceHttp?: boolean,
+    ): Promise<boolean> => {
+      const endpoint = targetEndpoint ?? settings.endpoint;
+      const shouldPersist =
+        forceHttp ?? (settings.adapter === "http" && !settings.offline && patch.offline !== true);
+      if (!shouldPersist) {
+        setSettings((prev) => ({ ...prev, ...patch }));
+        return true;
+      }
+      setSettings((prev) => ({ ...prev, ...patch }));
+      try {
+        const adapter = new HttpAdapter(endpoint);
+        const snap = await adapter.saveSettingsSnapshot(patch);
+        setSettingsPersisted(snap.persisted);
+        setSettingsPath(snap.settingsPath);
+        setSettingsError(snap.lastError);
+        setCorruptBackupPath(snap.corruptBackupPath);
+        if (snap.lastError) return false;
+        return snap.persisted;
+      } catch (error) {
+        setSettingsPersisted(false);
+        setSettingsError(
+          error instanceof Error ? error.message : "Impossibile salvare le impostazioni su disco.",
+        );
+        return false;
+      }
+    },
+    [settings.adapter, settings.endpoint, settings.offline],
+  );
+
+  const saveAllSettings = useCallback(
+    async (next: Settings): Promise<{ persisted: boolean; error: string | null }> => {
+      const normalized: Settings = {
+        ...next,
+        internet: next.offline ? false : next.internet,
+      };
+      setSettings(normalized);
+      if (normalized.adapter !== "http" || normalized.offline) {
+        setSettingsPersisted(false);
+        setSettingsError(null);
+        return { persisted: false, error: null };
+      }
+      try {
+        const adapter = new HttpAdapter(normalized.endpoint);
+        const snap = await adapter.saveSettingsSnapshot(normalized);
+        setSettings((prev) => ({
+          ...prev,
+          ...snap.values,
+          endpoint: normalized.endpoint,
+          adapter: "http",
+        }));
+        setSettingsPersisted(snap.persisted);
+        setSettingsPath(snap.settingsPath);
+        setSettingsError(snap.lastError);
+        setCorruptBackupPath(snap.corruptBackupPath);
+        setSettingsLoaded(true);
+        return { persisted: snap.persisted, error: snap.lastError };
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : "Impossibile salvare le impostazioni su disco.";
+        setSettingsPersisted(false);
+        setSettingsError(message);
+        return { persisted: false, error: message };
+      }
+    },
+    [],
+  );
+
+  const syncHealthFromDesktop = useCallback(
+    async (status: DesktopRuntimeStatus) => {
+      setDesktopStatus(status);
+      if (!status.backendUrl) return;
+      setSettings((prev) => ({
+        ...prev,
+        adapter: "http",
+        offline: false,
+        endpoint: status.backendUrl,
+      }));
+      if (status.backendState !== "ready") return;
+      try {
+        const adapter = new HttpAdapter(status.backendUrl);
+        const [health] = await Promise.all([
+          adapter.health(),
+          loadSettingsFromBackend(status.backendUrl),
+        ]);
+        setBackendStatus(health);
+        if (health.model) {
+          setSettings((prev) =>
+            prev.model === "Non configurato"
+              ? { ...prev, model: health.model ?? prev.model }
+              : prev,
+          );
+        }
+      } catch {
+        setBackendStatus({
+          connected: false,
+          status: "backend_unreachable",
+          message: "Backend locale avviato, verifica di stato non riuscita.",
+        });
+      }
+    },
+    [loadSettingsFromBackend],
+  );
+
+  // Carica impostazioni dal backend anche in modalità web quando l'adapter HTTP è attivo.
+  useEffect(() => {
+    if (isTauriDesktop()) return;
+    if (settings.adapter !== "http" || settings.offline || settingsLoaded) return;
+    void loadSettingsFromBackend(settings.endpoint);
+  }, [
+    settings.adapter,
+    settings.offline,
+    settings.endpoint,
+    settingsLoaded,
+    loadSettingsFromBackend,
+  ]);
 
   const refreshDesktopStatus = useCallback(async () => {
     if (!isTauriDesktop()) return null;
@@ -132,7 +258,7 @@ function useJarvisState() {
   }, [syncHealthFromDesktop, pollNonce]);
 
   const appUpdater = useAppUpdater(
-    desktopStatus?.appVersion ?? "0.2.0",
+    desktopStatus?.appVersion ?? "0.3.5",
     desktopStatus?.updaterReady ?? false,
     desktopStatus !== null,
   );
@@ -144,6 +270,14 @@ function useJarvisState() {
     setTasks,
     settings,
     setSettings,
+    settingsLoaded,
+    settingsPersisted,
+    settingsPath,
+    settingsError,
+    corruptBackupPath,
+    loadSettingsFromBackend,
+    updateSettings: persistSettingsPatch,
+    saveAllSettings,
     conversations,
     setConversations,
     activeConversation,

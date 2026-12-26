@@ -6,14 +6,37 @@ e degrada in modo sicuro a ricerca ``LIKE`` nel caso raro di build SQLite senza 
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
-MEMORY_SCHEMA_VERSION = 1
+MEMORY_SCHEMA_VERSION = 2
+CONVERSATION_SCHEMA_VERSION = 2
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def backup_sqlite_before_migration(db_path: Path | None, label: str = "pre_migration") -> Path | None:
+    """Crea un backup di sicurezza su disco prima di una migrazione non distruttiva."""
+    if db_path is None or not db_path.is_file() or db_path.stat().st_size == 0:
+        return None
+    backup_dir = db_path.parent.parent / "memory" / "backups"
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        target = backup_dir / f"{db_path.stem}_{stamp}_{label}.db"
+        shutil.copy2(db_path, target)
+        return target
+    except OSError:
+        return None
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {str(row["name"] if isinstance(row, sqlite3.Row) else row[1]) for row in rows}
 
 
 def detect_fts5_support(conn: sqlite3.Connection) -> bool:
@@ -35,7 +58,7 @@ def configure_sqlite_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA synchronous = NORMAL")
 
 
-def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
+def apply_memory_migrations(conn: sqlite3.Connection, *, db_path: Path | None = None) -> bool:
     """Applica tutte le migrazioni mancanti al DB memoria. Restituisce True se FTS5 è attivo."""
     conn.execute(
         """
@@ -63,6 +86,16 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
         conn.commit()
     elif has_fts5:
         _ensure_fts5_objects(conn)
+        conn.commit()
+
+    if 2 not in applied:
+        if 1 in applied:
+            backup_sqlite_before_migration(db_path, label="pre_mem_v2")
+        _apply_v2_memory_schema(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+            (2, utc_now_iso(), "Tracciamento estrazioni complete e segmentate (extraction_runs)"),
+        )
         conn.commit()
 
     return has_fts5
@@ -148,6 +181,32 @@ def _apply_v1_memory_schema(conn: sqlite3.Connection, *, has_fts5: bool) -> None
         _ensure_fts5_objects(conn)
 
 
+def _apply_v2_memory_schema(conn: sqlite3.Connection) -> None:
+    """Aggiunge la tabella di audit delle estrazioni automatiche senza toccare i ricordi esistenti."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS extraction_runs (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            chunks_total INTEGER NOT NULL DEFAULT 0,
+            chunks_processed INTEGER NOT NULL DEFAULT 0,
+            candidates_found INTEGER NOT NULL DEFAULT 0,
+            memories_saved INTEGER NOT NULL DEFAULT 0,
+            error_message TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_extraction_runs_message
+            ON extraction_runs(message_id, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_extraction_runs_status
+            ON extraction_runs(status, started_at DESC);
+        """
+    )
+
+
 def _ensure_fts5_objects(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -184,8 +243,8 @@ def _ensure_fts5_objects(conn: sqlite3.Connection) -> None:
     )
 
 
-def apply_conversation_migrations(conn: sqlite3.Connection) -> bool:
-    """Inizializza il database separato della cronologia conversazionale."""
+def apply_conversation_migrations(conn: sqlite3.Connection, *, db_path: Path | None = None) -> bool:
+    """Inizializza e migra il database separato della cronologia conversazionale."""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -243,7 +302,44 @@ def apply_conversation_migrations(conn: sqlite3.Connection) -> bool:
         _ensure_conversations_fts5(conn)
         conn.commit()
 
+    if 2 not in applied:
+        if 1 in applied:
+            backup_sqlite_before_migration(db_path, label="pre_conv_v2")
+        _apply_v2_conversation_schema(conn, has_fts5=has_fts5)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+            (2, utc_now_iso(), "Archivio completo con metadati, input_mode e coda estrazione"),
+        )
+        conn.commit()
+
     return has_fts5
+
+
+def _apply_v2_conversation_schema(conn: sqlite3.Connection, *, has_fts5: bool) -> None:
+    """Migrazione non distruttiva v2 per i messaggi esistenti."""
+    cols = _table_columns(conn, "messages")
+    additions: tuple[tuple[str, str], ...] = (
+        ("input_mode", "TEXT NOT NULL DEFAULT 'text'"),
+        ("seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("extraction_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("extraction_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("extraction_error", "TEXT"),
+        ("extracted_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("extracted_at", "TEXT"),
+    )
+    for col_name, col_def in additions:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE messages ADD COLUMN {col_name} {col_def}")
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_extraction_status ON messages(extraction_status, created_at ASC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation_id, seq ASC, created_at ASC)"
+    )
+    if has_fts5:
+        _ensure_conversations_fts5(conn)
 
 
 def _ensure_conversations_fts5(conn: sqlite3.Connection) -> None:
@@ -267,6 +363,14 @@ def _ensure_conversations_fts5(conn: sqlite3.Connection) -> None:
         AFTER DELETE ON messages
         BEGIN
             DELETE FROM messages_fts WHERE message_id = old.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_messages_au
+        AFTER UPDATE OF content ON messages
+        BEGIN
+            DELETE FROM messages_fts WHERE message_id = old.id;
+            INSERT INTO messages_fts(message_id, conversation_id, content)
+            VALUES (new.id, new.conversation_id, new.content);
         END;
         """
     )

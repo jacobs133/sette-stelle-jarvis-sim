@@ -48,7 +48,7 @@ class MemoryCreateRequest(BaseModel):
 
     kind: MemoryKind = "personal"
     title: str = Field(min_length=1, max_length=200)
-    content: str = Field(min_length=1, max_length=10000)
+    content: str = Field(min_length=1)
     source: str = Field(default="Inserimento manuale", max_length=200)
     epistemic_status: EpistemicStatus = "stated_fact"
     confidence: float = Field(default=0.92, ge=0.0, le=1.0)
@@ -67,7 +67,7 @@ class MemoryUpdateRequest(BaseModel):
 
     kind: MemoryKind | None = None
     title: str | None = Field(default=None, min_length=1, max_length=200)
-    content: str | None = Field(default=None, min_length=1, max_length=10000)
+    content: str | None = Field(default=None, min_length=1)
     source: str | None = Field(default=None, max_length=200)
     epistemic_status: EpistemicStatus | None = None
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -106,10 +106,12 @@ class MemoryPolicyUpdateRequest(BaseModel):
 
     auto_learn_enabled: bool | None = None
     auto_learn_categories: dict[str, bool] | None = None
+    auto_extract_episodic: bool | None = None
+    extraction_segment_chars: int | None = Field(default=None, ge=400, le=6000)
     allow_sensitive_auto_save: bool | None = None
     allow_sensitive_in_prompt: bool | None = None
     save_conversations: bool | None = None
-    max_context_chars: int | None = Field(default=None, ge=400, le=8000)
+    max_context_chars: int | None = Field(default=None, ge=400, le=24_000)
     embedding_model: str | None = Field(default=None, max_length=120)
     backup_retention: int | None = Field(default=None, ge=1, le=50)
 

@@ -42,6 +42,8 @@ class GenerationRequest:
     messages: list[ProviderMessage]
     model: str | None = None
     conversation_id: str | None = None
+    temperature: float | None = None
+    num_ctx: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

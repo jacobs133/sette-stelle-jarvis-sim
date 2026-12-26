@@ -4,14 +4,17 @@ import {
   emptySystem,
   validateEndpoint,
   type ChatStreamMeta,
+  type ContextMode,
   type HealthStatus,
   type JarvisApi,
   type RouterMode,
   type Settings,
+  type SettingsSnapshot,
   type StreamOptions,
 } from "./contracts";
 
 const VALID_ROUTER_MODES = new Set<string>(["auto", "speed", "quality", "manual"]);
+const VALID_CONTEXT_MODES = new Set<string>(["full", "windowed", "chunked"]);
 
 function safeDecodeHeader(value: string | null): string | undefined {
   if (!value) return undefined;
@@ -34,6 +37,22 @@ export function parseChatStreamMetaHeaders(headers: Headers): ChatStreamMeta | n
   const parsedMemoryCount = rawMemoryCount ? Number(rawMemoryCount) : NaN;
   const memoryCount =
     Number.isInteger(parsedMemoryCount) && parsedMemoryCount >= 0 ? parsedMemoryCount : undefined;
+  const rawContextMode = headers.get("X-Jarvis-Context-Mode")?.trim().toLowerCase();
+  const contextMode =
+    rawContextMode && VALID_CONTEXT_MODES.has(rawContextMode)
+      ? (rawContextMode as ContextMode)
+      : undefined;
+  const rawChunksTotal = headers.get("X-Jarvis-Chunks-Total")?.trim();
+  const parsedChunksTotal = rawChunksTotal ? Number(rawChunksTotal) : NaN;
+  const chunksTotal =
+    Number.isInteger(parsedChunksTotal) && parsedChunksTotal >= 1 ? parsedChunksTotal : undefined;
+  const rawChunksSent = headers.get("X-Jarvis-Chunks-Sent")?.trim();
+  const parsedChunksSent = rawChunksSent ? Number(rawChunksSent) : NaN;
+  const chunksSent =
+    Number.isInteger(parsedChunksSent) && parsedChunksSent >= 1 ? parsedChunksSent : undefined;
+  const rawMessageSaved = headers.get("X-Jarvis-Message-Saved")?.trim().toLowerCase();
+  const messageSaved =
+    rawMessageSaved === "true" ? true : rawMessageSaved === "false" ? false : undefined;
   return {
     model,
     provider: headers.get("X-Jarvis-Provider")?.trim() || undefined,
@@ -44,7 +63,135 @@ export function parseChatStreamMetaHeaders(headers: Headers): ChatStreamMeta | n
     fallbackUsed: headers.get("X-Jarvis-Router-Fallback") === "true",
     selectionTimeMs: Number.isFinite(parsedTime) ? parsedTime : undefined,
     ...(memoryCount !== undefined ? { memoryCount } : {}),
+    ...(contextMode !== undefined ? { contextMode } : {}),
+    ...(chunksTotal !== undefined ? { chunksTotal } : {}),
+    ...(chunksSent !== undefined ? { chunksSent } : {}),
+    ...(messageSaved !== undefined ? { messageSaved } : {}),
   };
+}
+
+interface BackendSettingsSnapshotDto {
+  values?: Record<string, unknown>;
+  persisted?: boolean;
+  settings_path?: string | null;
+  storage_dir?: string | null;
+  last_error?: string | null;
+  corrupt_backup_path?: string | null;
+}
+
+export function mapBackendSettingsToFrontend(raw: Record<string, unknown>): Partial<Settings> {
+  const out: Partial<Settings> = {};
+  if (typeof raw["endpoint"] === "string" && raw["endpoint"].trim()) {
+    out.endpoint = raw["endpoint"].trim();
+  }
+  if (raw["adapter"] === "http" || raw["adapter"] === "mock") {
+    out.adapter = raw["adapter"] === "mock" ? "demo" : "http";
+  }
+  if (typeof raw["offline"] === "boolean") out.offline = raw["offline"];
+  if (typeof raw["internet"] === "boolean") out.internet = raw["internet"];
+  if (raw["theme"] === "dark" || raw["theme"] === "light" || raw["theme"] === "system") {
+    out.theme = raw["theme"] === "light" ? "chiaro" : "scuro";
+  }
+  if (typeof raw["model"] === "string" && raw["model"].trim()) out.model = raw["model"].trim();
+  if (typeof raw["provider"] === "string" && raw["provider"].trim()) {
+    out.provider = raw["provider"].trim();
+  }
+  if (typeof raw["temperature"] === "number" && Number.isFinite(raw["temperature"])) {
+    out.temperature = raw["temperature"];
+  }
+  if (typeof raw["context"] === "number" && Number.isFinite(raw["context"])) {
+    out.context = raw["context"];
+  }
+  if (typeof raw["retention"] === "number" && Number.isFinite(raw["retention"])) {
+    out.retention = raw["retention"];
+  }
+  if (raw["logging"] === "off" || raw["logging"] === "errors" || raw["logging"] === "metadata") {
+    out.logging = raw["logging"] !== "off";
+  } else if (typeof raw["logging"] === "boolean") {
+    out.logging = raw["logging"];
+  }
+  if (typeof raw["confirmations"] === "boolean") out.confirmations = raw["confirmations"];
+  if (typeof raw["startup"] === "boolean") {
+    out.startup = raw["startup"];
+  } else if (raw["startup"] === "chat" || raw["startup"] === "memory") {
+    out.startup = true;
+  } else if (raw["startup"] === "home") {
+    out.startup = false;
+  }
+  if (typeof raw["voice_language"] === "string" && raw["voice_language"].trim()) {
+    out.voiceLanguage = raw["voice_language"].trim();
+  }
+  if (raw["voice_mode"] === "push_to_talk" || raw["voice_mode"] === "continuous") {
+    out.voiceMode = raw["voice_mode"];
+  }
+  if (typeof raw["tts_voice"] === "string" && raw["tts_voice"].trim()) {
+    out.ttsVoice = raw["tts_voice"].trim();
+    out.voice = raw["tts_voice"].trim();
+  }
+  if (typeof raw["tts_speed"] === "number" && Number.isFinite(raw["tts_speed"])) {
+    out.ttsSpeed = raw["tts_speed"];
+  }
+  if (typeof raw["tts_volume"] === "number" && Number.isFinite(raw["tts_volume"])) {
+    out.ttsVolume = raw["tts_volume"];
+  }
+  if (typeof raw["microphone_device_id"] === "string") {
+    out.microphoneDeviceId = raw["microphone_device_id"];
+  }
+  if (
+    typeof raw["voice_max_audio_seconds"] === "number" &&
+    Number.isFinite(raw["voice_max_audio_seconds"])
+  ) {
+    out.voiceMaxAudioSeconds = raw["voice_max_audio_seconds"];
+  }
+  if (typeof raw["vad_threshold"] === "number" && Number.isFinite(raw["vad_threshold"])) {
+    out.vadThreshold = raw["vad_threshold"];
+  }
+  if (typeof raw["chat_show_memory_hint"] === "boolean") {
+    out.chatShowMemoryHint = raw["chat_show_memory_hint"];
+  }
+  if (
+    typeof raw["chat_history_window"] === "number" &&
+    Number.isFinite(raw["chat_history_window"])
+  ) {
+    out.chatHistoryWindow = raw["chat_history_window"];
+  }
+  return out;
+}
+
+export function mapFrontendSettingsToBackend(patch: Partial<Settings>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (patch.endpoint !== undefined) out["endpoint"] = patch.endpoint;
+  if (patch.adapter !== undefined) out["adapter"] = patch.adapter === "demo" ? "mock" : "http";
+  if (patch.offline !== undefined) out["offline"] = patch.offline;
+  if (patch.internet !== undefined) out["internet"] = patch.internet;
+  if (patch.theme !== undefined) out["theme"] = patch.theme === "chiaro" ? "light" : "dark";
+  if (patch.model !== undefined) out["model"] = patch.model;
+  if (patch.provider !== undefined) out["provider"] = patch.provider;
+  if (patch.temperature !== undefined) out["temperature"] = patch.temperature;
+  if (patch.context !== undefined) out["context"] = patch.context;
+  if (patch.retention !== undefined) out["retention"] = patch.retention;
+  if (patch.logging !== undefined) out["logging"] = patch.logging ? "metadata" : "off";
+  if (patch.confirmations !== undefined) out["confirmations"] = patch.confirmations;
+  if (patch.startup !== undefined) out["startup"] = patch.startup ? "chat" : "home";
+  if (patch.voiceLanguage !== undefined) out["voice_language"] = patch.voiceLanguage;
+  if (patch.voiceMode !== undefined) out["voice_mode"] = patch.voiceMode;
+  if (patch.ttsVoice !== undefined) out["tts_voice"] = patch.ttsVoice;
+  if (patch.ttsSpeed !== undefined) out["tts_speed"] = patch.ttsSpeed;
+  if (patch.ttsVolume !== undefined) out["tts_volume"] = patch.ttsVolume;
+  if (patch.microphoneDeviceId !== undefined) {
+    out["microphone_device_id"] = patch.microphoneDeviceId;
+  }
+  if (patch.voiceMaxAudioSeconds !== undefined) {
+    out["voice_max_audio_seconds"] = patch.voiceMaxAudioSeconds;
+  }
+  if (patch.vadThreshold !== undefined) out["vad_threshold"] = patch.vadThreshold;
+  if (patch.chatShowMemoryHint !== undefined) {
+    out["chat_show_memory_hint"] = patch.chatShowMemoryHint;
+  }
+  if (patch.chatHistoryWindow !== undefined) {
+    out["chat_history_window"] = patch.chatHistoryWindow;
+  }
+  return out;
 }
 
 const readinessSchema = z.enum([
@@ -175,11 +322,41 @@ export class HttpAdapter implements JarvisApi {
   memories() {
     return this.request<Awaited<ReturnType<JarvisApi["memories"]>>>("/memories");
   }
-  settings() {
-    return this.request<Partial<Settings>>("/settings");
+  async settingsSnapshot(): Promise<SettingsSnapshot> {
+    const raw = await this.request<BackendSettingsSnapshotDto>("/settings");
+    const values = raw?.values && typeof raw.values === "object" ? raw.values : {};
+    return {
+      values: mapBackendSettingsToFrontend(values),
+      persisted: raw?.persisted === true,
+      settingsPath: typeof raw?.settings_path === "string" ? raw.settings_path : null,
+      storageDir: typeof raw?.storage_dir === "string" ? raw.storage_dir : null,
+      lastError: typeof raw?.last_error === "string" ? raw.last_error : null,
+      corruptBackupPath:
+        typeof raw?.corrupt_backup_path === "string" ? raw.corrupt_backup_path : null,
+    };
+  }
+  async saveSettingsSnapshot(patch: Partial<Settings>): Promise<SettingsSnapshot> {
+    const raw = await this.request<BackendSettingsSnapshotDto>("/settings", {
+      method: "PUT",
+      body: JSON.stringify({ values: mapFrontendSettingsToBackend(patch) }),
+    });
+    const values = raw?.values && typeof raw.values === "object" ? raw.values : {};
+    return {
+      values: mapBackendSettingsToFrontend(values),
+      persisted: raw?.persisted === true,
+      settingsPath: typeof raw?.settings_path === "string" ? raw.settings_path : null,
+      storageDir: typeof raw?.storage_dir === "string" ? raw.storage_dir : null,
+      lastError: typeof raw?.last_error === "string" ? raw.last_error : null,
+      corruptBackupPath:
+        typeof raw?.corrupt_backup_path === "string" ? raw.corrupt_backup_path : null,
+    };
+  }
+  async settings(): Promise<Partial<Settings>> {
+    const snap = await this.settingsSnapshot();
+    return snap.values;
   }
   async saveSettings(value: Settings) {
-    await this.request("/settings", { method: "PUT", body: JSON.stringify(value) });
+    await this.saveSettingsSnapshot(value);
   }
   async *stream(message: string, signal: AbortSignal, options?: StreamOptions) {
     const body: Record<string, unknown> = { message };
@@ -187,6 +364,12 @@ export class HttpAdapter implements JarvisApi {
     if (options?.history?.length) body["history"] = options.history;
     if (options?.model) body["model"] = options.model;
     if (options?.inputMode) body["input_mode"] = options.inputMode;
+    if (typeof options?.temperature === "number" && Number.isFinite(options.temperature)) {
+      body["temperature"] = options.temperature;
+    }
+    if (typeof options?.numCtx === "number" && Number.isFinite(options.numCtx)) {
+      body["num_ctx"] = Math.round(options.numCtx);
+    }
 
     const response = await fetch(`${this.endpoint.replace(/\/$/, "")}/api/v1/chat/stream`, {
       method: "POST",
@@ -230,12 +413,22 @@ export const defaultSettings: Settings = {
   model: "Non configurato",
   provider: "Ollama",
   temperature: 0.7,
-  context: 4096,
+  context: 8192,
   microphone: "Non collegato",
-  voice: "Non configurata",
+  voice: "it_IT-paola-medium",
   wakeWord: "Jarvis",
-  retention: 30,
+  retention: 90,
   logging: false,
   confirmations: true,
   startup: false,
+  voiceLanguage: "it",
+  voiceMode: "push_to_talk",
+  ttsVoice: "it_IT-paola-medium",
+  ttsSpeed: 1.0,
+  ttsVolume: 1.0,
+  microphoneDeviceId: "",
+  voiceMaxAudioSeconds: 30,
+  vadThreshold: 0.5,
+  chatShowMemoryHint: true,
+  chatHistoryWindow: 0,
 };

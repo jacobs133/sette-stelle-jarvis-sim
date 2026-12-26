@@ -22,11 +22,25 @@ import {
 } from "@/components/ui/select";
 import { Panel } from "./shared";
 
+const VOICE_DISPLAY_LABELS: Record<string, string> = {
+  "it_IT-paola-medium": "it_IT-paola-medium (femminile)",
+  "it_IT-riccardo-x_low": "it_IT-riccardo-x_low (maschile)",
+};
+
+const VOICE_LANGUAGES = [
+  { value: "it", label: "Italiano (it)" },
+  { value: "en", label: "English (en)" },
+  { value: "fr", label: "Français (fr)" },
+  { value: "de", label: "Deutsch (de)" },
+  { value: "es", label: "Español (es)" },
+];
+
 export function VoiceSettingsPanel() {
-  const { settings } = useJarvis();
+  const { settings, setSettings, updateSettings } = useJarvis();
   const [config, setConfig] = useState<VoiceConfigDto | null>(null);
   const [health, setHealth] = useState<VoiceHealthDto | null>(null);
   const [catalog, setCatalog] = useState<VoiceCatalogDto | null>(null);
+  const [microphones, setMicrophones] = useState<MediaDeviceInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [installingKey, setInstallingKey] = useState<string | null>(null);
@@ -34,7 +48,21 @@ export function VoiceSettingsPanel() {
 
   const backendReady = settings.adapter === "http" && !settings.offline;
 
+  const loadMicrophones = useCallback(async () => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
+      setMicrophones([]);
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setMicrophones(devices.filter((d) => d.kind === "audioinput"));
+    } catch {
+      setMicrophones([]);
+    }
+  }, []);
+
   const loadAll = useCallback(async () => {
+    void loadMicrophones();
     if (!backendReady) {
       setConfig(null);
       setHealth(null);
@@ -53,6 +81,19 @@ export function VoiceSettingsPanel() {
       setConfig(cfg);
       setHealth(hlth);
       setCatalog(cat);
+      // Allinea le preferenze vocali nel contesto senza riscrivere su disco o ricreare loadAll.
+      setSettings((prev) => ({
+        ...prev,
+        ttsVoice: cfg.tts_voice,
+        voice: cfg.tts_voice,
+        ttsSpeed: cfg.tts_speed ?? prev.ttsSpeed,
+        ttsVolume: cfg.tts_volume ?? prev.ttsVolume,
+        voiceLanguage: cfg.language,
+        voiceMode: cfg.mode ?? prev.voiceMode,
+        vadThreshold: cfg.vad_threshold,
+        voiceMaxAudioSeconds: cfg.max_audio_seconds ?? prev.voiceMaxAudioSeconds,
+        microphoneDeviceId: cfg.microphone_device_id ?? prev.microphoneDeviceId,
+      }));
     } catch (error) {
       setLoadError(
         error instanceof Error
@@ -62,7 +103,7 @@ export function VoiceSettingsPanel() {
     } finally {
       setLoading(false);
     }
-  }, [backendReady, settings.endpoint]);
+  }, [backendReady, loadMicrophones, setSettings, settings.endpoint]);
 
   useEffect(() => {
     void loadAll();
@@ -74,6 +115,29 @@ export function VoiceSettingsPanel() {
     try {
       const updated = await updateVoiceConfig(settings.endpoint, patch);
       setConfig(updated);
+      const appPatch: Parameters<typeof updateSettings>[0] = {};
+      if (patch.tts_voice !== undefined) {
+        appPatch.ttsVoice = updated.tts_voice;
+        appPatch.voice = updated.tts_voice;
+      }
+      if (patch.tts_speed !== undefined && updated.tts_speed !== undefined) {
+        appPatch.ttsSpeed = updated.tts_speed;
+      }
+      if (patch.tts_volume !== undefined && updated.tts_volume !== undefined) {
+        appPatch.ttsVolume = updated.tts_volume;
+      }
+      if (patch.language !== undefined) appPatch.voiceLanguage = updated.language;
+      if (patch.mode !== undefined && updated.mode !== undefined) appPatch.voiceMode = updated.mode;
+      if (patch.vad_threshold !== undefined) appPatch.vadThreshold = updated.vad_threshold;
+      if (patch.max_audio_seconds !== undefined && updated.max_audio_seconds !== undefined) {
+        appPatch.voiceMaxAudioSeconds = updated.max_audio_seconds;
+      }
+      if (patch.microphone_device_id !== undefined) {
+        appPatch.microphoneDeviceId = updated.microphone_device_id ?? "";
+      }
+      if (Object.keys(appPatch).length > 0) {
+        void updateSettings(appPatch);
+      }
       const hlth = await fetchVoiceHealth(settings.endpoint);
       setHealth(hlth);
       toast.success("Configurazione vocale locale salvata.");
@@ -106,10 +170,17 @@ export function VoiceSettingsPanel() {
       ...(config?.installed_voices ?? []),
       ...(catalog?.models.filter((m) => m.kind === "tts").map((m) => m.name) ?? []),
       "it_IT-paola-medium",
+      "it_IT-riccardo-x_low",
     ]),
   );
 
   const sttChoices = ["tiny", "base", "small", "medium"];
+  const currentSpeed = config?.tts_speed ?? settings.ttsSpeed;
+  const currentVolume = config?.tts_volume ?? settings.ttsVolume;
+  const currentVad = config?.vad_threshold ?? settings.vadThreshold;
+  const currentMaxSec = config?.max_audio_seconds ?? settings.voiceMaxAudioSeconds;
+  const currentMicId = config?.microphone_device_id ?? settings.microphoneDeviceId;
+  const currentLang = config?.language ?? settings.voiceLanguage;
 
   return (
     <Panel
@@ -210,7 +281,7 @@ export function VoiceSettingsPanel() {
             </label>
 
             <label className="setting-field">
-              Voce italiana Piper (TTS locale)
+              Voce italiana Piper (TTS locale · genere e modello)
               <Select
                 value={config?.tts_voice ?? "it_IT-paola-medium"}
                 onValueChange={(value) => void applyUpdate({ tts_voice: value })}
@@ -222,7 +293,149 @@ export function VoiceSettingsPanel() {
                 <SelectContent>
                   {voiceChoices.map((voice) => (
                     <SelectItem key={voice} value={voice}>
-                      {voice}
+                      {VOICE_DISPLAY_LABELS[voice] ?? voice}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </label>
+
+            <label className="setting-field">
+              Lingua vocale (STT e TTS)
+              <Select
+                value={currentLang}
+                onValueChange={(value) => void applyUpdate({ language: value })}
+                disabled={saving}
+              >
+                <SelectTrigger aria-label="Lingua vocale">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {VOICE_LANGUAGES.map((lang) => (
+                    <SelectItem key={lang.value} value={lang.value}>
+                      {lang.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </label>
+
+            <label className="setting-field">
+              Velocità della voce · {currentSpeed.toFixed(2)}×
+              <input
+                type="range"
+                aria-label="Velocità della voce"
+                min="0.6"
+                max="1.6"
+                step="0.05"
+                value={currentSpeed}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setConfig((prev) => (prev ? { ...prev, tts_speed: val } : prev));
+                }}
+                onMouseUp={(e) =>
+                  void applyUpdate({ tts_speed: Number((e.target as HTMLInputElement).value) })
+                }
+                onTouchEnd={(e) =>
+                  void applyUpdate({ tts_speed: Number((e.target as HTMLInputElement).value) })
+                }
+                onKeyUp={(e) =>
+                  void applyUpdate({ tts_speed: Number((e.target as HTMLInputElement).value) })
+                }
+              />
+            </label>
+
+            <label className="setting-field">
+              Volume riproduzione vocale · {Math.round(currentVolume * 100)}%
+              <input
+                type="range"
+                aria-label="Volume riproduzione vocale"
+                min="0"
+                max="1"
+                step="0.05"
+                value={currentVolume}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setConfig((prev) => (prev ? { ...prev, tts_volume: val } : prev));
+                }}
+                onMouseUp={(e) =>
+                  void applyUpdate({ tts_volume: Number((e.target as HTMLInputElement).value) })
+                }
+                onTouchEnd={(e) =>
+                  void applyUpdate({ tts_volume: Number((e.target as HTMLInputElement).value) })
+                }
+                onKeyUp={(e) =>
+                  void applyUpdate({ tts_volume: Number((e.target as HTMLInputElement).value) })
+                }
+              />
+            </label>
+
+            <label className="setting-field">
+              Soglia rilevamento voce (VAD) · {currentVad.toFixed(2)}
+              <input
+                type="range"
+                aria-label="Soglia VAD"
+                min="0.05"
+                max="0.95"
+                step="0.05"
+                value={currentVad}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setConfig((prev) => (prev ? { ...prev, vad_threshold: val } : prev));
+                }}
+                onMouseUp={(e) =>
+                  void applyUpdate({ vad_threshold: Number((e.target as HTMLInputElement).value) })
+                }
+                onTouchEnd={(e) =>
+                  void applyUpdate({ vad_threshold: Number((e.target as HTMLInputElement).value) })
+                }
+                onKeyUp={(e) =>
+                  void applyUpdate({ vad_threshold: Number((e.target as HTMLInputElement).value) })
+                }
+              />
+            </label>
+
+            <label className="setting-field">
+              Durata massima registrazione (secondi) · {currentMaxSec}s
+              <input
+                className="input"
+                type="number"
+                aria-label="Durata massima registrazione"
+                min="5"
+                max="180"
+                value={currentMaxSec}
+                onChange={(e) => {
+                  const val = Math.max(5, Math.min(180, Number(e.target.value) || 30));
+                  setConfig((prev) => (prev ? { ...prev, max_audio_seconds: val } : prev));
+                }}
+                onBlur={(e) =>
+                  void applyUpdate({
+                    max_audio_seconds: Math.max(5, Math.min(180, Number(e.target.value) || 30)),
+                  })
+                }
+              />
+            </label>
+
+            <label className="setting-field">
+              Dispositivo microfono di input
+              <Select
+                value={currentMicId || "__default__"}
+                onValueChange={(value) =>
+                  void applyUpdate({ microphone_device_id: value === "__default__" ? "" : value })
+                }
+                disabled={saving}
+              >
+                <SelectTrigger aria-label="Dispositivo microfono">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__default__">Predefinito di sistema</SelectItem>
+                  {microphones.map((mic, idx) => (
+                    <SelectItem
+                      key={mic.deviceId || `mic-${idx}`}
+                      value={mic.deviceId || `mic-${idx}`}
+                    >
+                      {mic.label || `Microfono ${idx + 1}`}
                     </SelectItem>
                   ))}
                 </SelectContent>

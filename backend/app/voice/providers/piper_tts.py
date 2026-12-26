@@ -212,7 +212,7 @@ class PiperTtsProvider(TextToSpeechProvider):
             error_code=None,
         )
 
-    def _run_standalone_sync(self, exe: Path, onnx_path: Path, text: str) -> bytes:
+    def _run_standalone_sync(self, exe: Path, onnx_path: Path, text: str, *, speed: float = 1.0) -> bytes:
         kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
@@ -221,10 +221,10 @@ class PiperTtsProvider(TextToSpeechProvider):
         if os.name == "nt":
             kwargs["creationflags"] = 0x0800_0000  # CREATE_NO_WINDOW
 
-        proc = subprocess.Popen(
-            [str(exe), "--model", str(onnx_path), "--output-raw"],
-            **kwargs,
-        )
+        safe_speed = max(0.6, min(1.6, float(speed)))
+        length_scale = round(1.0 / safe_speed, 3)
+        cmd = [str(exe), "--model", str(onnx_path), "--length-scale", str(length_scale), "--output-raw"]
+        proc = subprocess.Popen(cmd, **kwargs)
         self._active_proc = proc
         try:
             stdout, stderr = proc.communicate(input=text.encode("utf-8"), timeout=30)
@@ -255,18 +255,42 @@ class PiperTtsProvider(TextToSpeechProvider):
             from piper import PiperVoice
         return PiperVoice.load(str(onnx_path), config_path=str(json_path), use_cuda=False)
 
-    def _run_python_voice_sync(self, voice_obj: Any, text: str) -> tuple[bytes, int]:
+    def _run_python_voice_sync(self, voice_obj: Any, text: str, *, speed: float = 1.0) -> tuple[bytes, int]:
+        safe_speed = max(0.6, min(1.6, float(speed)))
+        length_scale = round(1.0 / safe_speed, 3)
+        syn_config = None
+        if abs(length_scale - 1.0) >= 0.02:
+            try:
+                from piper.config import SynthesisConfig  # type: ignore[import-not-found]
+
+                syn_config = SynthesisConfig(length_scale=length_scale)
+            except Exception:
+                syn_config = None
+
         # Compatibile con piper_tts >= 1.x (synthesize_wav) e piper legacy (synthesize_raw/synthesize).
         if hasattr(voice_obj, "synthesize_wav"):
             wav_buf = io.BytesIO()
             with wave.open(wav_buf, "wb") as wav_file:
-                voice_obj.synthesize_wav(text, wav_file)
+                if syn_config is not None:
+                    try:
+                        voice_obj.synthesize_wav(text, wav_file, syn_config=syn_config)
+                    except TypeError:
+                        voice_obj.synthesize_wav(text, wav_file)
+                else:
+                    voice_obj.synthesize_wav(text, wav_file)
             wav_buf.seek(0)
             with wave.open(wav_buf, "rb") as reader:
                 return reader.readframes(reader.getnframes()), reader.getframerate()
 
         if hasattr(voice_obj, "synthesize_stream_raw"):
-            chunks = list(voice_obj.synthesize_stream_raw(text))
+            try:
+                chunks = list(
+                    voice_obj.synthesize_stream_raw(text, length_scale=length_scale)
+                    if abs(length_scale - 1.0) >= 0.02
+                    else voice_obj.synthesize_stream_raw(text)
+                )
+            except TypeError:
+                chunks = list(voice_obj.synthesize_stream_raw(text))
             sample_rate = int(getattr(getattr(voice_obj, "config", None), "sample_rate", 22050))
             return b"".join(chunks), sample_rate
 
@@ -316,7 +340,9 @@ class PiperTtsProvider(TextToSpeechProvider):
         started = time.perf_counter()
         if backend == "standalone" and exe is not None:
             async with self._proc_lock:
-                raw_pcm = await asyncio.to_thread(self._run_standalone_sync, exe, onnx_path, text)
+                raw_pcm = await asyncio.to_thread(
+                    self._run_standalone_sync, exe, onnx_path, text, speed=request.speed
+                )
         else:
             async with self._load_lock:
                 if self._loaded_voice_name != requested_voice or self._loaded_voice_obj is None:
@@ -325,7 +351,7 @@ class PiperTtsProvider(TextToSpeechProvider):
                     )
                     self._loaded_voice_name = requested_voice
             raw_pcm, sample_rate = await asyncio.to_thread(
-                self._run_python_voice_sync, self._loaded_voice_obj, text
+                self._run_python_voice_sync, self._loaded_voice_obj, text, speed=request.speed
             )
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)

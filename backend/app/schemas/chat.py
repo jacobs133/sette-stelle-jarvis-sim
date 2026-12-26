@@ -14,12 +14,12 @@ _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
 
 
 class ChatMessage(BaseModel):
-    """Singolo messaggio strutturato con ruolo esplicito."""
+    """Singolo messaggio strutturato con ruolo esplicito (nessun limite arbitrario)."""
 
     model_config = ConfigDict(extra="forbid")
 
     role: MessageRole
-    content: str = Field(min_length=1, max_length=10_000)
+    content: str = Field(min_length=1)
 
     @field_validator("content")
     @classmethod
@@ -31,22 +31,18 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """Richiesta conversazionale per POST /api/v1/chat e /api/v1/chat/stream.
-
-    Compatibile sia con il payload minimo ``{"message": "..."}`` usato oggi
-    dall'HTTP Adapter del frontend, sia con chiamate future che forniscono
-    ``conversation_id``, ``history`` (ruoli ``system``/``user``/``assistant``)
-    e ``model``.
-    """
+    """Richiesta conversazionale per POST /api/v1/chat e /api/v1/chat/stream."""
 
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: str | None = None
     project_id: str | None = None
-    message: str = Field(min_length=1, max_length=10_000)
-    history: list[ChatMessage] = Field(default_factory=list, max_length=100)
+    message: str = Field(min_length=1)
+    history: list[ChatMessage] = Field(default_factory=list)
     model: str | None = None
     input_mode: Literal["text", "voice"] = "text"
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    num_ctx: int | None = Field(default=None, ge=256, le=262_144)
 
     @field_validator("conversation_id", "project_id")
     @classmethod
@@ -114,3 +110,7 @@ class ChatResponse(BaseModel):
     streamed: bool = False
     routing: RoutingMeta | None = None
     memory_count: int = Field(default=0, ge=0)
+    context_mode: Literal["full", "windowed", "chunked"] = "full"
+    chunks_total: int = Field(default=1, ge=1)
+    chunks_sent: int = Field(default=1, ge=1)
+    message_saved: bool = True

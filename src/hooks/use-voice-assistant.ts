@@ -94,6 +94,10 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     });
   }
 
+  useEffect(() => {
+    playerRef.current?.setVolume(settings.ttsVolume);
+  }, [settings.ttsVolume]);
+
   const refreshVoiceHealth = useCallback(async () => {
     const current = settingsRef.current;
     if (current.adapter !== "http" || current.offline) {
@@ -167,16 +171,20 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
           ttsAbortRef.current = ttsAbort;
 
           try {
+            playerRef.current?.setVolume(current.ttsVolume);
             const wav = await synthesizeVoiceWav(current.endpoint, {
               text: sentence,
               turnId,
-              language: "it",
+              voice: current.ttsVoice || undefined,
+              language: current.voiceLanguage || "it",
+              speed: current.ttsSpeed,
               signal: ttsAbort.signal,
             });
             if (myEpoch !== epochRef.current || ttsAbort.signal.aborted) break;
 
             const player = playerRef.current;
             if (!player) break;
+            player.setVolume(current.ttsVolume);
             setStatus("speaking");
             callbacksRef.current.onCoreState("conversazione");
             await player.enqueueWav(wav, playerEpoch);
@@ -261,7 +269,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
         const result = await transcribeVoicePcm(current.endpoint, recorded.pcm, {
           sampleRate: recorded.sampleRate,
           channels: 1,
-          language: "it",
+          language: current.voiceLanguage || "it",
           turnId,
           signal: sttAbort.signal,
         });
@@ -308,6 +316,8 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
           conversationId: ctx.conversationId,
           history: ctx.history,
           inputMode: "voice",
+          temperature: current.temperature,
+          numCtx: current.context,
           onMeta: (meta) => {
             if (myEpoch === epochRef.current) {
               callbacksRef.current.onAssistantMeta?.(ctx.conversationId, replyId, meta);
@@ -399,6 +409,8 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
             void finalizeListeningAndRespond(myEpoch, turnId);
           }
         },
+        current.voiceMaxAudioSeconds || 30,
+        current.microphoneDeviceId || undefined,
       );
     } catch (error) {
       if (epochRef.current !== myEpoch) return;

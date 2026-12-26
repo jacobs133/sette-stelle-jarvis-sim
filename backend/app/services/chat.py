@@ -30,6 +30,7 @@ from app.memory.base import (
     MemoryTurnEvent,
     NoOpMemoryManager,
 )
+from app.memory.extractor import segment_text_for_extraction
 from app.providers.base import GenerationRequest, ModelProvider, ProviderMessage
 from app.routing.base import RoutingDecision, TASK_CATEGORY_LABELS
 from app.routing.service import ModelRouterService
@@ -63,6 +64,10 @@ class ChatStream:
     fallback_used: bool = False
     fallback_reason: str | None = None
     memory_count: int = 0
+    context_mode: str = "full"
+    chunks_total: int = 1
+    chunks_sent: int = 1
+    message_saved: bool = True
 
     async def aclose(self) -> None:
         """Chiude in modo pulito il flusso sottostante interrompendo il provider."""
@@ -136,21 +141,95 @@ class ChatService:
         memory_len = len(memory_context.format_for_prompt()) if memory_context else 0
         return memory_len + sum(len(item.content) for item in request.history)
 
+    def _effective_window_chars(self, request: ChatRequest) -> int:
+        if request.num_ctx is not None:
+            # ~3 caratteri per token lasciando margine per overhead chat template e risposta.
+            return max(4_000, int(request.num_ctx * 3.0))
+        return max(4_000, int(self._settings.model_context_window_chars))
+
+    def _chunk_oversized_message(
+        self,
+        text: str,
+        budget_chars: int,
+    ) -> tuple[str, int, int]:
+        """Riduce in modo trasparente un messaggio più grande della finestra del modello.
+
+        Restituisce ``(testo_da_inviare, segmenti_totali, segmenti_inclusi)``.
+        Il testo integrale viene comunque salvato prima nell'archivio SQLite locale.
+        """
+        segments = segment_text_for_extraction(text, max_segment_chars=2_400, overlap_sentences=0)
+        if len(segments) <= 1:
+            half = max(1_000, (budget_chars - 400) // 2)
+            head = text[:half].rstrip()
+            tail = text[-half:].lstrip()
+            composed = (
+                "[Nota tecnica onesta: questo messaggio supera la finestra di contesto attiva del modello. "
+                f"Il testo integrale ({len(text)} caratteri) è stato salvato localmente nell'archivio. "
+                "Qui sono mostrati l'inizio e la fine del messaggio; dichiara chiaramente il limite se "
+                "la risposta richiede anche la parte centrale.]\n\n"
+                f"--- INIZIO ---\n{head}\n\n--- [... parte centrale omessa dal contesto attivo ...] ---\n\n--- FINE ---\n{tail}"
+            )
+            return composed, 3, 2
+
+        usable = max(2_000, budget_chars - 500)
+        selected_indices: list[int] = [0]
+        if len(segments) > 1:
+            selected_indices.append(len(segments) - 1)
+        used = sum(len(segments[i]) for i in selected_indices)
+
+        # Aggiunge segmenti centrali equidistanti finché rientrano nel budget.
+        middle = list(range(1, len(segments) - 1))
+        step = 1
+        if middle:
+            candidate_order: list[int] = []
+            # Ordine distribuito in modo uniforme su tutto il messaggio.
+            seen_mid: set[int] = set()
+            for count in range(len(middle)):
+                pos = (count * len(middle)) // max(1, min(len(middle), 12)) if count < 12 else count
+                idx = middle[min(pos, len(middle) - 1)]
+                if idx not in seen_mid:
+                    seen_mid.add(idx)
+                    candidate_order.append(idx)
+            for idx in middle:
+                if idx not in seen_mid:
+                    candidate_order.append(idx)
+            for idx in candidate_order:
+                seg_len = len(segments[idx]) + 32
+                if used + seg_len > usable:
+                    continue
+                selected_indices.append(idx)
+                used += seg_len
+                step += 1
+
+        selected_indices = sorted(set(selected_indices))
+        parts = [
+            f"[Segmento {i + 1}/{len(segments)}]\n{segments[i]}"
+            for i in selected_indices
+        ]
+        header = (
+            "[Nota tecnica onesta: questo messaggio supera la finestra di contesto attiva del modello. "
+            f"Il testo integrale ({len(text)} caratteri, {len(segments)} segmenti) è stato salvato localmente "
+            f"nell'archivio conversazioni. In questa chiamata sono inclusi {len(selected_indices)} su "
+            f"{len(segments)} segmenti distribuiti dall'inizio alla fine. Non fingere di aver letto i segmenti omessi.]"
+        )
+        return f"{header}\n\n" + "\n\n".join(parts), len(segments), len(selected_indices)
+
     def _build_generation_request(
         self,
         request: ChatRequest,
         conversation_id: str,
         memory_context: MemoryContext | None = None,
         selected_model: str | None = None,
-    ) -> GenerationRequest:
-        if len(request.message) > self._settings.max_message_chars:
+    ) -> tuple[GenerationRequest, str, int, int]:
+        # Applica solo eventuali limiti espliciti > 0 impostati dall'operatore via env.
+        if self._settings.max_message_chars > 0 and len(request.message) > self._settings.max_message_chars:
             raise InvalidRequestError(
-                f"Il messaggio supera la lunghezza massima consentita ({self._settings.max_message_chars} caratteri).",
+                f"Il messaggio supera la lunghezza massima configurata ({self._settings.max_message_chars} caratteri).",
                 code="message_too_long",
             )
-        if len(request.history) > self._settings.max_history_messages:
+        if self._settings.max_history_messages > 0 and len(request.history) > self._settings.max_history_messages:
             raise InvalidRequestError(
-                f"La cronologia inviata supera il limite massimo ({self._settings.max_history_messages} messaggi).",
+                f"La cronologia inviata supera il limite massimo configurato ({self._settings.max_history_messages} messaggi).",
                 code="history_too_long",
             )
         if request.model and not self._settings.allow_model_override:
@@ -161,46 +240,74 @@ class ChatService:
 
         messages: list[ProviderMessage] = []
         memory_block = memory_context.format_for_prompt() if memory_context else ""
-        has_system = any(item.role == "system" for item in request.history)
+        explicit_system = next((item.content for item in request.history if item.role == "system"), None)
+        non_system_history = [item for item in request.history if item.role != "system"]
+
         # Molti modelli Ollama ignorano un secondo messaggio "system": uniamo sempre
         # istruzioni e memoria in un UNICO messaggio di sistema.
-        if not has_system:
-            system_content = (
-                f"{DEFAULT_SYSTEM_PROMPT}\n\n{memory_block}"
-                if memory_block
-                else DEFAULT_SYSTEM_PROMPT
+        base_system = explicit_system if explicit_system is not None else DEFAULT_SYSTEM_PROMPT
+        system_content = (
+            f"{base_system}\n\n{memory_block}"
+            if memory_block
+            else base_system
+        )
+        messages.append(ProviderMessage(role="system", content=system_content))
+
+        window_budget = self._effective_window_chars(request)
+        if self._settings.max_total_context_chars > 0:
+            window_budget = min(window_budget, self._settings.max_total_context_chars)
+
+        remaining_after_system = max(2_000, window_budget - len(system_content))
+        context_mode = "full"
+        chunks_total = 1
+        chunks_sent = 1
+        effective_user_message = request.message
+
+        if len(request.message) > remaining_after_system:
+            effective_user_message, chunks_total, chunks_sent = self._chunk_oversized_message(
+                request.message,
+                remaining_after_system,
             )
-            messages.append(ProviderMessage(role="system", content=system_content))
+            context_mode = "chunked"
+            history_budget = 0
+        else:
+            history_budget = max(0, remaining_after_system - len(request.message))
 
-        total_chars = len(memory_block)
-        memory_merged = not has_system
-        for item in request.history:
-            total_chars += len(item.content)
-            if not memory_merged and item.role == "system" and memory_block:
-                messages.append(
-                    ProviderMessage(role="system", content=f"{item.content}\n\n{memory_block}")
-                )
-                memory_merged = True
-            else:
-                messages.append(ProviderMessage(role=item.role, content=item.content))
+        # Inserisce i turni più recenti che rientrano nella finestra attiva senza mai perdere l'ultimo messaggio.
+        selected_history: list[ProviderMessage] = []
+        used_history = 0
+        for item in reversed(non_system_history):
+            if history_budget <= 0:
+                break
+            cost = len(item.content) + 16
+            if used_history + cost > history_budget:
+                context_mode = "windowed" if context_mode == "full" else context_mode
+                break
+            selected_history.append(ProviderMessage(role=item.role, content=item.content))
+            used_history += cost
+        selected_history.reverse()
 
-        total_chars += len(request.message)
-        if total_chars > self._settings.max_total_context_chars:
-            raise InvalidRequestError(
-                f"Il contesto totale supera il limite consentito ({self._settings.max_total_context_chars} caratteri).",
-                code="context_too_large",
-            )
+        if len(selected_history) < len(non_system_history) and context_mode == "full":
+            context_mode = "windowed"
 
-        messages.append(ProviderMessage(role="user", content=request.message))
+        messages.extend(selected_history)
+        messages.append(ProviderMessage(role="user", content=effective_user_message))
         effective_model = (
             selected_model
             if selected_model is not None
             else (request.model if self._settings.allow_model_override else None)
         )
-        return GenerationRequest(
-            messages=messages,
-            model=effective_model,
-            conversation_id=conversation_id,
+        return (
+            GenerationRequest(
+                messages=messages,
+                model=effective_model,
+                conversation_id=conversation_id,
+                temperature=request.temperature,
+                num_ctx=request.num_ctx,
+            ),
+            context_mode,
+            chunks_total,
+            chunks_sent,
         )
 
     async def _decide_routing(
@@ -243,9 +350,24 @@ class ChatService:
         conversation_id = request.conversation_id or str(uuid.uuid4())
         user_message_id = str(uuid.uuid4())
         assistant_message_id = str(uuid.uuid4())
+        user_occurred_at = datetime.now(timezone.utc)
 
-        # Validazione preliminare prima di interrogare memoria o router.
-        self._build_generation_request(request, conversation_id)
+        # Validazione preliminare prima di archiviare o interrogare memoria/router.
+        _, context_mode, chunks_total, chunks_sent = self._build_generation_request(
+            request, conversation_id
+        )
+
+        # Salva SUBITO il messaggio utente integrale nell'archivio locale prima che Ollama o
+        # l'estrazione possano fallire o essere interrotti.
+        await self._memory.record_user_message(
+            conversation_id=conversation_id,
+            message_id=user_message_id,
+            content=request.message,
+            occurred_at=user_occurred_at,
+            project_id=request.project_id,
+            input_mode=request.input_mode,
+            metadata={"context_mode": context_mode, "chunks_total": chunks_total, "chunks_sent": chunks_sent},
+        )
 
         # Recupero contestuale dalla Memoria Personale V4 (eseguito UNA SOLA VOLTA).
         memory_context = await self._memory.retrieve_context(
@@ -261,7 +383,9 @@ class ChatService:
         routing_meta: RoutingMeta | None = None
 
         if decision is None or not candidates:
-            gen_request = self._build_generation_request(request, conversation_id, memory_context)
+            gen_request, context_mode, chunks_total, chunks_sent = self._build_generation_request(
+                request, conversation_id, memory_context
+            )
             result = await self._provider.generate(gen_request)
         else:
             fallback_used = decision.fallback_used
@@ -269,7 +393,7 @@ class ChatService:
             last_error: Exception | None = None
             result = None
             for idx, candidate in enumerate(candidates):
-                gen_request = self._build_generation_request(
+                gen_request, context_mode, chunks_total, chunks_sent = self._build_generation_request(
                     request,
                     conversation_id,
                     memory_context,
@@ -315,7 +439,7 @@ class ChatService:
                 fallback_reason=fallback_reason,
             )
 
-        # Ingestione del turno completato (UNA SOLA VOLTA, con il modello effettivamente usato).
+        # Ingestione del turno completato (idempotente sull'archivio, esegue estrazione segmentata).
         await self._memory.record_turn(
             MemoryTurnEvent(
                 conversation_id=conversation_id,
@@ -327,6 +451,7 @@ class ChatService:
                 project_id=request.project_id,
                 provider=result.provider,
                 model=result.model,
+                input_mode=request.input_mode,
             )
         )
 
@@ -340,6 +465,7 @@ class ChatService:
                 "provider": result.provider,
                 "model": result.model,
                 "duration_ms": result.duration_ms,
+                "context_mode": context_mode,
             },
         )
 
@@ -354,6 +480,10 @@ class ChatService:
             streamed=False,
             routing=routing_meta,
             memory_count=memory_context.total_count,
+            context_mode=context_mode,  # type: ignore[arg-type]
+            chunks_total=chunks_total,
+            chunks_sent=chunks_sent,
+            message_saved=True,
         )
 
     async def stream_message(
@@ -366,10 +496,25 @@ class ChatService:
         conversation_id = request.conversation_id or str(uuid.uuid4())
         user_message_id = str(uuid.uuid4())
         assistant_message_id = str(uuid.uuid4())
+        user_occurred_at = datetime.now(timezone.utc)
         default_model_label = self._resolve_model_label(request)
 
         # Valida subito la richiesta prima di interrogare memoria, router o provider.
-        gen_request = self._build_generation_request(request, conversation_id)
+        gen_request, context_mode, chunks_total, chunks_sent = self._build_generation_request(
+            request, conversation_id
+        )
+
+        # Salva SUBITO il messaggio utente integrale (testo o trascrizione vocale) nell'archivio locale
+        # prima che lo streaming o il modello possano fallire/essere interrotti.
+        await self._memory.record_user_message(
+            conversation_id=conversation_id,
+            message_id=user_message_id,
+            content=request.message,
+            occurred_at=user_occurred_at,
+            project_id=request.project_id,
+            input_mode=request.input_mode,
+            metadata={"context_mode": context_mode, "chunks_total": chunks_total, "chunks_sent": chunks_sent},
+        )
 
         # Recupero contestuale dalla Memoria Personale V4 (eseguito UNA SOLA VOLTA).
         memory_context = await self._memory.retrieve_context(
@@ -391,14 +536,11 @@ class ChatService:
         provider_iter: AsyncIterator[str] | None = None
 
         if decision is not None and len(candidates) > 1:
-            # Quando il router offre candidati di fallback, legge il primo chunk
-            # non vuoto prima di restituire il ChatStream: così un errore pre-output
-            # passa automaticamente al fallback e gli header riflettono il modello reale.
             last_error: Exception | None = None
             for idx, candidate in enumerate(candidates):
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                attempt_req = self._build_generation_request(
+                attempt_req, context_mode, chunks_total, chunks_sent = self._build_generation_request(
                     request,
                     conversation_id,
                     memory_context,
@@ -421,7 +563,6 @@ class ChatService:
                         )
                     break
                 except StopAsyncIteration:
-                    # Risposta vuota: non nascondiamo il problema se era l'ultimo candidato.
                     provider_iter = candidate_iter
                     selected_model = candidate
                     break
@@ -450,7 +591,6 @@ class ChatService:
             if provider_iter is None and last_error is not None:
                 raise last_error
             if provider_iter is None:
-                # Annullato prima dell'apertura effettiva del flusso.
                 async def _empty_cancelled() -> AsyncIterator[str]:
                     if False:
                         yield ""
@@ -458,7 +598,7 @@ class ChatService:
                 provider_iter = _empty_cancelled()
         else:
             if decision is not None:
-                gen_request = self._build_generation_request(
+                gen_request, context_mode, chunks_total, chunks_sent = self._build_generation_request(
                     request,
                     conversation_id,
                     memory_context,
@@ -469,7 +609,7 @@ class ChatService:
                 or memory_context.recent_conversation_snippets
                 or memory_context.is_recall_query
             ):
-                gen_request = self._build_generation_request(
+                gen_request, context_mode, chunks_total, chunks_sent = self._build_generation_request(
                     request, conversation_id, memory_context
                 )
             provider_iter = self._provider.stream(gen_request)
@@ -490,6 +630,7 @@ class ChatService:
                 "message_id": assistant_message_id,
                 "provider": self._provider.name,
                 "model": selected_model,
+                "context_mode": context_mode,
             },
         )
 
@@ -550,6 +691,17 @@ class ChatService:
                 if callable(close_fn):
                     await close_fn()
 
+                if not completed and collected:
+                    await self._memory.record_assistant_message(
+                        conversation_id=conversation_id,
+                        message_id=assistant_message_id,
+                        content="".join(collected),
+                        occurred_at=datetime.now(timezone.utc),
+                        project_id=request.project_id,
+                        provider=self._provider.name,
+                        model=selected_model,
+                        metadata={"partial": True, "cancelled": cancelled},
+                    )
                 if cancelled:
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     logger.info(
@@ -577,6 +729,7 @@ class ChatService:
                         project_id=request.project_id,
                         provider=self._provider.name,
                         model=selected_model,
+                        input_mode=request.input_mode,
                     )
                 )
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -602,4 +755,8 @@ class ChatService:
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
             memory_count=memory_context.total_count,
+            context_mode=context_mode,
+            chunks_total=chunks_total,
+            chunks_sent=chunks_sent,
+            message_saved=True,
         )

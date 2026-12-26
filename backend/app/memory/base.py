@@ -203,6 +203,7 @@ class MemoryTurnEvent:
     project_id: str | None = None
     provider: str | None = None
     model: str | None = None
+    input_mode: Literal["text", "voice"] = "text"
 
 
 class MemoryManager(ABC):
@@ -220,6 +221,35 @@ class MemoryManager(ABC):
     @abstractmethod
     async def record_turn(self, event: MemoryTurnEvent) -> None:
         """Registra/analizza un turno completato."""
+
+    async def record_user_message(
+        self,
+        *,
+        conversation_id: str,
+        message_id: str,
+        content: str,
+        occurred_at: datetime,
+        project_id: str | None = None,
+        input_mode: Literal["text", "voice"] = "text",
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        """Salva immediatamente il messaggio utente nell'archivio (prima della chiamata al modello)."""
+        return None
+
+    async def record_assistant_message(
+        self,
+        *,
+        conversation_id: str,
+        message_id: str,
+        content: str,
+        occurred_at: datetime,
+        project_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        """Salva immediatamente la risposta di JARVIS (anche parziale in caso di interruzione)."""
+        return None
 
 
 class NoOpMemoryManager(MemoryManager):

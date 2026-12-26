@@ -47,9 +47,14 @@ export interface VoiceConfigDto {
   stt_model: string;
   stt_compute_type: string;
   tts_voice: string;
+  tts_speed?: number | undefined;
+  tts_volume?: number | undefined;
   language: string;
   device: string;
+  mode?: "push_to_talk" | "continuous" | undefined;
   vad_threshold: number;
+  max_audio_seconds?: number | undefined;
+  microphone_device_id?: string | undefined;
   offline_only: boolean;
   installed_voices: string[];
   models_dir: string | null;
@@ -60,9 +65,14 @@ export interface VoiceConfigUpdateDto {
   enabled?: boolean | undefined;
   stt_model?: string | undefined;
   tts_voice?: string | undefined;
+  tts_speed?: number | undefined;
+  tts_volume?: number | undefined;
   language?: string | undefined;
   device?: "cpu" | "cuda" | "auto" | undefined;
+  mode?: "push_to_talk" | "continuous" | undefined;
   vad_threshold?: number | undefined;
+  max_audio_seconds?: number | undefined;
+  microphone_device_id?: string | undefined;
   stt_provider?: string | undefined;
   tts_provider?: string | undefined;
   vad_provider?: string | undefined;
@@ -163,16 +173,20 @@ export async function synthesizeVoiceWav(
     text: string;
     voice?: string | undefined;
     language?: string | undefined;
+    speed?: number | undefined;
     turnId: string;
     signal: AbortSignal;
   },
 ): Promise<ArrayBuffer> {
-  const body: Record<string, string> = {
+  const body: Record<string, string | number> = {
     text: options.text,
     turn_id: options.turnId,
   };
   if (options.voice) body["voice"] = options.voice;
   if (options.language) body["language"] = options.language;
+  if (typeof options.speed === "number" && Number.isFinite(options.speed)) {
+    body["speed"] = options.speed;
+  }
 
   const response = await fetch(`${baseUrl(endpoint)}/speak`, {
     method: "POST",

@@ -68,6 +68,7 @@ class VoiceSpeakRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
     voice: str | None = Field(default=None, max_length=120)
     language: str | None = Field(default=None, max_length=16)
+    speed: float | None = Field(default=None, ge=0.6, le=1.6)
     turn_id: str | None = Field(default=None, max_length=128)
 
 
@@ -100,9 +101,14 @@ class VoiceConfigResponse(BaseModel):
     stt_model: str
     stt_compute_type: str
     tts_voice: str
+    tts_speed: float = 1.0
+    tts_volume: float = 1.0
     language: str
     device: str
+    mode: VoiceMode = "push_to_talk"
     vad_threshold: float
+    max_audio_seconds: int = 30
+    microphone_device_id: str = ""
     offline_only: bool
     installed_voices: list[str] = Field(default_factory=list)
     models_dir: str | None = None
@@ -117,9 +123,14 @@ class VoiceConfigUpdateRequest(BaseModel):
     enabled: bool | None = None
     stt_model: str | None = Field(default=None, min_length=1, max_length=120)
     tts_voice: str | None = Field(default=None, min_length=1, max_length=120)
+    tts_speed: float | None = Field(default=None, ge=0.6, le=1.6)
+    tts_volume: float | None = Field(default=None, ge=0.0, le=1.0)
     language: str | None = Field(default=None, min_length=2, max_length=16)
     device: str | None = Field(default=None, pattern=r"^(cpu|cuda|auto)$")
+    mode: VoiceMode | None = None
     vad_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
+    max_audio_seconds: int | None = Field(default=None, ge=5, le=300)
+    microphone_device_id: str | None = Field(default=None, max_length=256)
     stt_provider: str | None = Field(default=None, min_length=1, max_length=64)
     tts_provider: str | None = Field(default=None, min_length=1, max_length=64)
     vad_provider: str | None = Field(default=None, min_length=1, max_length=64)

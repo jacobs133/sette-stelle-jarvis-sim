@@ -86,9 +86,14 @@ def apply_persisted_voice_config(settings: Settings) -> Settings:
         "vad_provider": "voice_vad_provider",
         "stt_model": "voice_stt_model",
         "tts_voice": "voice_tts_voice",
+        "tts_speed": "voice_tts_speed",
+        "tts_volume": "voice_tts_volume",
         "language": "voice_language",
         "device": "voice_device",
+        "mode": "voice_mode",
         "vad_threshold": "voice_vad_threshold",
+        "max_audio_seconds": "voice_max_audio_seconds",
+        "microphone_device_id": "voice_microphone_device_id",
     }
     for src, dest in key_map.items():
         if src in persisted and persisted[src] is not None:
@@ -431,6 +436,7 @@ class VoiceService:
         text: str,
         voice: str | None = None,
         language: str | None = None,
+        speed: float | None = None,
         turn_id: str | None = None,
     ) -> tuple[bytes, str | None]:
         """Sintetizza testo in byte WAV in memoria rispettando cancellazioni di turno."""
@@ -438,11 +444,13 @@ class VoiceService:
         if self._is_turn_cancelled(turn_id):
             raise JarvisError("Turno vocale interrotto.", code="voice_turn_cancelled", status_code=409)
 
+        effective_speed = speed if speed is not None else self._settings.voice_tts_speed
         result = await self._tts.synthesize(
             SpeechSynthesisRequest(
                 text=text,
                 voice=voice or self._settings.voice_tts_voice,
                 language=language or self._settings.voice_language,
+                speed=max(0.6, min(1.6, float(effective_speed))),
             )
         )
 
@@ -463,9 +471,14 @@ class VoiceService:
             stt_model=self._settings.voice_stt_model,
             stt_compute_type=self._settings.voice_stt_compute_type,
             tts_voice=self._settings.voice_tts_voice,
+            tts_speed=self._settings.voice_tts_speed,
+            tts_volume=self._settings.voice_tts_volume,
             language=self._settings.voice_language,
             device=self._settings.voice_device,
+            mode=self._settings.voice_mode,
             vad_threshold=self._settings.voice_vad_threshold,
+            max_audio_seconds=self._settings.voice_max_audio_seconds,
+            microphone_device_id=self._settings.voice_microphone_device_id,
             offline_only=self._settings.voice_offline_only,
             installed_voices=list_installed_piper_voices(piper_dir),
             models_dir=str(self._settings.resolve_data_dir() / "voice_models")
@@ -480,9 +493,14 @@ class VoiceService:
             "enabled": "voice_enabled",
             "stt_model": "voice_stt_model",
             "tts_voice": "voice_tts_voice",
+            "tts_speed": "voice_tts_speed",
+            "tts_volume": "voice_tts_volume",
             "language": "voice_language",
             "device": "voice_device",
+            "mode": "voice_mode",
             "vad_threshold": "voice_vad_threshold",
+            "max_audio_seconds": "voice_max_audio_seconds",
+            "microphone_device_id": "voice_microphone_device_id",
             "stt_provider": "voice_stt_provider",
             "tts_provider": "voice_tts_provider",
             "vad_provider": "voice_vad_provider",
@@ -512,9 +530,24 @@ class VoiceService:
                     status_code=422,
                 ) from exc
 
-            await self.aclose()
-            self._settings = new_settings
-            self._build_components()
+            # Evita di ricaricare inutilmente Whisper/Piper/VAD se cambiano solo preferenze leggere.
+            heavy_keys = {
+                "voice_enabled",
+                "voice_stt_provider",
+                "voice_tts_provider",
+                "voice_vad_provider",
+                "voice_stt_model",
+                "voice_tts_voice",
+                "voice_device",
+                "voice_vad_threshold",
+            }
+            needs_reload = any(k in heavy_keys for k in updates)
+            if needs_reload:
+                await self.aclose()
+                self._settings = new_settings
+                self._build_components()
+            else:
+                self._settings = new_settings
 
             config_path = self._settings.resolve_voice_config_path()
             if config_path is not None:
@@ -527,9 +560,14 @@ class VoiceService:
                         "vad_provider": self._settings.voice_vad_provider,
                         "stt_model": self._settings.voice_stt_model,
                         "tts_voice": self._settings.voice_tts_voice,
+                        "tts_speed": self._settings.voice_tts_speed,
+                        "tts_volume": self._settings.voice_tts_volume,
                         "language": self._settings.voice_language,
                         "device": self._settings.voice_device,
+                        "mode": self._settings.voice_mode,
                         "vad_threshold": self._settings.voice_vad_threshold,
+                        "max_audio_seconds": self._settings.voice_max_audio_seconds,
+                        "microphone_device_id": self._settings.voice_microphone_device_id,
                     },
                 )
 

@@ -37,13 +37,16 @@ import {
   fetchMemoryStats,
   fetchStoredConversationMessages,
   fetchStoredConversations,
+  getExtractionStatus,
   importMemoryData,
   LINK_RELATION_LABELS,
   MEMORY_KIND_LABELS,
   restoreMemoryBackup,
+  retryExtractions,
   updateMemoryItem,
   updateMemoryPolicy,
   wipeAllMemoryData,
+  type ExtractionStatsDto,
   type MemoryBackupItemDto,
   type MemoryItemDto,
   type MemoryLinkDto,
@@ -103,6 +106,8 @@ export function MemoryPage() {
   const [includeSuperseded, setIncludeSuperseded] = useState(true);
   const [includeSensitive, setIncludeSensitive] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [retryingExtractions, setRetryingExtractions] = useState(false);
+  const [extractionStats, setExtractionStats] = useState<ExtractionStatsDto | null>(null);
   const [error, setError] = useState("");
 
   const [editing, setEditing] = useState<MemoryItemDto | null>(null);
@@ -135,6 +140,7 @@ export function MemoryPage() {
         fetchedPolicy,
         fetchedBackups,
         fetchedConvs,
+        fetchedExtractions,
       ] = await Promise.all([
         fetchMemoryItems(settings.endpoint, {
           q,
@@ -147,6 +153,7 @@ export function MemoryPage() {
         fetchMemoryPolicy(settings.endpoint),
         fetchMemoryBackups(settings.endpoint),
         fetchStoredConversations(settings.endpoint),
+        getExtractionStatus(settings.endpoint).catch(() => null),
       ]);
       setItems(fetchedItems);
       setLinks(fetchedLinks);
@@ -154,6 +161,7 @@ export function MemoryPage() {
       setPolicy(fetchedPolicy);
       setBackups(fetchedBackups.items);
       setConversations(fetchedConvs);
+      setExtractionStats(fetchedExtractions ?? fetchedStats.extraction_stats ?? null);
     } catch (err) {
       setError(
         err instanceof Error
@@ -290,6 +298,48 @@ export function MemoryPage() {
                   {stats.embedding.neural ? stats.embedding.model : "Hash ibrido locale"}
                 </strong>
               </div>
+            </div>
+          )}
+
+          {extractionStats && (
+            <div className="panel mb-4 flex flex-wrap items-center justify-between gap-3 p-3 text-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                <strong>Coda estrazione automatica:</strong>
+                <span>Completate: {Number(extractionStats.completed ?? 0)}</span>
+                <span>In attesa: {Number(extractionStats.pending ?? 0)}</span>
+                <span
+                  className={Number(extractionStats.failed ?? 0) > 0 ? "text-amber-400" : undefined}
+                >
+                  Fallite: {Number(extractionStats.failed ?? 0)}
+                </span>
+                {Number(extractionStats.skipped ?? 0) > 0 && (
+                  <span className="muted">Saltate: {Number(extractionStats.skipped ?? 0)}</span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="button outlined"
+                disabled={retryingExtractions}
+                onClick={async () => {
+                  setRetryingExtractions(true);
+                  try {
+                    const res = await retryExtractions(settings.endpoint, 50);
+                    toast.success(
+                      `Estrazioni riprovate: ${res.completed} completate, ${res.failed} fallite (${res.memories_saved} nuovi ricordi).`,
+                    );
+                    await loadAll();
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error ? err.message : "Errore durante il retry estrazioni.",
+                    );
+                  } finally {
+                    setRetryingExtractions(false);
+                  }
+                }}
+              >
+                <RefreshCw size={13} className={retryingExtractions ? "animate-spin" : ""} />
+                {retryingExtractions ? "Elaborazione…" : "Riprova estrazioni"}
+              </button>
             </div>
           )}
 
@@ -941,8 +991,17 @@ export function MemoryPage() {
           <div className="max-h-96 space-y-2 overflow-auto text-xs">
             {selectedConvMessages?.map((msg) => (
               <div key={msg.id} className="rounded border border-border/60 p-2">
-                <strong>{msg.role === "user" ? "Tu" : "JARVIS"}</strong>{" "}
-                <span className="muted">{date(msg.created_at)}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong>{msg.role === "user" ? "Tu" : "JARVIS"}</strong>
+                  <span className="muted">{date(msg.created_at)}</span>
+                  {msg.input_mode === "voice" && <Badge tone="cyan">VOCE</Badge>}
+                  {msg.extraction_status && (
+                    <Badge tone={msg.extraction_status === "failed" ? "amber" : "muted"}>
+                      {msg.extraction_status}
+                      {msg.extracted_count ? ` (${msg.extracted_count})` : ""}
+                    </Badge>
+                  )}
+                </div>
                 <p className="mt-1 whitespace-pre-wrap">{msg.content}</p>
               </div>
             ))}

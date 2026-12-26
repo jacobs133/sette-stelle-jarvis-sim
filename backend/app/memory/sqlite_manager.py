@@ -53,6 +53,7 @@ from app.memory.extractor import (
     extract_memory_candidates,
     is_broad_profile_recall,
     normalize_key,
+    segment_text_for_extraction,
 )
 from app.memory.schema import (
     MEMORY_SCHEMA_VERSION,
@@ -78,10 +79,12 @@ DEFAULT_AUTO_LEARN_CATEGORIES: dict[str, bool] = {
 DEFAULT_MEMORY_POLICY: dict[str, object] = {
     "auto_learn_enabled": True,
     "auto_learn_categories": DEFAULT_AUTO_LEARN_CATEGORIES,
+    "auto_extract_episodic": True,
+    "extraction_segment_chars": 1200,
     "allow_sensitive_auto_save": False,
     "allow_sensitive_in_prompt": False,
     "save_conversations": True,
-    "max_context_chars": 2400,
+    "max_context_chars": 3200,
     "embedding_model": "",
     "backup_retention": 10,
 }
@@ -206,7 +209,7 @@ class SQLiteMemoryManager(MemoryManager):
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         configure_sqlite_connection(self._conn)
-        self._has_fts5 = apply_memory_migrations(self._conn)
+        self._has_fts5 = apply_memory_migrations(self._conn, db_path=self._db_path)
 
         self._embedder = CompositeEmbeddingProvider(
             ollama_url=ollama_url,
@@ -283,6 +286,7 @@ class SQLiteMemoryManager(MemoryManager):
         current = self.get_policy()
         allowed_bool = (
             "auto_learn_enabled",
+            "auto_extract_episodic",
             "allow_sensitive_auto_save",
             "allow_sensitive_in_prompt",
             "save_conversations",
@@ -294,7 +298,14 @@ class SQLiteMemoryManager(MemoryManager):
         if "max_context_chars" in patch:
             try:
                 val = int(patch["max_context_chars"])  # type: ignore[arg-type]
-                current["max_context_chars"] = max(400, min(val, 8000))
+                current["max_context_chars"] = max(400, min(val, 24_000))
+            except (TypeError, ValueError):
+                pass
+
+        if "extraction_segment_chars" in patch:
+            try:
+                val = int(patch["extraction_segment_chars"])  # type: ignore[arg-type]
+                current["extraction_segment_chars"] = max(400, min(val, 6000))
             except (TypeError, ValueError):
                 pass
 
@@ -387,7 +398,7 @@ class SQLiteMemoryManager(MemoryManager):
         mem_id = str(uuid.uuid4())
         now = utc_now_iso()
         clean_title = title.strip()[:200]
-        clean_content = content.strip()[:10000]
+        clean_content = content.strip()
         if not clean_title or not clean_content:
             raise ValueError("Titolo e contenuto del ricordo non possono essere vuoti.")
 
@@ -497,7 +508,7 @@ class SQLiteMemoryManager(MemoryManager):
                 return None
 
             new_title = title.strip()[:200] if title is not None else str(row["title"])
-            new_content = content.strip()[:10000] if content is not None else str(row["content"])
+            new_content = content.strip() if content is not None else str(row["content"])
             new_kind = kind if kind is not None else str(row["kind"])
             new_source = source.strip()[:200] if source is not None else str(row["source"])
             new_epistemic = epistemic_status if epistemic_status is not None else str(row["epistemic_status"])
@@ -829,20 +840,36 @@ class SQLiteMemoryManager(MemoryManager):
         fallback_model, fallback_vec = self._embedder.embed_fallback_sync(cleaned)
 
         kind_set = set(kinds)
+        fts_ids = list(fts_map.keys())
         with self._lock:
-            rows = self._conn.execute(
+            recent_rows = self._conn.execute(
                 """
                 SELECT m.*, e.vector AS emb_vector, e.model AS emb_model
                 FROM memories m
                 LEFT JOIN memory_embeddings e ON e.memory_id = m.id
                 WHERE m.status IN ('active', 'superseded')
-                ORDER BY m.updated_at DESC
-                LIMIT 500
+                ORDER BY m.importance DESC, m.updated_at DESC
+                LIMIT 2000
                 """
             ).fetchall()
+            row_by_id: dict[str, sqlite3.Row] = {str(r["id"]): r for r in recent_rows}
+            missing_fts = [mid for mid in fts_ids if mid not in row_by_id]
+            if missing_fts:
+                placeholders = ",".join("?" for _ in missing_fts)
+                extra_rows = self._conn.execute(
+                    f"""
+                    SELECT m.*, e.vector AS emb_vector, e.model AS emb_model
+                    FROM memories m
+                    LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+                    WHERE m.id IN ({placeholders})
+                    """,
+                    missing_fts,
+                ).fetchall()
+                for r in extra_rows:
+                    row_by_id[str(r["id"])] = r
+            rows = list(row_by_id.values())
 
         scored: list[tuple[float, str, sqlite3.Row]] = []
-        row_by_id: dict[str, sqlite3.Row] = {}
         for row in rows:
             mem_id = str(row["id"])
             row_by_id[mem_id] = row
@@ -1035,20 +1062,21 @@ class SQLiteMemoryManager(MemoryManager):
         topic: str,
         allow_sensitive: bool,
         max_chars: int,
+        fallback_to_recent: bool = True,
     ) -> tuple[str, ...]:
-        """Estrae brevi estratti sicuri da *altre* conversazioni salvate localmente."""
+        """Estrae estratti sicuri da *altre* conversazioni salvate localmente (archivio integrale)."""
         if topic == "conversazioni precedenti":
             messages = self._conversations.get_recent_other_messages(
                 exclude_conversation_id=conversation_id,
-                limit=6,
+                limit=8,
             )
         else:
             messages = self._conversations.search_messages(
                 topic,
-                limit=6,
+                limit=10,
                 exclude_conversation_id=conversation_id,
             )
-            if not messages:
+            if not messages and fallback_to_recent:
                 messages = self._conversations.get_recent_other_messages(
                     exclude_conversation_id=conversation_id,
                     limit=6,
@@ -1065,8 +1093,26 @@ class SQLiteMemoryManager(MemoryManager):
             if sensitivity == "sensitive" and not allow_sensitive:
                 continue
             text = " ".join(msg.content.split())
-            if len(text) > 200:
-                text = text[:197].rstrip() + "..."
+            # Conserva estratti più ampi intorno alla parola chiave cercata se il messaggio è lunghissimo.
+            if len(text) > 600:
+                lower_text = text.lower()
+                topic_tokens = [
+                    t for t in tokenize_for_semantics(topic) if not t.startswith("__") and len(t) >= 3
+                ]
+                pos = -1
+                for tok in topic_tokens:
+                    found = lower_text.find(tok.lower())
+                    if found != -1:
+                        pos = found
+                        break
+                if pos != -1:
+                    start = max(0, pos - 180)
+                    end = min(len(text), start + 600)
+                    prefix = "..." if start > 0 else ""
+                    suffix = "..." if end < len(text) else ""
+                    text = f"{prefix}{text[start:end].strip()}{suffix}"
+                else:
+                    text = text[:597].rstrip() + "..."
             speaker = "Tu" if msg.role == "user" else "JARVIS"
             date_label = msg.created_at[:10] if msg.created_at else "passato"
             line = f"[{date_label} | {speaker}]: {text}"
@@ -1082,24 +1128,25 @@ class SQLiteMemoryManager(MemoryManager):
         recall_topic = detect_recall_query(request.query)
         conv_recall_topic = detect_conversation_recall_query(request.query)
         allow_sensitive = request.include_sensitive or bool(policy.get("allow_sensitive_in_prompt", False))
-        max_chars = min(int(policy.get("max_context_chars", 2400)), request.max_context_chars)
+        policy_max_chars = int(policy.get("max_context_chars", 3200))
+        max_chars = max(policy_max_chars, request.max_context_chars) if (recall_topic or conv_recall_topic) else min(policy_max_chars, request.max_context_chars)
 
         if broad_profile:
             candidates = self._get_broad_profile_memories(
                 kinds=request.kinds,
                 include_sensitive=allow_sensitive,
-                limit=max(request.limit, 24),
+                limit=max(request.limit, 32),
             )
         else:
-            effective_query = recall_topic or request.query
-            effective_limit = max(request.limit, 14) if recall_topic else request.limit
+            effective_query = recall_topic or conv_recall_topic or request.query
+            effective_limit = max(request.limit, 18) if (recall_topic or conv_recall_topic) else max(request.limit, 10)
             hits = await self.search_hybrid(
                 effective_query,
                 project_id=request.project_id,
                 kinds=request.kinds,
                 limit=effective_limit,
                 include_sensitive=allow_sensitive,
-                include_superseded=bool(recall_topic) or request.include_superseded,
+                include_superseded=bool(recall_topic or conv_recall_topic) or request.include_superseded,
             )
             # Inietta sempre un nucleo compatto di profilo (nome, città, preferenze, progetti chiave)
             # così JARVIS ricorda chi è l'utente anche aprendo una nuova chat con un semplice "Ciao!".
@@ -1115,21 +1162,25 @@ class SQLiteMemoryManager(MemoryManager):
                     candidates.append(core_item)
                     seen_ids.add(core_item.id)
 
-        # Riserva un piccolo budget per eventuali estratti da altre conversazioni se richiesti.
+        # Recupera anche frammenti originali dall'archivio conversazionale (FTS5) per
+        # domande di richiamo esplicito O query tematiche che trovano corrispondenze in vecchie chat.
         snippets: tuple[str, ...] = ()
         memory_budget = max_chars
-        if conv_recall_topic is not None and policy.get("save_conversations", True):
-            snippet_budget = min(900, max(400, max_chars // 2))
+        if policy.get("save_conversations", True):
+            search_topic = conv_recall_topic or recall_topic or request.query
+            is_explicit_conv_recall = conv_recall_topic is not None or recall_topic is not None
+            snippet_budget = min(1400, max(500, max_chars // 2)) if is_explicit_conv_recall else min(700, max(320, max_chars // 3))
             snippets = self._fetch_conversation_recall_snippets(
                 conversation_id=request.conversation_id,
-                topic=conv_recall_topic,
+                topic=search_topic,
                 allow_sensitive=allow_sensitive,
                 max_chars=snippet_budget,
+                fallback_to_recent=conv_recall_topic is not None,
             )
             if snippets:
                 memory_budget = max(600, max_chars - sum(len(s) + 4 for s in snippets))
 
-        # Applica un budget di caratteri rigoroso: non carica mai l'intera memoria nel prompt.
+        # Applica un budget di caratteri controllato per mantenere il prompt focalizzato.
         selected: list[MemoryRecord] = []
         used = 0
         for item in candidates:
@@ -1149,10 +1200,252 @@ class SQLiteMemoryManager(MemoryManager):
             recent_conversation_snippets=snippets,
         )
 
+    def _record_extraction_run(
+        self,
+        *,
+        message_id: str,
+        conversation_id: str,
+        status: str,
+        chunks_total: int,
+        chunks_processed: int,
+        candidates_found: int,
+        memories_saved: int,
+        error_message: str | None,
+        started_at: str,
+    ) -> None:
+        try:
+            with self._lock:
+                self._conn.execute(
+                    """
+                    INSERT INTO extraction_runs (
+                        id, message_id, conversation_id, status,
+                        chunks_total, chunks_processed, candidates_found, memories_saved,
+                        error_message, started_at, finished_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        message_id,
+                        conversation_id,
+                        status,
+                        chunks_total,
+                        chunks_processed,
+                        candidates_found,
+                        memories_saved,
+                        error_message,
+                        started_at,
+                        utc_now_iso(),
+                    ),
+                )
+                self._conn.commit()
+        except Exception:
+            logger.warning("Impossibile registrare extraction_run", extra={"event": "extraction_run_log_error"})
+
+    async def record_user_message(
+        self,
+        *,
+        conversation_id: str,
+        message_id: str,
+        content: str,
+        occurred_at: datetime,
+        project_id: str | None = None,
+        input_mode: str = "text",
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        policy = self.get_policy()
+        if not policy.get("save_conversations", True):
+            return
+        try:
+            await asyncio.to_thread(
+                self._conversations.record_user_message,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                content=content,
+                occurred_at=occurred_at,
+                project_id=project_id,
+                input_mode=input_mode,
+                metadata=metadata,
+            )
+        except Exception:
+            logger.warning("Salvataggio immediato messaggio utente non riuscito", extra={"event": "conversation_save_error"})
+
+    async def record_assistant_message(
+        self,
+        *,
+        conversation_id: str,
+        message_id: str,
+        content: str,
+        occurred_at: datetime,
+        project_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        policy = self.get_policy()
+        if not policy.get("save_conversations", True):
+            return
+        try:
+            await asyncio.to_thread(
+                self._conversations.record_assistant_message,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                content=content,
+                occurred_at=occurred_at,
+                project_id=project_id,
+                provider=provider,
+                model=model,
+                metadata=metadata,
+            )
+        except Exception:
+            logger.warning("Salvataggio immediato risposta JARVIS non riuscito", extra={"event": "conversation_save_error"})
+
+    def process_message_extraction_sync(
+        self,
+        *,
+        message_id: str,
+        conversation_id: str,
+        content: str,
+        occurred_at: datetime | None = None,
+        project_id: str | None = None,
+        input_mode: str = "text",
+    ) -> dict[str, object]:
+        """Estrae ricordi dall'INTERO messaggio segmentato e aggiorna lo stato in coda (retry-safe)."""
+        started_at = utc_now_iso()
+        policy = self.get_policy()
+        if not policy.get("auto_learn_enabled", True):
+            self._conversations.update_message_extraction(
+                message_id, status="skipped", attempts_inc=0, error=None, extracted_count=0
+            )
+            return {"status": "skipped", "chunks_total": 0, "candidates_found": 0, "memories_saved": 0}
+
+        categories = policy.get("auto_learn_categories", {})
+        allow_sensitive = bool(policy.get("allow_sensitive_auto_save", False))
+        include_episodic = bool(policy.get("auto_extract_episodic", True))
+        seg_chars = int(policy.get("extraction_segment_chars", 1200))
+
+        segments = segment_text_for_extraction(content, max_segment_chars=seg_chars, overlap_sentences=0)
+        chunks_total = len(segments)
+        chunks_processed = 0
+        candidates_found = 0
+        memories_saved = 0
+        errors: list[str] = []
+
+        pseudo_event = MemoryTurnEvent(
+            conversation_id=conversation_id,
+            user_message_id=message_id,
+            user_content=content,
+            assistant_message_id="",
+            assistant_content="",
+            occurred_at=occurred_at or datetime.now(timezone.utc),
+            project_id=project_id,
+            input_mode="voice" if input_mode == "voice" else "text",  # type: ignore[arg-type]
+        )
+
+        for idx, segment in enumerate(segments):
+            try:
+                # Per messaggi molto lunghi (> 1 segmento) non saltare frasi interrogative interne.
+                candidates = extract_memory_candidates(
+                    segment,
+                    reference_dt=pseudo_event.occurred_at,
+                    project_id=project_id,
+                    include_episodic_fallback=include_episodic,
+                    max_segment_chars=seg_chars,
+                )
+                candidates_found += len(candidates)
+                for cand in candidates:
+                    if isinstance(categories, dict) and not categories.get(cand.kind, True):
+                        continue
+                    if cand.sensitivity == "restricted":
+                        logger.info(
+                            "Ricordo automatico ignorato: contenuto ristretto/sensibile rilevato",
+                            extra={"event": "memory_skipped_restricted"},
+                        )
+                        continue
+                    if cand.sensitivity == "sensitive" and not allow_sensitive:
+                        logger.info(
+                            "Ricordo automatico ignorato per policy dati sensibili",
+                            extra={"event": "memory_skipped_sensitive"},
+                        )
+                        continue
+                    self._ingest_candidate_sync(cand=cand, event=pseudo_event)
+                    memories_saved += 1
+                chunks_processed += 1
+            except Exception as exc:
+                errors.append(f"segmento {idx + 1}: {type(exc).__name__}: {exc}")
+                logger.warning(
+                    "Errore estrazione segmento memoria",
+                    extra={"event": "memory_segment_extract_error", "segment_index": idx},
+                )
+
+        if errors and chunks_processed == 0:
+            status = "failed"
+            err_text = "; ".join(errors)[:500]
+        elif errors:
+            status = "failed"
+            err_text = f"Parziale ({chunks_processed}/{chunks_total}): " + "; ".join(errors)[:420]
+        else:
+            status = "completed"
+            err_text = None
+
+        self._conversations.update_message_extraction(
+            message_id,
+            status=status,
+            attempts_inc=1,
+            error=err_text,
+            extracted_count=memories_saved,
+        )
+        self._record_extraction_run(
+            message_id=message_id,
+            conversation_id=conversation_id,
+            status=status,
+            chunks_total=chunks_total,
+            chunks_processed=chunks_processed,
+            candidates_found=candidates_found,
+            memories_saved=memories_saved,
+            error_message=err_text,
+            started_at=started_at,
+        )
+        return {
+            "status": status,
+            "chunks_total": chunks_total,
+            "chunks_processed": chunks_processed,
+            "candidates_found": candidates_found,
+            "memories_saved": memories_saved,
+            "error": err_text,
+        }
+
+    def retry_pending_extractions(self, *, limit: int = 25, max_attempts: int = 5) -> dict[str, int]:
+        """Ritenta l'estrazione per i messaggi archiviati rimasti pending o failed."""
+        pending = self._conversations.list_pending_extractions(limit=limit, max_attempts=max_attempts)
+        retried = 0
+        completed = 0
+        failed = 0
+        saved_memories = 0
+        for msg in pending:
+            retried += 1
+            res = self.process_message_extraction_sync(
+                message_id=msg.id,
+                conversation_id=msg.conversation_id,
+                content=msg.content,
+                occurred_at=_parse_dt(msg.created_at),
+                input_mode=msg.input_mode,
+            )
+            if res.get("status") == "completed":
+                completed += 1
+            elif res.get("status") == "failed":
+                failed += 1
+            saved_memories += int(res.get("memories_saved") or 0)
+        return {
+            "retried": retried,
+            "completed": completed,
+            "failed": failed,
+            "memories_saved": saved_memories,
+        }
+
     async def record_turn(self, event: MemoryTurnEvent) -> None:
         policy = self.get_policy()
 
-        # 1. Salvataggio nel database separato della cronologia conversazionale.
+        # 1. Salvataggio garantito nel database separato della cronologia conversazionale (idempotente).
         if policy.get("save_conversations", True):
             try:
                 await asyncio.to_thread(
@@ -1166,46 +1459,34 @@ class SQLiteMemoryManager(MemoryManager):
                     project_id=event.project_id,
                     provider=event.provider,
                     model=event.model,
+                    input_mode=event.input_mode,
                 )
             except Exception:
                 logger.warning("Salvataggio conversazione non riuscito", extra={"event": "conversation_save_error"})
 
-        # 2. Apprendimento automatico conservativo dei ricordi personali/progetto.
-        if not policy.get("auto_learn_enabled", True):
-            return
-
-        categories = policy.get("auto_learn_categories", {})
-        allow_sensitive = bool(policy.get("allow_sensitive_auto_save", False))
-
+        # 2. Estrazione automatica completa e segmentata (se fallisce, il messaggio resta salvato con stato failed).
         try:
-            candidates = extract_memory_candidates(
-                event.user_content,
-                reference_dt=event.occurred_at,
+            await asyncio.to_thread(
+                self.process_message_extraction_sync,
+                message_id=event.user_message_id,
+                conversation_id=event.conversation_id,
+                content=event.user_content,
+                occurred_at=event.occurred_at,
                 project_id=event.project_id,
+                input_mode=event.input_mode,
             )
-            for cand in candidates:
-                if isinstance(categories, dict) and not categories.get(cand.kind, True):
-                    continue
-                if cand.sensitivity == "restricted":
-                    logger.info(
-                        "Ricordo automatico ignorato: contenuto ristretto/sensibile rilevato",
-                        extra={"event": "memory_skipped_restricted"},
-                    )
-                    continue
-                if cand.sensitivity == "sensitive" and not allow_sensitive:
-                    logger.info(
-                        "Ricordo automatico ignorato per policy dati sensibili",
-                        extra={"event": "memory_skipped_sensitive"},
-                    )
-                    continue
-
-                await asyncio.to_thread(
-                    self._ingest_candidate_sync,
-                    cand=cand,
-                    event=event,
-                )
-        except Exception:
+        except Exception as exc:
             logger.warning("Estrazione automatica memoria non riuscita", extra={"event": "memory_extract_error"})
+            try:
+                self._conversations.update_message_extraction(
+                    event.user_message_id,
+                    status="failed",
+                    attempts_inc=1,
+                    error=f"{type(exc).__name__}: {exc}"[:500],
+                    extracted_count=0,
+                )
+            except Exception:
+                pass
 
     def _ingest_candidate_sync(self, *, cand, event: MemoryTurnEvent) -> None:
         with self._lock:
@@ -1422,7 +1703,7 @@ class SQLiteMemoryManager(MemoryManager):
                 elif r["status"] == "superseded":
                     total_superseded += cnt
 
-        convs = self._conversations.list_conversations(limit=200)
+        convs = self._conversations.list_conversations(limit=2000)
         return {
             "data_dir": str(self._data_dir),
             "memory_db_path": str(self._db_path),
@@ -1438,6 +1719,7 @@ class SQLiteMemoryManager(MemoryManager):
             "embedding": self._embedder.active_provider_info(),
             "integrity": self.check_integrity(),
             "backup_count": len(self.list_backups()),
+            "extraction_stats": self._conversations.get_extraction_stats(),
         }
 
     def export_data(self, *, include_conversations: bool = True) -> dict[str, object]:
@@ -1502,7 +1784,7 @@ class SQLiteMemoryManager(MemoryManager):
                         mem_id,
                         kind,
                         title[:200],
-                        content[:10000],
+                        content,
                         str(item.get("normalized_key") or normalize_key(kind, title)),
                         str(item.get("source") or "Importazione"),
                         str(item.get("epistemic_status") or "stated_fact"),

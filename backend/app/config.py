@@ -57,9 +57,12 @@ class Settings(BaseSettings):
     ollama_chat_timeout_seconds: float = Field(default=120.0, gt=1.0, le=600.0)
     allow_model_override: bool = False
 
-    max_history_messages: int = Field(default=30, ge=0, le=100)
-    max_message_chars: int = Field(default=10_000, ge=100, le=50_000)
-    max_total_context_chars: int = Field(default=40_000, ge=1_000, le=200_000)
+    max_history_messages: int = Field(default=0, ge=0, le=5000)
+    max_message_chars: int = Field(default=0, ge=0, le=5_000_000)
+    max_total_context_chars: int = Field(default=0, ge=0, le=10_000_000)
+    # Budget predefinito della finestra attiva inviata al modello locale (quando num_ctx non è specificato).
+    # Il messaggio completo viene comunque archiviato integralmente su disco.
+    model_context_window_chars: int = Field(default=24_000, ge=2_000, le=512_000)
 
     # Infrastruttura vocale (V2): disattivata per impostazione predefinita.
     # Dispositivo predefinito CPU per non contendere VRAM a qwen3.5:27b su RTX 4090.
@@ -80,6 +83,9 @@ class Settings(BaseSettings):
     voice_stt_compute_type: Literal["int8", "int8_float16", "float16", "float32"] = "int8"
     voice_stt_cpu_threads: int = Field(default=0, ge=0, le=64)
     voice_tts_voice: str = Field(default="it_IT-paola-medium", min_length=1, max_length=120)
+    voice_tts_speed: float = Field(default=1.0, ge=0.6, le=1.6)
+    voice_tts_volume: float = Field(default=1.0, ge=0.0, le=1.0)
+    voice_microphone_device_id: str = Field(default="", max_length=256)
     voice_tts_models_dir: str | None = None
     voice_stt_models_dir: str | None = None
     voice_vad_model_path: str | None = None
@@ -236,6 +242,10 @@ class Settings(BaseSettings):
     def resolve_router_config_path(self) -> Path | None:
         data_dir = self.resolve_data_dir()
         return data_dir / "settings" / "router.json" if data_dir is not None else None
+
+    def resolve_app_settings_path(self) -> Path | None:
+        data_dir = self.resolve_data_dir()
+        return data_dir / "settings" / "app_settings.json" if data_dir is not None else None
 
 
 @lru_cache(maxsize=1)

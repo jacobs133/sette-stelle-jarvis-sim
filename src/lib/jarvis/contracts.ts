@@ -48,6 +48,24 @@ export interface Settings {
   logging: boolean;
   confirmations: boolean;
   startup: boolean;
+  voiceLanguage: string;
+  voiceMode: "push_to_talk" | "continuous";
+  ttsVoice: string;
+  ttsSpeed: number;
+  ttsVolume: number;
+  microphoneDeviceId: string;
+  voiceMaxAudioSeconds: number;
+  vadThreshold: number;
+  chatShowMemoryHint: boolean;
+  chatHistoryWindow: number;
+}
+export interface SettingsSnapshot {
+  values: Partial<Settings>;
+  persisted: boolean;
+  settingsPath: string | null;
+  storageDir: string | null;
+  lastError: string | null;
+  corruptBackupPath: string | null;
 }
 export type SystemReadiness =
   "backend_unreachable" | "backend_ready" | "ollama_unreachable" | "model_missing" | "model_ready";
@@ -58,6 +76,7 @@ export interface ChatHistoryMessage {
 }
 export type RouterMode = "auto" | "speed" | "quality" | "manual";
 export type InputMode = "text" | "voice";
+export type ContextMode = "full" | "windowed" | "chunked";
 export interface ChatStreamMeta {
   model: string;
   provider?: string | undefined;
@@ -68,12 +87,18 @@ export interface ChatStreamMeta {
   fallbackUsed?: boolean | undefined;
   selectionTimeMs?: number | undefined;
   memoryCount?: number | undefined;
+  contextMode?: ContextMode | undefined;
+  chunksTotal?: number | undefined;
+  chunksSent?: number | undefined;
+  messageSaved?: boolean | undefined;
 }
 export interface StreamOptions {
   conversationId?: string | undefined;
   history?: ChatHistoryMessage[] | undefined;
   model?: string | undefined;
   inputMode?: InputMode | undefined;
+  temperature?: number | undefined;
+  numCtx?: number | undefined;
   onMeta?: ((meta: ChatStreamMeta) => void) | undefined;
 }
 export interface HealthStatus {

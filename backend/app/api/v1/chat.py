@@ -81,6 +81,10 @@ async def post_chat_stream(payload: ChatRequest, request: Request) -> StreamingR
         "X-Jarvis-Model": chat_stream.model,
         "X-Jarvis-Streamed": "true",
         "X-Jarvis-Memory-Count": str(max(0, chat_stream.memory_count)),
+        "X-Jarvis-Context-Mode": chat_stream.context_mode,
+        "X-Jarvis-Chunks-Total": str(max(1, chat_stream.chunks_total)),
+        "X-Jarvis-Chunks-Sent": str(max(1, chat_stream.chunks_sent)),
+        "X-Jarvis-Message-Saved": "true" if chat_stream.message_saved else "false",
         "X-Accel-Buffering": "no",
         "Cache-Control": "no-store",
     }

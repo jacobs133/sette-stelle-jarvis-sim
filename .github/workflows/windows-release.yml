@@ -275,7 +275,7 @@ jobs:
         with:
           tagName: ${{ needs.resolve-release.outputs.release_tag }}
           releaseName: "JARVIS Desktop ${{ needs.resolve-release.outputs.release_tag }}"
-          releaseBody: "Aggiornamento desktop Windows NSIS (.exe) firmato di JARVIS con fix riconoscimento vocale (Silero VAD v5 + fallback Push-to-Talk), diagnostica chiara auto-updater, memoria personale persistente (V4) e voce locale (V3)."
+          releaseBody: "JARVIS Desktop Windows v0.3.5: archivio conversazioni completo (schema v2) con salvataggio immediato pre-LLM e recupero parziale, estrazione automatica segmentata con coda retry, rimozione limiti arbitrari sui messaggi (elaborazione a segmenti trasparente per la finestra del modello), persistenza centralizzata impostazioni in %LOCALAPPDATA%\\JARVIS\\settings\\app_settings.json, controlli voce estesi (voce, velocità, volume, lingua, VAD, durata max, microfono), Intelligent Model Router, Memoria V4 e Voce locale V3."
           releaseCommitish: ${{ github.sha }}
           releaseDraft: false
           prerelease: false

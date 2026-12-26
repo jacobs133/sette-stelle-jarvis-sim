@@ -184,19 +184,26 @@ export class VoiceRecorder {
     onLevel?: (level: number) => void,
     onMaxDuration?: () => void,
     maxSeconds = MAX_RECORDING_SECONDS,
+    deviceId?: string,
   ): Promise<void> {
     if (this.active) return;
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
       throw new Error("Microfono non disponibile o accesso bloccato dal sistema.");
     }
 
+    const audioConstraints: MediaTrackConstraints = {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    const cleanedDeviceId = deviceId?.trim();
+    if (cleanedDeviceId) {
+      audioConstraints.deviceId = { ideal: cleanedDeviceId };
+    }
+
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
+      audio: audioConstraints,
     });
 
     const AudioCtx = window.AudioContext;
@@ -311,6 +318,8 @@ export class VoiceRecorder {
  */
 export class ProgressiveAudioPlayer {
   private context: AudioContext | null = null;
+  private gainNode: GainNode | null = null;
+  private volume = 1.0;
   private sources = new Set<AudioBufferSourceNode>();
   private nextStartTime = 0;
   private epoch = 0;
@@ -328,9 +337,24 @@ export class ProgressiveAudioPlayer {
     return this.sources.size > 0;
   }
 
+  setVolume(value: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 1));
+    this.volume = clamped;
+    if (this.gainNode) {
+      this.gainNode.gain.value = clamped;
+    }
+  }
+
   private ensureContext(): AudioContext {
     if (!this.context || this.context.state === "closed") {
       this.context = new window.AudioContext();
+      this.gainNode = this.context.createGain();
+      this.gainNode.gain.value = this.volume;
+      this.gainNode.connect(this.context.destination);
+    } else if (!this.gainNode) {
+      this.gainNode = this.context.createGain();
+      this.gainNode.gain.value = this.volume;
+      this.gainNode.connect(this.context.destination);
     }
     if (this.context.state === "suspended") {
       void this.context.resume();
@@ -348,7 +372,7 @@ export class ProgressiveAudioPlayer {
 
     const source = ctx.createBufferSource();
     source.buffer = decoded;
-    source.connect(ctx.destination);
+    source.connect(this.gainNode ?? ctx.destination);
 
     const startAt = Math.max(ctx.currentTime + 0.02, this.nextStartTime);
     this.nextStartTime = startAt + decoded.duration;
@@ -397,6 +421,7 @@ export class ProgressiveAudioPlayer {
     if (this.context) {
       const ctx = this.context;
       this.context = null;
+      this.gainNode = null;
       try {
         await ctx.close();
       } catch {

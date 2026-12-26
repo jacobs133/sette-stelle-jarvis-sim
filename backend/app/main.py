@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -27,6 +28,7 @@ from app.routing.discovery import OllamaModelDiscovery
 from app.routing.hardware import LocalHardwareMonitor
 from app.routing.service import ModelRouterService, load_persisted_router_config
 from app.services.chat import ChatService
+from app.settings_store import AppSettingsStore
 from app.voice.registry import VoiceRegistry, build_default_voice_registry
 from app.voice.service import VoiceService, apply_persisted_voice_config
 
@@ -100,12 +102,27 @@ def create_app(
         settings=active_settings,
         registry=active_voice_registry,
     )
+    app_settings_store = AppSettingsStore(active_settings.resolve_app_settings_path())
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        retry_task: asyncio.Task[object] | None = None
+        if isinstance(active_memory, SQLiteMemoryManager):
+            async def _startup_retry() -> None:
+                try:
+                    await asyncio.to_thread(active_memory.retry_pending_extractions, limit=50)
+                except Exception:
+                    logger.warning(
+                        "Retry automatico delle estrazioni pendenti non riuscito",
+                        extra={"event": "memory_startup_retry_error"},
+                    )
+
+            retry_task = asyncio.create_task(_startup_retry())
         try:
             yield
         finally:
+            if retry_task is not None and not retry_task.done():
+                retry_task.cancel()
             await active_voice_service.aclose()
             if isinstance(active_memory, SQLiteMemoryManager):
                 active_memory.close()
@@ -118,6 +135,7 @@ def create_app(
     )
 
     app.state.settings = active_settings
+    app.state.app_settings_store = app_settings_store
     app.state.provider = active_provider
     app.state.memory_manager = active_memory
     app.state.model_router = active_router
@@ -129,7 +147,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=active_settings.cors_origin_list,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "Accept", "X-Request-Id", "X-Jarvis-Turn-Id"],
         expose_headers=[
             "X-Request-Id",
@@ -139,6 +157,10 @@ def create_app(
             "X-Jarvis-Model",
             "X-Jarvis-Streamed",
             "X-Jarvis-Memory-Count",
+            "X-Jarvis-Context-Mode",
+            "X-Jarvis-Chunks-Total",
+            "X-Jarvis-Chunks-Sent",
+            "X-Jarvis-Message-Saved",
             "X-Jarvis-Voice",
             "X-Jarvis-Turn-Id",
             "X-Jarvis-Router-Mode",

@@ -97,6 +97,7 @@ class SpeechSynthesisRequest:
     text: str
     language: str | None = None
     voice: str | None = None
+    speed: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)

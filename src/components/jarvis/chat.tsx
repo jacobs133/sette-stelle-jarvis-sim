@@ -48,12 +48,14 @@ export function ChatPage() {
     getConversationContext: () => {
       const current = conversationRef.current;
       if (!current) return null;
+      const allMessages = current.messages.filter((m) => m.content.trim().length > 0);
+      const selected =
+        settings.chatHistoryWindow > 0
+          ? allMessages.slice(-settings.chatHistoryWindow)
+          : allMessages;
       return {
         conversationId: current.id,
-        history: current.messages
-          .filter((m) => m.content.trim().length > 0)
-          .slice(-30)
-          .map((m) => ({ role: m.role, content: m.content })),
+        history: selected.map((m) => ({ role: m.role, content: m.content })),
       };
     },
     onUserTranscript: (conversationId, text) => {
@@ -134,10 +136,10 @@ export function ChatPage() {
     }
     const content = text.trim();
     const id = conversation.id;
-    const history = conversation.messages
-      .filter((m) => m.content.trim().length > 0)
-      .slice(-30)
-      .map((m) => ({ role: m.role, content: m.content }));
+    const nonEmpty = conversation.messages.filter((m) => m.content.trim().length > 0);
+    const selectedHistory =
+      settings.chatHistoryWindow > 0 ? nonEmpty.slice(-settings.chatHistoryWindow) : nonEmpty;
+    const history = selectedHistory.map((m) => ({ role: m.role, content: m.content }));
     const abort = new AbortController();
     controller.current = abort;
     setBusy(true);
@@ -168,6 +170,8 @@ export function ChatPage() {
         conversationId: id,
         history,
         inputMode: "text",
+        temperature: settings.temperature,
+        numCtx: settings.context,
         onMeta: (modelMeta) => {
           reply.modelMeta = modelMeta;
           update(id, { ...reply });
@@ -320,8 +324,11 @@ export function ChatPage() {
                           m.modelMeta.taskLabel ? `Task: ${m.modelMeta.taskLabel}` : null,
                           m.modelMeta.reason ?? null,
                           m.modelMeta.fallbackUsed ? "Fallback automatico attivato" : null,
-                          (m.modelMeta.memoryCount ?? 0) > 0
+                          settings.chatShowMemoryHint && (m.modelMeta.memoryCount ?? 0) > 0
                             ? "Memoria personale locale applicata"
+                            : null,
+                          m.modelMeta.contextMode === "chunked"
+                            ? `Messaggio archiviato integralmente, elaborato a segmenti (${m.modelMeta.chunksSent ?? "?"}/${m.modelMeta.chunksTotal ?? "?"} inviati al modello).`
                             : null,
                         ]
                           .filter(Boolean)
@@ -330,12 +337,15 @@ export function ChatPage() {
                         {m.modelMeta.model}
                         {m.modelMeta.routerMode ? ` · ${m.modelMeta.routerMode.toUpperCase()}` : ""}
                         {m.modelMeta.fallbackUsed ? " · fallback" : ""}
-                        {(m.modelMeta.memoryCount ?? 0) > 0
+                        {settings.chatShowMemoryHint && (m.modelMeta.memoryCount ?? 0) > 0
                           ? ` · ${
                               m.modelMeta.memoryCount === 1
                                 ? "1 ricordo"
                                 : `${m.modelMeta.memoryCount} ricordi`
                             }`
+                          : ""}
+                        {m.modelMeta.contextMode === "chunked"
+                          ? ` · archiviato integralmente, elaborato a segmenti (${m.modelMeta.chunksSent ?? "?"}/${m.modelMeta.chunksTotal ?? "?"})`
                           : ""}
                       </span>
                     )}
@@ -380,7 +390,6 @@ export function ChatPage() {
               aria-label="Messaggio a JARVIS"
               placeholder="Scrivi un messaggio a JARVIS…"
               value={input}
-              maxLength={10000}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -389,6 +398,12 @@ export function ChatPage() {
                 }
               }}
             />
+            {input.length > 5000 && (
+              <p className="muted text-[11px]" role="status">
+                {input.length.toLocaleString("it-IT")} caratteri — verrà archiviato integralmente
+                (eventuale elaborazione a segmenti per la finestra del modello).
+              </p>
+            )}
             <div className="composer-actions">
               <div className="flex items-center gap-2">
                 <button

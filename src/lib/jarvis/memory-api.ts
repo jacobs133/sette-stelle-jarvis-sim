@@ -60,6 +60,8 @@ export interface MemoryLinkDto {
 export interface MemoryPolicyDto {
   auto_learn_enabled: boolean;
   auto_learn_categories: Record<V4MemoryKind, boolean>;
+  auto_extract_episodic?: boolean | undefined;
+  extraction_segment_chars?: number | undefined;
   allow_sensitive_auto_save: boolean;
   allow_sensitive_in_prompt: boolean;
   save_conversations: boolean;
@@ -74,6 +76,15 @@ export interface MemoryIntegrityDto {
   ok: boolean;
   schema_version: number;
   fts5_enabled: boolean;
+}
+
+export interface ExtractionStatsDto {
+  total?: number;
+  completed?: number;
+  pending?: number;
+  failed?: number;
+  skipped?: number;
+  [key: string]: unknown;
 }
 
 export interface MemoryStatsDto {
@@ -91,6 +102,7 @@ export interface MemoryStatsDto {
   embedding: { model: string; neural: boolean; mode: string };
   integrity: MemoryIntegrityDto;
   backup_count: number;
+  extraction_stats?: ExtractionStatsDto | undefined;
 }
 
 export interface MemoryBackupItemDto {
@@ -118,6 +130,13 @@ export interface StoredMessageDto {
   provider: string | null;
   model: string | null;
   created_at: string;
+  input_mode?: "text" | "voice" | string | undefined;
+  seq?: number | undefined;
+  extraction_status?: string | undefined;
+  extraction_attempts?: number | undefined;
+  extraction_error?: string | null | undefined;
+  extracted_count?: number | undefined;
+  extracted_at?: string | null | undefined;
 }
 
 export interface MemoryCreateDto {
@@ -379,4 +398,24 @@ export function deleteStoredConversation(
     `/conversations/${encodeURIComponent(conversationId)}`,
     { method: "DELETE" },
   );
+}
+
+export function getExtractionStatus(endpoint: string): Promise<ExtractionStatsDto> {
+  return requestJson<ExtractionStatsDto>(endpoint, "/extractions/status");
+}
+
+export function retryExtractions(
+  endpoint: string,
+  limit = 50,
+): Promise<{
+  retried: number;
+  completed: number;
+  failed: number;
+  memories_saved: number;
+  [key: string]: unknown;
+}> {
+  return requestJson(endpoint, `/extractions/retry?limit=${encodeURIComponent(String(limit))}`, {
+    method: "POST",
+    signal: AbortSignal.timeout(30000),
+  });
 }

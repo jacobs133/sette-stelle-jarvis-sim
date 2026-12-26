@@ -66,6 +66,7 @@ async def synthesize_speech(request: Request, payload: VoiceSpeakRequest) -> Res
         text=payload.text,
         voice=payload.voice,
         language=payload.language,
+        speed=payload.speed,
         turn_id=resolved_turn,
     )
     headers: dict[str, str] = {"Cache-Control": "no-store"}

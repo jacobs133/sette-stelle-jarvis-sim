@@ -150,6 +150,13 @@ class OllamaProvider(ModelProvider):
             "stream": stream,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
         }
+        options: dict[str, object] = {}
+        if request.temperature is not None:
+            options["temperature"] = max(0.0, min(2.0, float(request.temperature)))
+        if request.num_ctx is not None:
+            options["num_ctx"] = max(256, min(262_144, int(request.num_ctx)))
+        if options:
+            payload["options"] = options
         return model_name, payload
 
     async def list_models(self) -> list[str]:
