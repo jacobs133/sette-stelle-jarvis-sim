@@ -2,12 +2,14 @@ name: JARVIS Windows Installer
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Crea una bozza di GitHub Release (solo se eseguito su un tag)"
+        description: "Pubblica comunque la GitHub Release per la versione in package.json"
         required: false
         default: false
         type: boolean
@@ -15,8 +17,66 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: jarvis-windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  resolve-release:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      publish_release: ${{ steps.check.outputs.publish_release }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Determine whether to build and publish a release
+        id: check
+        shell: bash
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "publish_release=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "Trigger da tag ${GITHUB_REF_NAME}: build e pubblicazione release firmata."
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            if [[ "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
+              echo "publish_release=true" >> "$GITHUB_OUTPUT"
+              echo "Run manuale con pubblicazione release ${TAG}."
+            else
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
+              echo "Run manuale senza pubblicazione release (solo artefatto)."
+            fi
+          else
+            # Push su main: pubblica automaticamente se la versione in package.json non ha ancora un tag v*.
+            EXISTING="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+            if [[ -z "${EXISTING}" ]]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "publish_release=true" >> "$GITHUB_OUTPUT"
+              echo "Nuova versione rilevata (${TAG} assente su GitHub): avvio release automatica firmata."
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
+              echo "Tag ${TAG} già pubblicato su GitHub: salto build automatica (aggiorna versione per rilasciare)."
+            fi
+          fi
+
   build-windows:
+    needs: resolve-release
+    if: needs.resolve-release.outputs.should_build == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
 
@@ -56,7 +116,7 @@ jobs:
         env:
           TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY || secrets.TAURI_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          REQUIRE_UPDATER_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          REQUIRE_UPDATER_SIGNING: ${{ needs.resolve-release.outputs.publish_release == 'true' && 'true' || 'false' }}
         run: node scripts/configure-updater.mjs
 
       - name: Verify Tauri signing key & password (fail-fast)
@@ -65,13 +125,13 @@ jobs:
           TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY || secrets.TAURI_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          REQUIRE_UPDATER_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          REQUIRE_UPDATER_SIGNING: ${{ needs.resolve-release.outputs.publish_release == 'true' && 'true' || 'false' }}
         run: |
           $requireSigning = ($env:REQUIRE_UPDATER_SIGNING -eq "true")
           $keyRaw = [string]$env:TAURI_SIGNING_PRIVATE_KEY
           if (-not $keyRaw.Trim()) {
             if ($requireSigning) {
-              throw "TAURI_SIGNING_PRIVATE_KEY mancante per la release tag v*."
+              throw "TAURI_SIGNING_PRIVATE_KEY mancante per la release firmata."
             }
             Write-Host "Build manuale senza chiave di firma: preflight saltato."
             exit 0
@@ -100,7 +160,7 @@ jobs:
               Write-Host "=== DIAGNOSTICA FIRMA (senza segreti) ==="
               Write-Host "Password secret configurata: $pwSet"
               Write-Host "Password con spazi o newline iniziali/finali: $pwHasEdgeSpace"
-              throw "Preflight firma fallito: TAURI_SIGNING_PRIVATE_KEY_PASSWORD non corrisponde a TAURI_SIGNING_PRIVATE_KEY. Verifica il secret su GitHub (oppure rigenera una coppia con password solo alfanumerica senza spazi/caratteri speciali)."
+              throw "Preflight firma fallito: TAURI_SIGNING_PRIVATE_KEY_PASSWORD non corrisponde a TAURI_SIGNING_PRIVATE_KEY."
             }
 
             # Verifica che la firma prodotta dalla chiave privata corrisponda al Key ID di TAURI_UPDATER_PUBLIC_KEY.
@@ -205,24 +265,25 @@ jobs:
             }
           }
 
-      - name: Build NSIS installer and publish signed GitHub Release (on tags)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build NSIS installer and publish signed GitHub Release
+        if: needs.resolve-release.outputs.publish_release == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "JARVIS Desktop ${{ github.ref_name }}"
-          releaseBody: "Aggiornamento desktop Windows NSIS (.exe) firmato di JARVIS con supporto memoria personale persistente (V4), voce locale (V3) e auto-updater Tauri 2."
+          tagName: ${{ needs.resolve-release.outputs.release_tag }}
+          releaseName: "JARVIS Desktop ${{ needs.resolve-release.outputs.release_tag }}"
+          releaseBody: "Aggiornamento desktop Windows NSIS (.exe) firmato di JARVIS con fix riconoscimento vocale (Silero VAD v5 + fallback Push-to-Talk), diagnostica chiara auto-updater, memoria personale persistente (V4) e voce locale (V3)."
+          releaseCommitish: ${{ github.sha }}
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
           args: --bundles nsis
 
-      - name: Verify signed updater artifacts (on tags)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Verify signed updater artifacts
+        if: needs.resolve-release.outputs.publish_release == 'true'
         shell: pwsh
         run: |
           $dir = Join-Path $PWD "src-tauri\target\release\bundle\nsis"
@@ -232,8 +293,8 @@ jobs:
           if ($sigs.Count -eq 0) { throw "Firma updater (.sig) non generata in $dir" }
           Write-Host "Artefatti firmati verificati: $($exes.Name -join ', ') | $($sigs.Name -join ', ')"
 
-      - name: Build NSIS installer (manual run)
-        if: "!startsWith(github.ref, 'refs/tags/v')"
+      - name: Build NSIS installer (manual artifact only)
+        if: needs.resolve-release.outputs.publish_release != 'true'
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
