@@ -111,28 +111,28 @@ jobs:
               } catch [System.FormatException] {
                 throw "ERRORE: TAURI_UPDATER_PUBLIC_KEY non è una chiave pubblica base64 valida (copia l'intero contenuto di jarvis.key.pub)."
               }
-              $pubLines = $pubText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 }
+              $pubLines = @($pubText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
               $sigText = (Get-Content -Path $sig -Raw).Trim()
-              $sigLines = $sigText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 }
+              $sigLines = @($sigText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
               if ($sigLines.Count -eq 1) {
                 try {
-                  $sigDecoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($sigLines[0].Trim()))
-                  $sigLines = $sigDecoded -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 }
+                  $sigDecoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(([string]$sigLines[0]).Trim()))
+                  $sigLines = @($sigDecoded -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
                 } catch [System.FormatException] {
                   $sigLines = @()
                 }
               }
               if ($pubLines.Count -ge 2 -and $sigLines.Count -ge 2) {
                 try {
-                  $pubBytes = [System.Convert]::FromBase64String($pubLines[1].Trim())
-                  $sigBytes = [System.Convert]::FromBase64String($sigLines[1].Trim())
+                  $pubBytes = [System.Convert]::FromBase64String(([string]$pubLines[1]).Trim())
+                  $sigBytes = [System.Convert]::FromBase64String(([string]$sigLines[1]).Trim())
                 } catch [System.FormatException] {
                   $pubBytes = @()
                   $sigBytes = @()
                 }
                 if ($pubBytes.Length -ge 10 -and $sigBytes.Length -ge 10) {
-                  $pubId = [BitConverter]::ToString($pubBytes[2..9])
-                  $sigId = [BitConverter]::ToString($sigBytes[2..9])
+                  $pubId = ($pubBytes[2..9] | ForEach-Object { $_.ToString("X2") }) -join ""
+                  $sigId = ($sigBytes[2..9] | ForEach-Object { $_.ToString("X2") }) -join ""
                   if ($pubId -ne $sigId) {
                     throw "ERRORE: TAURI_UPDATER_PUBLIC_KEY (Key ID $pubId) NON appartiene alla stessa coppia di TAURI_SIGNING_PRIVATE_KEY (Key ID $sigId)."
                   }
@@ -226,10 +226,10 @@ jobs:
         shell: pwsh
         run: |
           $dir = Join-Path $PWD "src-tauri\target\release\bundle\nsis"
-          $exes = Get-ChildItem -Path $dir -Filter "*.exe" -ErrorAction SilentlyContinue
-          $sigs = Get-ChildItem -Path $dir -Filter "*.sig" -ErrorAction SilentlyContinue
-          if (-not $exes -or $exes.Count -eq 0) { throw "Installer NSIS (.exe) non trovato in $dir" }
-          if (-not $sigs -or $sigs.Count -eq 0) { throw "Firma updater (.sig) non generata in $dir" }
+          $exes = @(Get-ChildItem -Path $dir -Filter "*.exe" -ErrorAction SilentlyContinue)
+          $sigs = @(Get-ChildItem -Path $dir -Filter "*.sig" -ErrorAction SilentlyContinue)
+          if ($exes.Count -eq 0) { throw "Installer NSIS (.exe) non trovato in $dir" }
+          if ($sigs.Count -eq 0) { throw "Firma updater (.sig) non generata in $dir" }
           Write-Host "Artefatti firmati verificati: $($exes.Name -join ', ') | $($sigs.Name -join ', ')"
 
       - name: Build NSIS installer (manual run)
