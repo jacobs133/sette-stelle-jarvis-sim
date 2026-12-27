@@ -7,16 +7,21 @@ import type {
   Settings,
 } from "@/lib/jarvis/contracts";
 import {
+  advanceVoiceSessionTurn,
+  detectWakeWordChunk,
   fetchVoiceHealth,
+  fetchWakeWordStatus,
   sendVoiceInterrupt,
   synthesizeVoiceWav,
   transcribeVoicePcm,
   type VoiceHealthDto,
+  type WakeWordStatusDto,
 } from "@/lib/jarvis/voice-api";
 import {
   ProgressiveAudioPlayer,
   SentenceStreamSplitter,
   VoiceRecorder,
+  WakeWordListener,
 } from "@/lib/jarvis/voice-audio";
 
 export type VoiceUiState =
@@ -48,6 +53,10 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
   const [micLevel, setMicLevel] = useState(0);
   const [voiceError, setVoiceError] = useState("");
   const [voiceHealth, setVoiceHealth] = useState<VoiceHealthDto | null>(null);
+  const [wakeWordStatus, setWakeWordStatus] = useState<WakeWordStatusDto | null>(null);
+  const [wakeListeningActive, setWakeListeningActive] = useState(false);
+  const [followUpActive, setFollowUpActive] = useState(false);
+  const [killSwitchPaused, setKillSwitchPaused] = useState(false);
 
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
@@ -67,13 +76,31 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
   const llmAbortRef = useRef<AbortController | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const recorderRef = useRef<VoiceRecorder | null>(null);
+  const wakeListenerRef = useRef<WakeWordListener | null>(null);
+  const wakeDetectInFlightRef = useRef(false);
+  const wakeAbortRef = useRef<AbortController | null>(null);
   const playerRef = useRef<ProgressiveAudioPlayer | null>(null);
   const ttsQueueRef = useRef<string[]>([]);
   const ttsDrainingRef = useRef(false);
   const llmDoneRef = useRef(true);
+  const autoReopenAfterTurnRef = useRef(false);
+  const onTurnCompletedRef = useRef<() => void>(() => {});
+
+  const stopWakeWordListener = useCallback(async () => {
+    wakeAbortRef.current?.abort();
+    wakeAbortRef.current = null;
+    wakeDetectInFlightRef.current = false;
+    if (wakeListenerRef.current?.isListening) {
+      await wakeListenerRef.current.stop();
+    }
+    setWakeListeningActive(false);
+  }, []);
 
   if (!recorderRef.current && typeof window !== "undefined") {
     recorderRef.current = new VoiceRecorder();
+  }
+  if (!wakeListenerRef.current && typeof window !== "undefined") {
+    wakeListenerRef.current = new WakeWordListener();
   }
   if (!playerRef.current && typeof window !== "undefined") {
     playerRef.current = new ProgressiveAudioPlayer((playing) => {
@@ -90,6 +117,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
       ) {
         setStatus("idle");
         callbacksRef.current.onCoreState("inattivo");
+        onTurnCompletedRef.current();
       }
     });
   }
@@ -98,25 +126,51 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     playerRef.current?.setVolume(settings.ttsVolume);
   }, [settings.ttsVolume]);
 
+  const refreshWakeWordStatus = useCallback(async () => {
+    const current = settingsRef.current;
+    if (current.adapter !== "http" || current.offline) {
+      setWakeWordStatus(null);
+      return null;
+    }
+    try {
+      const status = await fetchWakeWordStatus(current.endpoint);
+      setWakeWordStatus(status);
+      return status;
+    } catch {
+      setWakeWordStatus(null);
+      return null;
+    }
+  }, []);
+
   const refreshVoiceHealth = useCallback(async () => {
     const current = settingsRef.current;
     if (current.adapter !== "http" || current.offline) {
       setVoiceHealth(null);
+      setWakeWordStatus(null);
       return null;
     }
     try {
-      const health = await fetchVoiceHealth(current.endpoint);
+      const [health] = await Promise.all([
+        fetchVoiceHealth(current.endpoint),
+        refreshWakeWordStatus(),
+      ]);
       setVoiceHealth(health);
       return health;
     } catch {
       setVoiceHealth(null);
       return null;
     }
-  }, []);
+  }, [refreshWakeWordStatus]);
 
   useEffect(() => {
     void refreshVoiceHealth();
-  }, [settings.adapter, settings.offline, settings.endpoint, refreshVoiceHealth]);
+  }, [
+    settings.adapter,
+    settings.offline,
+    settings.endpoint,
+    settings.voiceMode,
+    refreshVoiceHealth,
+  ]);
 
   /** Annulla immediatamente qualsiasi registrazione, STT, LLM, TTS e coda audio. */
   const cancelActiveOperations = useCallback(
@@ -124,9 +178,11 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
       const previousTurnId = activeTurnIdRef.current;
       epochRef.current += 1;
       activeTurnIdRef.current = null;
+      autoReopenAfterTurnRef.current = false;
       ttsQueueRef.current = [];
       ttsDrainingRef.current = false;
       llmDoneRef.current = true;
+      setFollowUpActive(false);
 
       sttAbortRef.current?.abort();
       sttAbortRef.current = null;
@@ -135,6 +191,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
       ttsAbortRef.current?.abort();
       ttsAbortRef.current = null;
 
+      await stopWakeWordListener();
       playerRef.current?.stopAll();
       if (recorderRef.current?.isRecording) {
         await recorderRef.current.cancel();
@@ -153,7 +210,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
         callbacksRef.current.onCoreState("inattivo");
       }
     },
-    [setStatus],
+    [setStatus, stopWakeWordListener],
   );
 
   const drainTtsQueue = useCallback(
@@ -213,6 +270,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
         ) {
           setStatus("idle");
           callbacksRef.current.onCoreState("inattivo");
+          onTurnCompletedRef.current();
         }
       }
     },
@@ -351,6 +409,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
         ) {
           setStatus("idle");
           callbacksRef.current.onCoreState("inattivo");
+          onTurnCompletedRef.current();
         }
       } catch (error) {
         if (myEpoch !== epochRef.current || llmAbort.signal.aborted) return;
@@ -374,61 +433,236 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     [drainTtsQueue, setStatus],
   );
 
-  const startFreshListening = useCallback(async () => {
+  const startFreshListening = useCallback(
+    async (options?: {
+      autoStopOnSilence?: boolean;
+      maxWaitNoSpeechMs?: number;
+      fromFollowUp?: boolean;
+    }) => {
+      const current = settingsRef.current;
+      if (current.adapter !== "http" || current.offline) {
+        setVoiceError(
+          "Collega il backend locale (modalità HTTP, offline disattivato) per usare la voce.",
+        );
+        setStatus("error");
+        return;
+      }
+
+      const recorder = recorderRef.current;
+      if (!recorder) {
+        setVoiceError("Audio del browser non disponibile.");
+        setStatus("error");
+        return;
+      }
+
+      await stopWakeWordListener();
+
+      const myEpoch = epochRef.current + 1;
+      epochRef.current = myEpoch;
+      const turnId = crypto.randomUUID();
+      activeTurnIdRef.current = turnId;
+      autoReopenAfterTurnRef.current =
+        Boolean(options?.autoStopOnSilence) &&
+        (current.voiceMode === "wake_word" || current.voiceMode === "continuous");
+      setFollowUpActive(Boolean(options?.fromFollowUp));
+      setKillSwitchPaused(false);
+      setVoiceError("");
+      setStatus("listening");
+      callbacksRef.current.onCoreState("ascolto");
+
+      try {
+        const speechThreshold = Math.max(0.03, Math.min(0.25, current.vadThreshold * 0.14));
+        await recorder.start(
+          (level) => {
+            if (epochRef.current === myEpoch) setMicLevel(level);
+          },
+          () => {
+            if (epochRef.current === myEpoch && voiceStateRef.current === "listening") {
+              void finalizeListeningAndRespond(myEpoch, turnId);
+            }
+          },
+          current.voiceMaxAudioSeconds || 30,
+          current.microphoneDeviceId || undefined,
+          options?.autoStopOnSilence
+            ? {
+                silenceMs: 1150,
+                speechThreshold,
+                maxWaitNoSpeechMs: options.maxWaitNoSpeechMs ?? 0,
+                onSilenceEnd: () => {
+                  if (epochRef.current === myEpoch && voiceStateRef.current === "listening") {
+                    void finalizeListeningAndRespond(myEpoch, turnId);
+                  }
+                },
+                onNoSpeechTimeout: () => {
+                  if (epochRef.current === myEpoch && voiceStateRef.current === "listening") {
+                    autoReopenAfterTurnRef.current = false;
+                    setFollowUpActive(false);
+                    setMicLevel(0);
+                    void recorder.cancel().finally(() => {
+                      if (epochRef.current === myEpoch) {
+                        setStatus("idle");
+                        callbacksRef.current.onCoreState("inattivo");
+                        void advanceVoiceSessionTurn(current.endpoint, "idle_tick").catch(() => {});
+                      }
+                    });
+                  }
+                },
+              }
+            : undefined,
+        );
+      } catch (error) {
+        if (epochRef.current !== myEpoch) return;
+        const msg =
+          error instanceof Error && error.message
+            ? error.message
+            : "Accesso al microfono negato o dispositivo non disponibile.";
+        setFollowUpActive(false);
+        setVoiceError(msg);
+        setStatus("error");
+        callbacksRef.current.onCoreState("errore");
+      }
+    },
+    [finalizeListeningAndRespond, setStatus, stopWakeWordListener],
+  );
+
+  onTurnCompletedRef.current = () => {
     const current = settingsRef.current;
-    if (current.adapter !== "http" || current.offline) {
-      setVoiceError(
-        "Collega il backend locale (modalità HTTP, offline disattivato) per usare la voce.",
-      );
-      setStatus("error");
+    if (!autoReopenAfterTurnRef.current) return;
+    if (current.adapter !== "http" || current.offline) return;
+    if (current.voiceMode === "push_to_talk") return;
+
+    void advanceVoiceSessionTurn(current.endpoint, "finish_speaking")
+      .then((session) => {
+        if (voiceStateRef.current !== "idle") return;
+        if (!session.voice_enabled || !session.mic_enabled) {
+          setFollowUpActive(false);
+          return;
+        }
+        if (current.voiceMode === "continuous") {
+          void startFreshListening({ autoStopOnSilence: true, maxWaitNoSpeechMs: 0 });
+        } else if (current.voiceMode === "wake_word" && session.follow_up_remaining_s > 0) {
+          void startFreshListening({
+            autoStopOnSilence: true,
+            fromFollowUp: true,
+            maxWaitNoSpeechMs: Math.max(5000, Math.round(session.follow_up_remaining_s * 1000)),
+          });
+        } else {
+          setFollowUpActive(false);
+        }
+      })
+      .catch(() => {
+        setFollowUpActive(false);
+      });
+  };
+
+  // Loop continuo leggero in memoria per la Wake Word locale «Jarvis» (CPU backend).
+  useEffect(() => {
+    const shouldListen =
+      settings.adapter === "http" &&
+      !settings.offline &&
+      settings.voiceMode === "wake_word" &&
+      voiceHealth?.enabled !== false &&
+      wakeWordStatus?.available === true &&
+      voiceState === "idle" &&
+      !followUpActive &&
+      !killSwitchPaused;
+
+    if (!shouldListen) {
+      void stopWakeWordListener();
       return;
     }
 
-    const recorder = recorderRef.current;
-    if (!recorder) {
-      setVoiceError("Audio del browser non disponibile.");
-      setStatus("error");
-      return;
-    }
+    let cancelled = false;
+    const listener = wakeListenerRef.current;
+    if (!listener) return;
 
-    const myEpoch = epochRef.current + 1;
-    epochRef.current = myEpoch;
-    const turnId = crypto.randomUUID();
-    activeTurnIdRef.current = turnId;
-    setVoiceError("");
-    setStatus("listening");
-    callbacksRef.current.onCoreState("ascolto");
-
-    try {
-      await recorder.start(
-        (level) => {
-          if (epochRef.current === myEpoch) setMicLevel(level);
-        },
-        () => {
-          if (epochRef.current === myEpoch && voiceStateRef.current === "listening") {
-            void finalizeListeningAndRespond(myEpoch, turnId);
+    void listener
+      .start(
+        (pcm, level) => {
+          if (cancelled || wakeDetectInFlightRef.current || voiceStateRef.current !== "idle") {
+            return;
           }
+          // Evita richieste HTTP su silenzio assoluto mantenendo comunque passaggi frequenti.
+          if (level < 0.015) return;
+
+          wakeDetectInFlightRef.current = true;
+          const abort = new AbortController();
+          wakeAbortRef.current = abort;
+          const endpoint = settingsRef.current.endpoint;
+
+          void detectWakeWordChunk(endpoint, pcm, 16000, abort.signal)
+            .then((res) => {
+              if (cancelled || abort.signal.aborted) return;
+              if (res.reason === "kill_switch_active") {
+                setKillSwitchPaused(true);
+                void stopWakeWordListener();
+                return;
+              }
+              if (res.reason === "privacy_or_mic_disabled") {
+                void stopWakeWordListener();
+                return;
+              }
+              if (res.detected) {
+                const followWindowMs = Math.max(
+                  6000,
+                  Math.round((res.session?.follow_up_window_s ?? 18) * 1000),
+                );
+                void startFreshListening({
+                  autoStopOnSilence: true,
+                  fromFollowUp: true,
+                  maxWaitNoSpeechMs: followWindowMs,
+                });
+              }
+            })
+            .catch(() => {
+              /* Non interrompere l'ascolto su timeout sporadico del loopback. */
+            })
+            .finally(() => {
+              if (wakeAbortRef.current === abort) wakeAbortRef.current = null;
+              wakeDetectInFlightRef.current = false;
+            });
         },
-        current.voiceMaxAudioSeconds || 30,
-        current.microphoneDeviceId || undefined,
-      );
-    } catch (error) {
-      if (epochRef.current !== myEpoch) return;
-      const msg =
-        error instanceof Error && error.message
-          ? error.message
-          : "Accesso al microfono negato o dispositivo non disponibile.";
-      setVoiceError(msg);
-      setStatus("error");
-      callbacksRef.current.onCoreState("errore");
-    }
-  }, [finalizeListeningAndRespond, setStatus]);
+        { deviceId: settings.microphoneDeviceId || undefined, chunkMs: 320 },
+      )
+      .then(() => {
+        if (!cancelled) {
+          setWakeListeningActive(true);
+        } else {
+          void listener.stop();
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setWakeListeningActive(false);
+          setVoiceError(
+            error instanceof Error && error.message
+              ? error.message
+              : "Impossibile avviare il microfono per la wake word locale.",
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      void stopWakeWordListener();
+    };
+  }, [
+    followUpActive,
+    killSwitchPaused,
+    settings.adapter,
+    settings.microphoneDeviceId,
+    settings.offline,
+    settings.voiceMode,
+    startFreshListening,
+    stopWakeWordListener,
+    voiceHealth?.enabled,
+    voiceState,
+    wakeWordStatus?.available,
+  ]);
 
   /**
    * Azione principale Push-to-Talk interrompibile:
-   * - Se sta ascoltando → chiude cattura, trascrive, interroga Qwen e riproduce TTS progressivo.
-   * - Se sta elaborando o parlando → interrompe SUBITO tutto e apre una nuova cattura.
-   * - Se inattivo / interrotto / errore → apre una nuova cattura.
+   * SEMPRE disponibile in tutte e 3 le modalità (PTT, Wake Word, Continua).
    */
   const togglePushToTalk = useCallback(async () => {
     const state = voiceStateRef.current;
@@ -440,11 +674,16 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
 
     if (state === "processing" || state === "speaking") {
       await cancelActiveOperations(true, true);
-      await startFreshListening();
+      await startFreshListening({
+        autoStopOnSilence: settingsRef.current.voiceMode === "continuous",
+      });
       return;
     }
 
-    await startFreshListening();
+    setKillSwitchPaused(false);
+    await startFreshListening({
+      autoStopOnSilence: settingsRef.current.voiceMode === "continuous",
+    });
   }, [cancelActiveOperations, finalizeListeningAndRespond, startFreshListening]);
 
   const interrupt = useCallback(async () => {
@@ -464,11 +703,15 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     micLevel,
     voiceError,
     voiceHealth,
+    wakeWordStatus,
+    wakeListeningActive,
+    followUpActive,
     isVoiceActive:
       voiceState === "listening" || voiceState === "processing" || voiceState === "speaking",
     togglePushToTalk,
     interrupt,
     refreshVoiceHealth,
+    refreshWakeWordStatus,
     clearVoiceError: () => setVoiceError(""),
   };
 }

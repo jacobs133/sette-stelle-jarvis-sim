@@ -73,6 +73,7 @@ DEFAULT_SECURITY_SETTINGS: dict[str, Any] = {
     "internet_enabled": False,
     "approval_ttl_seconds": 300,
     "allowed_roots": [],
+    "searxng_url": "",
 }
 
 # Solo chiavi non già presenti nei campi flat top-level (zero duplicazione).
@@ -250,7 +251,7 @@ def _validate_security_section(raw: Any, base: dict[str, Any]) -> dict[str, Any]
         "allowed_roots": list(base.get("allowed_roots", [])) if base else [],
     }
     if base:
-        for k in ("internet_enabled", "approval_ttl_seconds"):
+        for k in ("internet_enabled", "approval_ttl_seconds", "searxng_url"):
             if k in base:
                 out[k] = base[k]
     if not isinstance(raw, dict):
@@ -261,6 +262,10 @@ def _validate_security_section(raw: Any, base: dict[str, Any]) -> dict[str, Any]
         out["approval_ttl_seconds"] = _clamp_int(
             raw["approval_ttl_seconds"], 30, 3600, int(out["approval_ttl_seconds"])
         )
+    if "searxng_url" in raw and isinstance(raw["searxng_url"], str):
+        cleaned_url = raw["searxng_url"].strip()[:400]
+        if "\x00" not in cleaned_url:
+            out["searxng_url"] = cleaned_url
     if "allowed_roots" in raw and isinstance(raw["allowed_roots"], list):
         cleaned: list[str] = []
         seen: set[str] = set()

@@ -235,7 +235,9 @@ export function ChatPage() {
 
   const voiceHint =
     voice.voiceState === "listening"
-      ? "Parla ora · premi di nuovo il microfono per inviare"
+      ? voice.followUpActive
+        ? "Conversazione continua · parla senza ripetere «Jarvis»"
+        : "Parla ora · premi di nuovo il microfono per inviare"
       : voice.voiceState === "speaking"
         ? "Premi il microfono per interrompere subito e fare una nuova domanda"
         : voice.voiceState === "processing"
@@ -243,7 +245,15 @@ export function ChatPage() {
           : voice.voiceState === "interrupted"
             ? "Turno vocale interrotto · premi il microfono per riparlare"
             : settings.adapter === "http" && !settings.offline
-              ? "Push-to-Talk locale · Invio per scrivere, ⇧ Invio per andare a capo"
+              ? settings.voiceMode === "wake_word"
+                ? voice.wakeListeningActive
+                  ? "In attesa della wake word «Jarvis» (CPU locale) · Push-to-Talk sempre pronto"
+                  : voice.wakeWordStatus && !voice.wakeWordStatus.available
+                    ? "Wake Word non ancora pronta (scarica il modello nelle Impostazioni) · Push-to-Talk attivo"
+                    : "Modalità Wake Word «Jarvis» · Push-to-Talk sempre disponibile"
+                : settings.voiceMode === "continuous"
+                  ? "Conversazione continua · premi il microfono per iniziare"
+                  : "Push-to-Talk locale · Invio per scrivere, ⇧ Invio per andare a capo"
               : "Attiva backend locale nelle Impostazioni per il microfono";
 
   const activeError = voice.voiceError || error;

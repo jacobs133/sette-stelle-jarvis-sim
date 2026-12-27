@@ -50,6 +50,10 @@ class SearxngConfigRequest(BaseModel):
     base_url: str = Field(default="", max_length=400)
 
 
+class InternetToggleRequest(BaseModel):
+    enabled: bool
+
+
 def _deps(request: Request) -> tuple[PermissionManager, KillSwitchController, SafeWebFetchClient, SearXNGSearchProvider, IsolatedBrowserAdapter]:
     pm = getattr(request.app.state, "permission_manager", None)
     ks = getattr(request.app.state, "kill_switch", None)
@@ -72,10 +76,85 @@ async def web_status(request: Request) -> dict[str, Any]:
     }
 
 
+@router.put("/internet")
+async def set_internet_enabled(payload: InternetToggleRequest, request: Request) -> dict[str, Any]:
+    pm, ks, _fetcher, searcher, browser = _deps(request)
+    enabled = bool(payload.enabled)
+    pm.configure(internet_enabled=enabled)
+    try:
+        if enabled:
+            # Sblocca web.search/web.fetch controllati; browser interattivo (click/fill/download) resta HIGH.
+            pm.update_policy(
+                scope="web",
+                decision="allow",
+                requires_confirmation=False,
+                description="Accesso web HTTPS controllato (abilitato dall'utente).",
+                actor="user_ui",
+                tainted=False,
+            )
+            pm.update_policy(
+                scope="browser",
+                decision="ask",
+                requires_confirmation=True,
+                description="Browser isolato (richiede conferma per azioni interattive).",
+                actor="user_ui",
+                tainted=False,
+            )
+        else:
+            pm.update_policy(
+                scope="web",
+                decision="deny",
+                requires_confirmation=True,
+                description="Accesso web (disabilitato per default).",
+                actor="user_ui",
+                tainted=False,
+            )
+            pm.update_policy(
+                scope="browser",
+                decision="deny",
+                requires_confirmation=True,
+                description="Browser isolato (disabilitato per default).",
+                actor="user_ui",
+                tainted=False,
+            )
+            await browser.close()
+    except Exception:
+        pass
+    settings_store = getattr(request.app.state, "app_settings_store", None)
+    if settings_store is not None and hasattr(settings_store, "save"):
+        try:
+            settings_store.save({"security": {"internet_enabled": enabled}})
+        except Exception:
+            pass
+    audit = getattr(request.app.state, "audit_service", None)
+    if audit is not None:
+        audit.record(
+            event_type="security.internet_toggled",
+            outcome="enabled" if enabled else "disabled",
+            actor="user_ui",
+            severity="warning" if enabled else "info",
+            target_summary="security.internet_enabled",
+            metadata={"internet_enabled": enabled},
+        )
+    return {
+        "internet_enabled": pm.internet_enabled,
+        "kill_switch_active": ks.is_active,
+        "search": searcher.status(),
+        "browser": browser.status(),
+    }
+
+
 @router.put("/search/config")
 async def configure_searxng(payload: SearxngConfigRequest, request: Request) -> dict[str, Any]:
     _pm, _ks, _fetcher, searcher, _browser = _deps(request)
-    searcher.configure(payload.base_url)
+    cleaned = payload.base_url.strip()
+    searcher.configure(cleaned)
+    settings_store = getattr(request.app.state, "app_settings_store", None)
+    if settings_store is not None and hasattr(settings_store, "save"):
+        try:
+            settings_store.save({"security": {"searxng_url": cleaned}})
+        except Exception:
+            pass
     return searcher.status()
 
 

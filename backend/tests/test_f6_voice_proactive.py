@@ -57,6 +57,17 @@ def test_wake_word_engine_honest_cpu_status() -> None:
     if not st["available"]:
         assert len(st["reason"]) > 0
 
+    with tempfile.TemporaryDirectory() as d:
+        mdir = Path(d)
+        (mdir / "hey_jarvis_v0.1.onnx").write_bytes(b"fake")
+        (mdir / "melspectrogram.onnx").write_bytes(b"fake")
+        (mdir / "embedding_model.onnx").write_bytes(b"fake")
+        ww2 = LocalWakeWordEngine(models_dir=mdir)
+        found = ww2.find_local_model()
+        assert found is not None and found.name == "hey_jarvis_v0.1.onnx"
+        backbones = ww2._find_backbone_paths()
+        assert "melspec_model_path" in backbones and "embedding_model_path" in backbones
+
 
 def test_proactive_engine_persistence_and_disable() -> None:
     with tempfile.TemporaryDirectory() as d:

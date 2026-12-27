@@ -164,7 +164,7 @@ class VoiceModelInstallRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: str = Field(pattern=r"^(stt|tts|vad)$")
+    kind: str = Field(pattern=r"^(stt|tts|vad|wakeword)$")
     name: str = Field(min_length=1, max_length=120)
 
 

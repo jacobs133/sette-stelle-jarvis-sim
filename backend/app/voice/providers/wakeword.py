@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import array
 import importlib.util
+import inspect
 import threading
 import time
 from dataclasses import dataclass
@@ -77,22 +78,41 @@ class LocalWakeWordEngine:
     def find_local_model(self) -> Path | None:
         if self._models_dir is None or not self._models_dir.is_dir():
             return None
-        preferred = self._models_dir / f"{self._keyword}.onnx"
-        if preferred.is_file():
-            return preferred
+        for filename in (f"{self._keyword}.onnx", f"{self._keyword}_v0.1.onnx"):
+            preferred = self._models_dir / filename
+            if preferred.is_file():
+                return preferred
         for candidate in sorted(self._models_dir.glob("*.onnx")):
             if "jarvis" in candidate.name.lower():
                 return candidate
         return None
+
+    def _find_backbone_paths(self) -> dict[str, str]:
+        if self._models_dir is None or not self._models_dir.is_dir():
+            return {}
+        out: dict[str, str] = {}
+        melspec = self._models_dir / "melspectrogram.onnx"
+        embedding = self._models_dir / "embedding_model.onnx"
+        if melspec.is_file():
+            out["melspec_model_path"] = str(melspec)
+        if embedding.is_file():
+            out["embedding_model_path"] = str(embedding)
+        return out
 
     def status(self) -> dict[str, Any]:
         pkg = self.package_installed()
         model_path = self.find_local_model()
         available = bool(pkg and model_path is not None)
         if not pkg:
-            reason = "Pacchetto opzionale 'openwakeword' non installato (Push-to-Talk resta sempre disponibile)."
+            reason = (
+                "Pacchetto opzionale 'openwakeword' non installato "
+                "(installa con 'pip install openwakeword' o usa l'installer Windows aggiornato)."
+            )
         elif model_path is None:
-            reason = "Modello locale 'hey_jarvis.onnx' non trovato in voice_models/wakeword (nessun download automatico)."
+            reason = (
+                "Modello locale 'hey_jarvis' non trovato in voice_models/wakeword. "
+                "Usa il pulsante Scarica qui sotto (download esplicito una tantum)."
+            )
         elif self._model_error:
             reason = self._model_error
         else:
@@ -122,7 +142,15 @@ class LocalWakeWordEngine:
             try:
                 from openwakeword.model import Model  # type: ignore[import-not-found]
 
-                self._model = Model(wakeword_models=[str(model_path)], inference_framework="onnx")
+                kwargs: dict[str, Any] = {
+                    "wakeword_models": [str(model_path)],
+                    "inference_framework": "onnx",
+                }
+                sig_params = inspect.signature(Model.__init__).parameters
+                for k, v in self._find_backbone_paths().items():
+                    if k in sig_params:
+                        kwargs[k] = v
+                self._model = Model(**kwargs)
                 self._model_error = None
                 return True, ""
             except Exception as exc:

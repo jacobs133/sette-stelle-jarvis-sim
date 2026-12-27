@@ -22,8 +22,19 @@ export interface WakeWordStatusDto {
   threshold: number;
   package_installed: boolean;
   model_path: string | null;
+  models_dir?: string | null | undefined;
   available: boolean;
   reason: string;
+}
+
+export interface WakeWordDetectDto {
+  detected: boolean;
+  keyword: string;
+  score: number;
+  threshold?: number | undefined;
+  provider?: string | undefined;
+  reason?: string | undefined;
+  session?: VoiceSessionStateDto | null | undefined;
 }
 
 export interface VoiceSessionStateDto {
@@ -109,7 +120,7 @@ export interface VoiceConfigUpdateDto {
 }
 
 export interface VoiceModelInfoDto {
-  kind: "stt" | "tts" | "vad";
+  kind: "stt" | "tts" | "vad" | "wakeword";
   name: string;
   label: string;
   size_label: string;
@@ -311,7 +322,7 @@ export async function fetchVoiceModels(endpoint: string): Promise<VoiceCatalogDt
 
 export async function installVoiceModel(
   endpoint: string,
-  kind: "stt" | "tts" | "vad",
+  kind: "stt" | "tts" | "vad" | "wakeword",
   name: string,
 ): Promise<VoiceModelInstallDto> {
   const url = `${baseUrl(endpoint)}/models/install`;
@@ -369,6 +380,75 @@ export async function updateVoiceMode(
   });
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, "Impossibile cambiare modalità vocale."));
+  }
+  return (await response.json()) as VoiceSessionStateDto;
+}
+
+export async function fetchWakeWordStatus(
+  endpoint: string,
+  signal?: AbortSignal,
+): Promise<WakeWordStatusDto> {
+  const url = `${baseUrl(endpoint)}/wakeword/status`;
+  const response = await fetch(url, {
+    method: "GET",
+    headers: buildBackendAuthHeaders(url),
+    signal: signal ?? AbortSignal.timeout(5000),
+    credentials: "omit",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Stato wake word non disponibile."));
+  }
+  return (await response.json()) as WakeWordStatusDto;
+}
+
+export async function detectWakeWordChunk(
+  endpoint: string,
+  pcm: ArrayBuffer,
+  sampleRate = 16000,
+  signal?: AbortSignal,
+): Promise<WakeWordDetectDto> {
+  const url = `${baseUrl(endpoint)}/wakeword/detect?sample_rate=${encodeURIComponent(String(sampleRate))}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      ...buildBackendAuthHeaders(url),
+    },
+    body: pcm,
+    signal: signal ?? AbortSignal.timeout(3000),
+    credentials: "omit",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Errore rilevamento wake word."));
+  }
+  return (await response.json()) as WakeWordDetectDto;
+}
+
+export async function advanceVoiceSessionTurn(
+  endpoint: string,
+  event:
+    | "ptt_start"
+    | "ptt_end"
+    | "speech_end"
+    | "start_speaking"
+    | "barge_in"
+    | "finish_speaking"
+    | "idle_tick"
+    | "reset",
+): Promise<VoiceSessionStateDto> {
+  const url = `${baseUrl(endpoint)}/session/turn`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...buildBackendAuthHeaders(url),
+    },
+    body: JSON.stringify({ event }),
+    signal: AbortSignal.timeout(3000),
+    credentials: "omit",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Errore aggiornamento turno vocale."));
   }
   return (await response.json()) as VoiceSessionStateDto;
 }

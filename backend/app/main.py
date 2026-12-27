@@ -37,6 +37,7 @@ from app.security.permissions import PermissionManager
 from app.agents.orchestrator import TaskOrchestrator
 from app.proactive.engine import ProactiveEngine
 from app.services.chat import ChatService
+from app.services.chat_actions import ChatActionBridge
 from app.settings_store import AppSettingsStore
 from app.tools.dev_tools import build_dev_tools
 from app.tools.engine import ToolExecutionEngine
@@ -259,6 +260,14 @@ def create_app(
         policy=active_web_policy,
         kill_switch=active_kill_switch,
     )
+    active_action_bridge = ChatActionBridge(
+        tool_engine=active_tool_engine,
+        permission_manager=active_permission_manager,
+        web_search_provider=active_web_search,
+        web_fetch_client=active_web_fetch,
+        kill_switch=active_kill_switch,
+    )
+    chat_service.attach_action_bridge(active_action_bridge)
 
     # F5: Autonomous Multi-Agent Orchestrator & Persistent Tasks
     active_orchestrator = TaskOrchestrator(

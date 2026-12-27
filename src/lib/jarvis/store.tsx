@@ -326,7 +326,7 @@ function useJarvisState() {
   }, [backendSessionReady, desktopStatus?.backendInstanceId]);
 
   const appUpdater = useAppUpdater(
-    desktopStatus?.appVersion ?? "0.4.0",
+    desktopStatus?.appVersion ?? "0.4.1",
     desktopStatus?.updaterReady ?? false,
     desktopStatus !== null,
   );

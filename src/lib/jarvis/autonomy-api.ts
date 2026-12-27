@@ -112,7 +112,71 @@ export function resetGlobalKillSwitch(endpoint: string) {
   });
 }
 
+export interface ToolInvokeResultDto {
+  ok: boolean;
+  tool_name: string;
+  status: string;
+  summary: string;
+  data: unknown;
+  error: string | null;
+  tainted: boolean;
+  approval_id: string | null;
+  requires_ui_confirmation?: boolean;
+  duration_ms?: number | null;
+}
+
+export function invokeTool(
+  endpoint: string,
+  payload: {
+    tool_name: string;
+    args?: Record<string, unknown>;
+    approval_id?: string | null;
+    reason?: string;
+  },
+) {
+  return authedJson<ToolInvokeResultDto>(endpoint, "/api/v1/tools/invoke", {
+    method: "POST",
+    body: JSON.stringify({
+      tool_name: payload.tool_name,
+      args: payload.args ?? {},
+      approval_id: payload.approval_id ?? null,
+      reason: payload.reason ?? "Invocazione manuale da pannello Sistema",
+    }),
+    timeoutMs: 25000,
+  });
+}
+
+export function fetchAllowedRoots(endpoint: string) {
+  return authedJson<{ allowed_roots: string[] }>(endpoint, "/api/v1/permissions/allowed-roots");
+}
+
+export function updateAllowedRoots(endpoint: string, roots: string[]) {
+  return authedJson<{ allowed_roots: string[] }>(endpoint, "/api/v1/permissions/allowed-roots", {
+    method: "PUT",
+    body: JSON.stringify({ roots }),
+  });
+}
+
 // --- F4: Web Intelligence & Isolated Browser ---
+
+export interface WebSearchResultDto {
+  title: string;
+  url: string;
+  snippet: string;
+  engine?: string;
+}
+
+export interface WebSearchResponseDto {
+  ok: boolean;
+  provider?: string;
+  status?: string;
+  query?: string;
+  error?: string | null;
+  approval_id?: string | null;
+  requires_ui_confirmation?: boolean;
+  tainted?: boolean;
+  results: WebSearchResultDto[];
+}
 
 export interface WebStatusDto {
   internet_enabled: boolean;
@@ -120,6 +184,7 @@ export interface WebStatusDto {
   search: {
     provider: string;
     configured: boolean;
+    direct_fallback_enabled?: boolean;
     base_url: string | null;
     reason: string;
   };
@@ -138,6 +203,35 @@ export interface WebStatusDto {
 
 export function fetchWebStatus(endpoint: string) {
   return authedJson<WebStatusDto>(endpoint, "/api/v1/web/status");
+}
+
+export function setInternetEnabled(endpoint: string, enabled: boolean) {
+  return authedJson<WebStatusDto>(endpoint, "/api/v1/web/internet", {
+    method: "PUT",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function configureSearxngUrl(endpoint: string, baseUrl: string) {
+  return authedJson<WebStatusDto["search"]>(endpoint, "/api/v1/web/search/config", {
+    method: "PUT",
+    body: JSON.stringify({ base_url: baseUrl }),
+  });
+}
+
+export function runWebSearch(
+  endpoint: string,
+  payload: { query: string; limit?: number; language?: string },
+) {
+  return authedJson<WebSearchResponseDto>(endpoint, "/api/v1/web/search", {
+    method: "POST",
+    body: JSON.stringify({
+      query: payload.query,
+      limit: payload.limit ?? 6,
+      language: payload.language ?? "it",
+    }),
+    timeoutMs: 20000,
+  });
 }
 
 export function closeIsolatedBrowser(endpoint: string) {

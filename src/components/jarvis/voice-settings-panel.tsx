@@ -155,7 +155,7 @@ export function VoiceSettingsPanel() {
     }
   }
 
-  async function handleInstall(kind: "stt" | "tts" | "vad", name: string) {
+  async function handleInstall(kind: "stt" | "tts" | "vad" | "wakeword", name: string) {
     if (!backendReady) return;
     const key = `${kind}:${name}`;
     setInstallingKey(key);
@@ -333,6 +333,11 @@ export function VoiceSettingsPanel() {
                 sessionState.wake_word.reason && (
                   <p className="text-amber-400">{sessionState.wake_word.reason}</p>
                 )}
+              {sessionState?.wake_word?.models_dir && (
+                <p className="muted break-all">
+                  Cartella wake word: {sessionState.wake_word.models_dir}
+                </p>
+              )}
             </div>
 
             <label className="setting-field">

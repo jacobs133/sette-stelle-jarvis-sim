@@ -627,6 +627,7 @@ class VoiceService:
         piper_dir = self._settings.resolve_piper_models_dir()
         vad_path = self._settings.resolve_vad_model_path()
         data_dir = self._settings.resolve_data_dir()
+        wakeword_dir = (data_dir / "voice_models" / "wakeword") if data_dir is not None else None
         items = [
             VoiceModelInfo(
                 kind=spec.kind,
@@ -636,7 +637,11 @@ class VoiceService:
                 language=spec.language,
                 description=spec.description,
                 installed=is_model_installed(
-                    spec, whisper_dir=whisper_dir, piper_dir=piper_dir, vad_path=vad_path
+                    spec,
+                    whisper_dir=whisper_dir,
+                    piper_dir=piper_dir,
+                    vad_path=vad_path,
+                    wakeword_dir=wakeword_dir,
                 ),
             )
             for spec in VOICE_MODEL_CATALOG
@@ -647,7 +652,7 @@ class VoiceService:
         )
 
     async def install_model(
-        self, kind: Literal["stt", "tts", "vad"], name: str
+        self, kind: Literal["stt", "tts", "vad", "wakeword"], name: str
     ) -> VoiceModelInstallResponse:
         spec = find_model_spec(kind, name)
         if spec is None:
@@ -660,6 +665,8 @@ class VoiceService:
         whisper_dir = self._settings.resolve_whisper_models_dir()
         piper_dir = self._settings.resolve_piper_models_dir()
         vad_path = self._settings.resolve_vad_model_path()
+        data_dir = self._settings.resolve_data_dir()
+        wakeword_dir = (data_dir / "voice_models" / "wakeword") if data_dir is not None else None
         if whisper_dir is None or piper_dir is None or vad_path is None:
             raise JarvisError(
                 "Cartella dati locale non configurata (imposta JARVIS_DATA_DIR o usa l'app desktop).",
@@ -668,7 +675,11 @@ class VoiceService:
             )
 
         await install_voice_model(
-            spec, whisper_dir=whisper_dir, piper_dir=piper_dir, vad_path=vad_path
+            spec,
+            whisper_dir=whisper_dir,
+            piper_dir=piper_dir,
+            vad_path=vad_path,
+            wakeword_dir=wakeword_dir,
         )
         return VoiceModelInstallResponse(
             kind=spec.kind,

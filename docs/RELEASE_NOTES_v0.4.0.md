@@ -42,9 +42,9 @@
 - **Internet disabilitato per default** e nessuna dipendenza cloud obbligatoria.
 - **Policy anti-SSRF rigorosa (`backend/app/web/policy.py`)**: validazione DNS, HTTPS diretto, blocco loopback/reti private/link-local/metadata, controllo su ogni redirect hop e limiti di download.
 - **Direct HTTPS fetch (`fetch_client.py`)**: estrazione testo da HTML, citazioni, cache TTL e marcatura obbligatoria `tainted=True, taint_sources=["web"]`.
-- **Provider SearXNG opzionale (`search_provider.py`)**: stato di disponibilità onesto se non configurato/raggiungibile.
+- **Provider ricerca (`search_provider.py`)**: SearXNG configurabile come primario + fallback HTTPS diretto tramite DuckDuckGo quando Internet è abilitato dall'utente (nessuna API key né Docker obbligatori).
 - **Browser isolato (`browser_adapter.py`)**: usa Edge o Chrome già installato con profilo dedicato `<data_dir>/browser_profile` senza riutilizzare sessioni personali dell'utente, integrato al Kill Switch e con stato reale della disponibilità Playwright.
-- **API autenticate `/api/v1/web/*`**.
+- **API autenticate `/api/v1/web/*`** (incluso `PUT /api/v1/web/internet` per attivare/disattivare l'accesso controllato).
 
 ### F5 — Autonomous Multi-Agent System & Persistent Task Engine
 - **7 agenti specialisti reali (`backend/app/agents/specialists.py`)**: `personal_assistant`, `research`, `coding`, `system`, `planning`, `memory`, `verification`, ciascuno con `allowed_tools` e `max_risk_ceiling` imposti deterministicamente dal backend.
@@ -54,7 +54,7 @@
 ### F6 — Voce Continua (3 Modalità + Wake Word locale «Jarvis») & Proattività
 - **Tutte e tre le modalità vocali selezionabili in qualsiasi momento**:
   1. `push_to_talk` — attivazione manuale su pressione.
-  2. `wake_word` — ascolto locale della wake word **«Jarvis»** su CPU tramite `openWakeWord` (con stato di disponibilità reale se non installato).
+  2. `wake_word` — ascolto locale della wake word **«Jarvis»** su CPU tramite `openWakeWord` (con download 1-click di `hey_jarvis` e stato di disponibilità reale se non installato).
   3. `continuous` — conversazione continua con gestione turni tramite `follow_up_window_s` senza dover ripetere la wake word dopo l'attivazione, supporto barge-in e ritorno pulito in standby.
 - **Push-to-Talk sempre disponibile** indipendentemente dalla modalità selezionata.
 - **Rispetto rigoroso di privacy, controllo microfono e Kill Switch**: l'ascolto continuo è sempre disattivabile e viene interrotto immediatamente quando microfono, privacy o Kill Switch lo impongono.
@@ -65,20 +65,22 @@
 - **Pannelli integrati**:
   - `src/components/jarvis/agents.tsx` (7 specialisti reali da `/api/v1/agents`).
   - `src/components/jarvis/tasks.tsx` (CRUD task persistenti, avvio/pausa/annulla, viewer step DAG).
-  - `src/components/jarvis/autonomy-panel.tsx` (catalogo tool, stato Web/Browser isolato, storico invocazioni, controllo Kill Switch).
+  - `src/components/jarvis/autonomy-panel.tsx` (catalogo tool con test rapidi `system.read`/`system.process_list`, gestione cartelle PC `Path Guard`, switch Internet controllato, URL SearXNG, ricerca web dal vivo, stato Browser isolato, storico invocazioni e Kill Switch).
   - `src/components/jarvis/shell.tsx` (pulsante rapido Kill Switch / Ripristina e Centro notifiche con eventi proattivi reali).
-  - `src/components/jarvis/voice-settings-panel.tsx` (selettore a 3 modalità + stato Wake Word locale CPU).
+  - `src/components/jarvis/voice-settings-panel.tsx` (selettore a 3 modalità + stato Wake Word locale CPU e percorso `models_dir`).
   - `src/components/jarvis/dashboard.tsx` (conteggio reale dei 7 agenti e stato Internet disabilitato di default).
   - `src/components/jarvis/system.tsx` (integrazione di `AutonomyPanel`).
+- **ChatActionBridge (`backend/app/services/chat_actions.py`)**: collega chat (testo/voce, streaming e non-streaming) ai tool PC reali e alla ricerca web nel rispetto di `PermissionManager`, `PathGuard` e `KillSwitchController`.
+- **Smoke test CI autenticato**: corretto `.github/workflows/windows-release.yml` con token CSPRNG 256-bit, controllo `X-Jarvis-Instance-Id` e verifica fail-closed `401`.
 - **Bump di versione coerente** da `0.3.5` a `0.4.0` in: `package.json`, `backend/app/__init__.py`, `backend/pyproject.toml`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src/lib/jarvis/store.tsx`, `src/components/jarvis/shell.tsx` e workflow `.github/workflows/windows-release.yml`.
 
 ## Stato di verifica onesto
 
 ### Verificato in container Linux
-- `python3 -m py_compile` sui 41 moduli Python F3–F6: **PASS**.
-- Test runtime Python stdlib per `test_f3_tools`, `test_f4_web_browser`, `test_f5_agents_tasks`, `test_f6_voice_proactive` (con stub di `starlette`/`httpx`/`fastapi` per la risoluzione import in assenza dei pacchetti): **PASS (12/12)**.
-- `npx tsc --noEmit` e `npx vitest run`: **PASS (8 file, 29/29 test)**.
-- Build Vite e ESLint (`compile_applet` + `lint_applet`): eseguiti al termine della preparazione F7.
+- `python3 -m py_compile` sui moduli Python F3–F7 (inclusi `chat_actions.py`, `search_provider.py`, `web_api.py`, `permissions_api.py`, `chat.py`, `main.py`): **PASS**.
+- Test runtime Python stdlib per `test_f3_tools`, `test_f4_web_browser`, `test_f5_agents_tasks`, `test_f6_voice_proactive` e `test_chat_actions_and_ddg` (con stub per gli import opzionali non presenti nel container): **PASS**.
+- `npx tsc --noEmit` e `npx vitest run`: **PASS (8 file, 31/31 test)**.
+- Build Vite e ESLint (`compile_applet` + `lint_applet`): **PASS (0 errori)**.
 
 ### Da verificare su Windows 11 / toolchain completa (PENDING)
 - Suite completa `pytest` con `fastapi`, `pydantic`, `httpx`, `starlette`, `psutil` reali.

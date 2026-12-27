@@ -163,6 +163,19 @@ export interface RecordedAudio {
   peakLevel: number;
 }
 
+export interface RecorderSilenceOptions {
+  /** Chiamato quando l'utente ha parlato e poi rimane in silenzio oltre ``silenceMs``. */
+  onSilenceEnd?: (() => void) | undefined;
+  /** Chiamato se non viene rilevato alcun parlato entro ``maxWaitNoSpeechMs``. */
+  onNoSpeechTimeout?: (() => void) | undefined;
+  /** Durata del silenzio di fine turno (ms). */
+  silenceMs?: number | undefined;
+  /** Soglia RMS normalizzata (0..1) per considerare presente voce umana. */
+  speechThreshold?: number | undefined;
+  /** Attesa massima iniziale senza parlato (ms) per chiudere la finestra di follow-up. */
+  maxWaitNoSpeechMs?: number | undefined;
+}
+
 /** Acquisizione microfono in memoria con livello audio live e pulizia garantita. */
 export class VoiceRecorder {
   private stream: MediaStream | null = null;
@@ -185,6 +198,7 @@ export class VoiceRecorder {
     onMaxDuration?: () => void,
     maxSeconds = MAX_RECORDING_SECONDS,
     deviceId?: string,
+    silenceOptions?: RecorderSilenceOptions,
   ): Promise<void> {
     if (this.active) return;
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -221,8 +235,16 @@ export class VoiceRecorder {
     this.peakLevel = 0;
     this.sampleRate = context.sampleRate;
 
+    const speechThreshold = silenceOptions?.speechThreshold ?? 0.06;
+    const silenceMs = silenceOptions?.silenceMs ?? 1200;
+    const maxWaitNoSpeechMs = silenceOptions?.maxWaitNoSpeechMs ?? 0;
+    const startedAt = Date.now();
+    let speechSeen = false;
+    let lastSpeechAt = startedAt;
+    let autoStopped = false;
+
     processor.onaudioprocess = (event: AudioProcessingEvent) => {
-      if (!this.active) return;
+      if (!this.active || autoStopped) return;
       const channel = event.inputBuffer.getChannelData(0);
       const copy = new Float32Array(channel.length);
       copy.set(channel);
@@ -238,9 +260,29 @@ export class VoiceRecorder {
       }
       if (peak > this.peakLevel) this.peakLevel = peak;
 
+      const rms = Math.sqrt(sum / Math.max(1, copy.length));
+      const level = Math.min(1, rms * 4.5);
       if (onLevel) {
-        const rms = Math.sqrt(sum / Math.max(1, copy.length));
-        onLevel(Math.min(1, rms * 4.5));
+        onLevel(level);
+      }
+
+      if (silenceOptions?.onSilenceEnd || silenceOptions?.onNoSpeechTimeout) {
+        const now = Date.now();
+        if (level >= speechThreshold) {
+          speechSeen = true;
+          lastSpeechAt = now;
+        } else if (speechSeen && silenceOptions.onSilenceEnd && now - lastSpeechAt >= silenceMs) {
+          autoStopped = true;
+          silenceOptions.onSilenceEnd();
+        } else if (
+          !speechSeen &&
+          maxWaitNoSpeechMs > 0 &&
+          silenceOptions.onNoSpeechTimeout &&
+          now - startedAt >= maxWaitNoSpeechMs
+        ) {
+          autoStopped = true;
+          silenceOptions.onNoSpeechTimeout();
+        }
       }
     };
 
@@ -422,6 +464,140 @@ export class ProgressiveAudioPlayer {
       const ctx = this.context;
       this.context = null;
       this.gainNode = null;
+      try {
+        await ctx.close();
+      } catch {
+        /* Already closed. */
+      }
+    }
+  }
+}
+
+/**
+ * Ascoltatore leggero in memoria per la Wake Word locale «Jarvis»:
+ * campiona il microfono, ricampiona a 16 kHz mono PCM s16le ed emette chunk da ~320 ms.
+ * Nessun audio viene salvato su disco e le tracce vengono rilasciate immediatamente su stop().
+ */
+export class WakeWordListener {
+  private stream: MediaStream | null = null;
+  private context: AudioContext | null = null;
+  private source: MediaStreamAudioSourceNode | null = null;
+  private processor: ScriptProcessorNode | null = null;
+  private silentGain: GainNode | null = null;
+  private pending: Float32Array[] = [];
+  private pendingSamples = 0;
+  private active = false;
+
+  get isListening(): boolean {
+    return this.active;
+  }
+
+  async start(
+    onChunk: (pcm: ArrayBuffer, level: number) => void,
+    options?: { deviceId?: string | undefined; chunkMs?: number | undefined },
+  ): Promise<void> {
+    if (this.active) return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      throw new Error("Microfono non disponibile o accesso bloccato dal sistema.");
+    }
+
+    const audioConstraints: MediaTrackConstraints = {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    const cleanedDeviceId = options?.deviceId?.trim();
+    if (cleanedDeviceId) {
+      audioConstraints.deviceId = { ideal: cleanedDeviceId };
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    const AudioCtx = window.AudioContext;
+    const context = new AudioCtx();
+    if (context.state === "suspended") {
+      await context.resume();
+    }
+
+    const sampleRate = context.sampleRate;
+    const chunkMs = Math.max(160, Math.min(1000, options?.chunkMs ?? 320));
+    const targetInputSamples = Math.max(1024, Math.floor((sampleRate * chunkMs) / 1000));
+
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(2048, 1, 1);
+    const silentGain = context.createGain();
+    silentGain.gain.value = 0;
+
+    this.pending = [];
+    this.pendingSamples = 0;
+
+    processor.onaudioprocess = (event: AudioProcessingEvent) => {
+      if (!this.active) return;
+      const channel = event.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(channel.length);
+      copy.set(channel);
+      this.pending.push(copy);
+      this.pendingSamples += copy.length;
+
+      if (this.pendingSamples < targetInputSamples) return;
+
+      const batch = this.pending;
+      this.pending = [];
+      this.pendingSamples = 0;
+
+      let sum = 0;
+      let count = 0;
+      for (const arr of batch) {
+        for (let i = 0; i < arr.length; i += 1) {
+          const s = arr[i] ?? 0;
+          sum += s * s;
+        }
+        count += arr.length;
+      }
+      const level = Math.min(1, Math.sqrt(sum / Math.max(1, count)) * 4.5);
+      const pcm = downsampleTo16kPcmS16Le(batch, sampleRate, TARGET_SAMPLE_RATE);
+      if (pcm.byteLength >= 640) {
+        onChunk(pcm, level);
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(context.destination);
+
+    this.stream = stream;
+    this.context = context;
+    this.source = source;
+    this.processor = processor;
+    this.silentGain = silentGain;
+    this.active = true;
+  }
+
+  async stop(): Promise<void> {
+    this.active = false;
+    this.pending = [];
+    this.pendingSamples = 0;
+    try {
+      this.processor?.disconnect();
+      this.source?.disconnect();
+      this.silentGain?.disconnect();
+    } catch {
+      /* Already disconnected. */
+    }
+    if (this.processor) this.processor.onaudioprocess = null;
+    this.processor = null;
+    this.source = null;
+    this.silentGain = null;
+
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        track.stop();
+      }
+      this.stream = null;
+    }
+    if (this.context) {
+      const ctx = this.context;
+      this.context = null;
       try {
         await ctx.close();
       } catch {

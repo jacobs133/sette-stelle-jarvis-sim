@@ -115,7 +115,7 @@ async def install_voice_model_endpoint(
     payload: VoiceModelInstallRequest,
 ) -> VoiceModelInstallResponse:
     """Scarica esplicitamente una tantum un modello vocale nella cartella locale."""
-    kind: Literal["stt", "tts", "vad"] = payload.kind  # type: ignore[assignment]
+    kind: Literal["stt", "tts", "vad", "wakeword"] = payload.kind  # type: ignore[assignment]
     return await _get_voice_service(request).install_model(kind, payload.name)
 
 

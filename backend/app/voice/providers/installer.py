@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -12,7 +14,7 @@ import httpx
 
 from app.errors import JarvisError
 
-ModelKind = Literal["stt", "tts", "vad"]
+ModelKind = Literal["stt", "tts", "vad", "wakeword"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +42,14 @@ VOICE_MODEL_CATALOG: tuple[VoiceModelSpec, ...] = (
                 "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
             ),
         ),
+    ),
+    VoiceModelSpec(
+        kind="wakeword",
+        name="hey_jarvis",
+        label="Wake Word «Jarvis» (openWakeWord ONNX)",
+        size_label="~12 MB",
+        language="multilingua",
+        description="Attivazione vocale locale su CPU (zero VRAM). Scarica una tantum hey_jarvis + backbone ONNX.",
     ),
     VoiceModelSpec(
         kind="tts",
@@ -126,9 +136,15 @@ def is_model_installed(
     whisper_dir: Path | None,
     piper_dir: Path | None,
     vad_path: Path | None,
+    wakeword_dir: Path | None = None,
 ) -> bool:
     if spec.kind == "vad":
         return vad_path is not None and vad_path.is_file()
+    if spec.kind == "wakeword":
+        target_dir = wakeword_dir or (piper_dir.parent / "wakeword" if piper_dir is not None else None)
+        if target_dir is None or not target_dir.is_dir():
+            return False
+        return any("jarvis" in cand.name.lower() for cand in target_dir.glob("*.onnx"))
     if spec.kind == "tts":
         if piper_dir is None:
             return False
@@ -184,12 +200,64 @@ async def install_voice_model(
     whisper_dir: Path,
     piper_dir: Path,
     vad_path: Path,
+    wakeword_dir: Path | None = None,
 ) -> Path:
     """Scarica esplicitamente un modello vocale nella cartella locale persistente."""
     if spec.kind == "vad":
         _, url = spec.urls[0]
         await _download_file(url, vad_path)
         return vad_path
+
+    if spec.kind == "wakeword":
+        target_dir = wakeword_dir or (piper_dir.parent / "wakeword")
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        def _download_wakeword() -> Path:
+            import openwakeword  # type: ignore[import-not-found]
+            from openwakeword.utils import download_models  # type: ignore[import-not-found]
+
+            sig = inspect.signature(download_models)
+            kwargs: dict[str, Any] = {}
+            if "model_names" in sig.parameters:
+                kwargs["model_names"] = [spec.name]
+            if "target_directory" in sig.parameters:
+                kwargs["target_directory"] = str(target_dir)
+            download_models(**kwargs)
+
+            # Se la versione installata non supporta target_directory, copia i file ONNX locali.
+            resources_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
+            if resources_dir.is_dir():
+                for onnx_file in resources_dir.glob("*.onnx"):
+                    name_lower = onnx_file.name.lower()
+                    if any(
+                        token in name_lower
+                        for token in ("jarvis", "melspectrogram", "embedding_model")
+                    ):
+                        dest = target_dir / onnx_file.name
+                        if not dest.is_file():
+                            shutil.copy2(onnx_file, dest)
+
+            for cand in sorted(target_dir.glob("*.onnx")):
+                if "jarvis" in cand.name.lower():
+                    return cand
+            raise RuntimeError(
+                "Download completato ma nessun modello *jarvis*.onnx trovato in voice_models/wakeword."
+            )
+
+        try:
+            return await asyncio.to_thread(_download_wakeword)
+        except ImportError as exc:
+            raise JarvisError(
+                "Pacchetto opzionale 'openwakeword' non installato nell'ambiente backend.",
+                code="voice_wakeword_dependency_missing",
+                status_code=503,
+            ) from exc
+        except Exception as exc:
+            raise JarvisError(
+                f"Impossibile scaricare il modello Wake Word '{spec.name}': {exc}",
+                code="voice_model_download_failed",
+                status_code=502,
+            ) from exc
 
     if spec.kind == "tts":
         piper_dir.mkdir(parents=True, exist_ok=True)

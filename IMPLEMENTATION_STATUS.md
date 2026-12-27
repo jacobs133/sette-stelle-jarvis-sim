@@ -1,7 +1,7 @@
 # JARVIS v0.4.0 — Stato di Implementazione (F1–F7)
 
-> Versione pubblica corrente: **`0.4.0`** (bump completato da **`0.3.5`** nella fase finale **F7**).  
-> Ultimo aggiornamento: completamento fase **F7** (integrazione UI, verifica container, release notes e bump `0.4.0`).
+> Versione pubblica corrente: **`0.4.1`** (bump da **`0.4.0`** con interazione PC/Web reale in chat, Wake Word «Jarvis» end-to-end e fix CI smoke test `401`).  
+> Ultimo aggiornamento: preparazione release **`v0.4.1`**.
 
 ## Legenda stati
 - **IMPLEMENTED**: codice sorgente scritto e integrato nel workspace.
@@ -61,9 +61,22 @@
 ## F7 — Integrated UI, Security Review, Full Tests, Bump `0.4.0` & Release Prep (COMPLETATA)
 - Cablaggio completo di `tools_api`, `web_api`, `agents_api`, `proactive_api` in `backend/app/api/v1/router.py` e `backend/app/main.py`.
 - Frontend: `autonomy-api.ts`, `voice-api.ts` esteso, `contracts.ts`, `agents.tsx`, `tasks.tsx`, `dashboard.tsx`, `shell.tsx` (Kill Switch rapido + notifiche proattive reali), `autonomy-panel.tsx`, `system.tsx`, `voice-settings-panel.tsx` (3 modalità + stato Wake Word locale CPU).
-- Test frontend `src/test/f3-f6-autonomy-api.test.ts` (29/29 test Vitest totali passati).
+- Test frontend `src/test/f3-f6-autonomy-api.test.ts` (31/31 test Vitest totali passati).
 - Bump versione coerente `0.3.5 → 0.4.0` in `package.json`, `backend/app/__init__.py`, `backend/pyproject.toml`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src/lib/jarvis/store.tsx`, `src/components/jarvis/shell.tsx`, `.github/workflows/windows-release.yml`.
 - Documentazione release creata: `docs/RELEASE_NOTES_v0.4.0.md`.
+
+## Release `v0.4.1` (fix e completamenti post-F7)
+- **Bump versione coerente `0.4.0 → 0.4.1`** in `package.json`, `backend/app/__init__.py`, `backend/pyproject.toml`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src/lib/jarvis/store.tsx`, `src/components/jarvis/shell.tsx`, `.github/workflows/windows-release.yml`.
+- **Documentazione release**: `docs/RELEASE_NOTES_v0.4.1.md`.
+- **CI Windows smoke test `401 Unauthorized`**: corretto `.github/workflows/windows-release.yml` generando token CSPRNG 256-bit per lo smoke test autenticato su `/api/v1/health`, verifica `X-Jarvis-Instance-Id` e test fail-closed `401` senza header.
+- **Wake Word «Jarvis» end-to-end**: `openwakeword` aggiunto come dipendenza opzionale (`pyproject.toml` + `jarvis_backend.spec`), modello `hey_jarvis` scaricabile con 1 click dal catalogo (`installer.py`), `WakeWordListener` PCM 16 kHz (`voice-audio.ts`), loop completo a 3 modalità con finestra di follow-up (`use-voice-assistant.ts`), stato live in `chat.tsx` e `models_dir` in `voice-settings-panel.tsx`.
+- **Interazione PC & Ricerca Web reali dalla chat**:
+  - `backend/app/services/chat_actions.py` (`ChatActionBridge`) cablato in `ChatService.send_message()`/`stream_message()` e `main.py` (`system.read`, `system.process_list`, `os.open_app`, `fs.list`/`fs.read` via `PathGuard`, `web.fetch`, `web.search` con `tainted=web` e zero auto-esecuzione di azioni `HIGH`).
+  - `DEFAULT_SYSTEM_PROMPT` aggiornato per riflettere le capacità reali e la difesa da prompt injection.
+  - `backend/app/web/search_provider.py`: fallback HTTPS diretto DuckDuckGo quando SearXNG non è configurato o non è raggiungibile.
+  - `PUT /api/v1/web/internet`, persistenza `security.searxng_url`, `GET/PUT /api/v1/permissions/allowed-roots`.
+  - `src/components/jarvis/autonomy-panel.tsx`: switch **Accesso a Internet controllato**, campo URL SearXNG, ricerca web di prova, gestione **Cartelle PC autorizzate** (`Path Guard`) e pulsanti **Test** per `system.read` / `system.process_list`.
+  - Test aggiunti in `backend/tests/test_chat_actions_and_ddg.py` (4/4 passati via stdlib) e `src/test/f3-f6-autonomy-api.test.ts` (31/31 Vitest).
 
 ## Open Items & Toolchain Limits
 - Nessuna directory `.git` presente nel container: nessuna operazione di commit/push/tag/release GitHub è stata eseguita né simulata.

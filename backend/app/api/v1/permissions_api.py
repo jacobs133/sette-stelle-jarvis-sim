@@ -205,3 +205,44 @@ async def check_path_guard(payload: PathCheckPayload, request: Request) -> dict[
     mgr = _get_manager(request)
     verdict = mgr.path_guard.validate(payload.path, mode=payload.mode)
     return verdict.to_dict()
+
+
+class AllowedRootsPayload(BaseModel):
+    roots: list[str] = Field(default_factory=list, max_length=32)
+
+
+@router.get("/allowed-roots")
+async def get_allowed_roots(request: Request) -> dict[str, Any]:
+    mgr = _get_manager(request)
+    return {"allowed_roots": mgr.path_guard.allowed_roots}
+
+
+@router.put("/allowed-roots")
+async def set_allowed_roots(payload: AllowedRootsPayload, request: Request) -> dict[str, Any]:
+    """Aggiorna e persiste le cartelle locali autorizzate dal Path Guard."""
+    mgr = _get_manager(request)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in payload.roots:
+        item = raw.strip()
+        if item and "\x00" not in item and item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    mgr.configure(allowed_roots=cleaned)
+    settings_store = getattr(request.app.state, "app_settings_store", None)
+    if settings_store is not None and hasattr(settings_store, "save"):
+        try:
+            settings_store.save({"security": {"allowed_roots": cleaned}})
+        except Exception:
+            pass
+    audit = getattr(request.app.state, "audit_service", None)
+    if audit is not None:
+        audit.record(
+            event_type="security.allowed_roots_updated",
+            outcome="updated",
+            actor="user_ui",
+            severity="info",
+            target_summary="security.allowed_roots",
+            metadata={"count": len(cleaned)},
+        )
+    return {"allowed_roots": mgr.path_guard.allowed_roots}
