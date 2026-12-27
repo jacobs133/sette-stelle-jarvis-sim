@@ -222,10 +222,26 @@ jobs:
           $outLog = Join-Path $dataDir "logs\smoke-stdout.log"
           $errLog = Join-Path $dataDir "logs\smoke-stderr.log"
           $appLog = Join-Path $dataDir "logs\backend.log"
+          $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+          $tokenBytes = New-Object byte[] 32
+          $idBytes = New-Object byte[] 16
+          try {
+            $rng.GetBytes($tokenBytes)
+            $rng.GetBytes($idBytes)
+          } finally {
+            $rng.Dispose()
+          }
+          $sessionToken = ([System.BitConverter]::ToString($tokenBytes)).Replace("-", "").ToLowerInvariant()
+          $instanceId = ([System.BitConverter]::ToString($idBytes)).Replace("-", "").ToLowerInvariant()
           $env:JARVIS_HOST = "127.0.0.1"
           $env:JARVIS_PORT = "18765"
           $env:JARVIS_CORS_ORIGINS = "http://tauri.localhost,https://tauri.localhost"
           $env:JARVIS_DATA_DIR = $dataDir
+          $env:JARVIS_RUNTIME_MODE = "release"
+          $env:JARVIS_AUTH_MODE = "required"
+          $env:JARVIS_SESSION_TOKEN = $sessionToken
+          $env:JARVIS_INSTANCE_ID = $instanceId
+          $authHeaders = @{ Authorization = "Bearer $sessionToken" }
           $proc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe -Parent) -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
           $lastErr = ""
           try {
@@ -236,12 +252,14 @@ jobs:
                 break
               }
               try {
-                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/health" -TimeoutSec 6
-                if ($null -ne $resp.message) {
+                $httpResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/api/v1/health" -Headers $authHeaders -TimeoutSec 6
+                $resp = $httpResp.Content | ConvertFrom-Json
+                $headerInstanceId = [string]($httpResp.Headers["X-Jarvis-Instance-Id"] | Select-Object -First 1)
+                if ($resp.connected -eq $true -and $null -ne $resp.message -and $resp.instance_id -eq $instanceId -and $headerInstanceId -eq $instanceId) {
                   $ok = $true
                   break
                 }
-                $lastErr = "Risposta senza campo message: $($resp | ConvertTo-Json -Compress)"
+                $lastErr = "Risposta health non valida: $($resp | ConvertTo-Json -Compress) | header=$headerInstanceId"
               } catch {
                 $lastErr = $_.Exception.Message
               }
@@ -258,8 +276,23 @@ jobs:
               }
               throw "Smoke test /api/v1/health fallito: $lastErr"
             }
-            Write-Host "Smoke test backend OK: $($resp.message)"
+            # Verifica fail-closed: senza token Bearer l'endpoint deve rispondere HTTP 401
+            $unauthStatus = 0
+            try {
+              $unauthResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/api/v1/health" -TimeoutSec 6
+              $unauthStatus = [int]$unauthResp.StatusCode
+            } catch {
+              if ($_.Exception.Response) {
+                $unauthStatus = [int]$_.Exception.Response.StatusCode
+              }
+            }
+            if ($unauthStatus -ne 401) {
+              throw "Atteso HTTP 401 senza token Bearer su /api/v1/health, ricevuto $unauthStatus"
+            }
+            Write-Host "Smoke test backend OK (Bearer auth + 401 fail-closed + instance_id verificati): $($resp.message)"
           } finally {
+            $env:JARVIS_SESSION_TOKEN = $null
+            $sessionToken = $null
             if ($proc -and -not $proc.HasExited) {
               Stop-Process -Id $proc.Id -Force
             }
