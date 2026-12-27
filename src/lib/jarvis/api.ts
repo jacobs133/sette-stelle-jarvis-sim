@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { agents, memories, tasks } from "./demo";
+import { buildBackendAuthHeaders, mergeHeaders } from "./session";
 import {
   emptySystem,
   validateEndpoint,
@@ -277,10 +278,17 @@ export class HttpAdapter implements JarvisApi {
     if (!validateEndpoint(endpoint)) throw new Error("Indirizzo backend non valido.");
   }
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const response = await fetch(`${this.endpoint.replace(/\/$/, "")}/api/v1${path}`, {
+    const url = `${this.endpoint.replace(/\/$/, "")}/api/v1${path}`;
+    const response = await fetch(url, {
       ...init,
       signal: init?.signal ?? AbortSignal.timeout(5000),
-      headers: { "Content-Type": "application/json" },
+      headers: mergeHeaders(
+        {
+          "Content-Type": "application/json",
+          ...buildBackendAuthHeaders(url),
+        },
+        init?.headers,
+      ),
       credentials: "omit",
     });
     if (!response.ok) {
@@ -371,9 +379,13 @@ export class HttpAdapter implements JarvisApi {
       body["num_ctx"] = Math.round(options.numCtx);
     }
 
-    const response = await fetch(`${this.endpoint.replace(/\/$/, "")}/api/v1/chat/stream`, {
+    const url = `${this.endpoint.replace(/\/$/, "")}/api/v1/chat/stream`;
+    const response = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...buildBackendAuthHeaders(url),
+      },
       body: JSON.stringify(body),
       signal,
       credentials: "omit",

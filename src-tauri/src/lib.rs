@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
-use backend::BackendManager;
+use backend::{BackendConnection, BackendManager};
 use ollama::{check_ollama as probe_ollama, resolve_ollama_endpoint, OllamaStatus};
 use updater_prefs::{
     is_updater_configured, load_preferences, save_preferences, UpdaterPreferences,
@@ -24,6 +24,9 @@ pub struct DesktopRuntimeStatus {
     pub backend_port: Option<u16>,
     pub backend_pid: Option<u32>,
     pub backend_managed: bool,
+    pub backend_instance_id: Option<String>,
+    pub backend_restart_count: u32,
+    pub backend_auth_required: bool,
     pub backend_error: Option<String>,
     pub data_dir: String,
     pub ollama: OllamaStatus,
@@ -52,6 +55,9 @@ fn build_status(app: &AppHandle, state: &AppState) -> DesktopRuntimeStatus {
         backend_port: snap.port,
         backend_pid: snap.pid,
         backend_managed: snap.managed,
+        backend_instance_id: snap.instance_id,
+        backend_restart_count: snap.restart_count,
+        backend_auth_required: true,
         backend_error: snap.error,
         data_dir: state.data_dir.display().to_string(),
         ollama,
@@ -63,6 +69,12 @@ fn build_status(app: &AppHandle, state: &AppState) -> DesktopRuntimeStatus {
 #[tauri::command]
 fn get_runtime_status(app: AppHandle, state: State<'_, AppState>) -> DesktopRuntimeStatus {
     build_status(&app, &state)
+}
+
+/// Restituisce URL e token effimero in memoria solo dopo l'avvio verificato del backend.
+#[tauri::command]
+fn get_backend_connection(state: State<'_, AppState>) -> Result<BackendConnection, String> {
+    state.backend.connection()
 }
 
 #[tauri::command]
@@ -168,6 +180,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_status,
+            get_backend_connection,
             restart_backend,
             check_ollama,
             get_data_dir,

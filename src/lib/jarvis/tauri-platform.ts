@@ -17,11 +17,21 @@ export interface DesktopRuntimeStatus {
   backendPort: number | null;
   backendPid: number | null;
   backendManaged: boolean;
+  backendInstanceId?: string | null;
+  backendRestartCount?: number;
+  backendAuthRequired?: boolean;
   backendError: string | null;
   dataDir: string;
   ollama: OllamaStatus;
   appVersion: string;
   updaterReady: boolean;
+}
+
+export interface DesktopBackendConnection {
+  url: string;
+  sessionToken: string;
+  instanceId: string;
+  state: BackendLifecycleState;
 }
 
 export function isTauriDesktop(): boolean {
@@ -33,6 +43,13 @@ export async function getDesktopRuntimeStatus(): Promise<DesktopRuntimeStatus> {
     throw new Error("Runtime desktop Tauri non disponibile nel browser web.");
   }
   return invoke<DesktopRuntimeStatus>("get_runtime_status");
+}
+
+export async function getDesktopBackendConnection(): Promise<DesktopBackendConnection> {
+  if (!isTauriDesktop()) {
+    throw new Error("Credenziali di sessione desktop disponibili solo nell’app Tauri.");
+  }
+  return invoke<DesktopBackendConnection>("get_backend_connection");
 }
 
 export async function restartDesktopBackend(): Promise<DesktopRuntimeStatus> {

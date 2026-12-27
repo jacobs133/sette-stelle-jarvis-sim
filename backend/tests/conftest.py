@@ -107,6 +107,8 @@ def build_test_client(
         port=8000,
         ollama_url="http://127.0.0.1:11434",
         ollama_model="llama3.1:8b",
+        runtime_mode="test",
+        auth_mode="disabled_for_tests",
     )
     active_provider = provider or StubModelProvider()
     app = create_app(settings=active_settings, provider=active_provider)

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
-VoiceMode = Literal["push_to_talk", "continuous"]
+VoiceMode = Literal["push_to_talk", "wake_word", "continuous"]
 VoiceComponentKind = Literal["stt", "tts", "vad"]
 VoiceComponentStatus = Literal[
     "disabled",

@@ -31,6 +31,7 @@ class HealthResponse(BaseModel):
     ollama_available: bool = False
     model_available: bool = False
     installed_models: list[str] = Field(default_factory=list)
+    instance_id: str | None = None
     checked_at: datetime
 
 

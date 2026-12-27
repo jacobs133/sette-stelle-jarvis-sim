@@ -1,4 +1,5 @@
 import { validateEndpoint } from "./contracts";
+import { buildBackendAuthHeaders, mergeHeaders } from "./session";
 
 export type V4MemoryKind =
   | "personal"
@@ -207,14 +208,18 @@ async function requestJson<T>(
   init?: RequestInit,
   fallback = "Operazione memoria non riuscita.",
 ): Promise<T> {
-  const response = await fetch(`${baseUrl(endpoint)}${path}`, {
+  const url = `${baseUrl(endpoint)}${path}`;
+  const response = await fetch(url, {
     ...init,
     credentials: "omit",
     signal: init?.signal ?? AbortSignal.timeout(10000),
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    headers: mergeHeaders(
+      {
+        "Content-Type": "application/json",
+        ...buildBackendAuthHeaders(url),
+      },
+      init?.headers,
+    ),
   });
   if (!response.ok) {
     throw new Error(await readError(response, fallback));

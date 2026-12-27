@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     voice_stt_provider: str = Field(default="disabled", min_length=1, max_length=64)
     voice_tts_provider: str = Field(default="disabled", min_length=1, max_length=64)
     voice_vad_provider: str = Field(default="disabled", min_length=1, max_length=64)
-    voice_mode: Literal["push_to_talk", "continuous"] = "push_to_talk"
+    voice_mode: Literal["push_to_talk", "wake_word", "continuous"] = "push_to_talk"
     voice_language: str = Field(default="it", min_length=2, max_length=16)
     voice_device: Literal["cpu", "cuda", "auto"] = "cpu"
     voice_max_session_seconds: int = Field(default=300, ge=10, le=3600)
@@ -102,6 +102,13 @@ class Settings(BaseSettings):
     router_default_mode: Literal["auto", "speed", "quality", "manual"] = "auto"
     router_discovery_ttl_seconds: float = Field(default=15.0, ge=1.0, le=300.0)
     router_hardware_ttl_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
+
+    # Configurazione V4.0 F1 (Autenticazione loopback per-sessione e SSE).
+    runtime_mode: Literal["release", "dev", "test"] = "dev"
+    auth_mode: Literal["required", "disabled_for_tests"] = "required"
+    session_token: str | None = Field(default=None, repr=False)
+    instance_id: str | None = Field(default=None, max_length=128)
+    sse_heartbeat_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
 
     @field_validator("host")
     @classmethod
@@ -185,6 +192,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "JARVIS_VOICE_MAX_AUDIO_SECONDS non può superare JARVIS_VOICE_MAX_SESSION_SECONDS."
             )
+        if self.runtime_mode == "release" and self.auth_mode != "required":
+            raise ValueError(
+                "JARVIS_AUTH_MODE=disabled_for_tests non è consentito in modalità release."
+            )
         return self
 
     @property
@@ -203,6 +214,7 @@ class Settings(BaseSettings):
             "memory/embeddings",
             "settings",
             "database",
+            "database/backups",
             "voice_models",
             "voice_models/whisper",
             "voice_models/piper",

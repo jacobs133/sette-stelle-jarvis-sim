@@ -33,6 +33,7 @@ async def get_health(request: Request) -> HealthResponse:
         ollama_available=provider_health.available,
         model_available=provider_health.model_available,
         installed_models=provider_health.installed_models,
+        instance_id=getattr(getattr(request.app.state, "auth_manager", None), "instance_id", None),
         checked_at=datetime.now(timezone.utc),
     )
 

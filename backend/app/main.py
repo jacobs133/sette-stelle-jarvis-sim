@@ -18,19 +18,43 @@ from app import __version__
 from app.api.v1.router import api_v1_router
 from app.config import Settings, get_settings
 from app.errors import JarvisError
+from app.events.bus import EventBus
 from app.logging_config import configure_logging
 from app.memory.base import MemoryManager, NoOpMemoryManager
 from app.memory.sqlite_manager import SQLiteMemoryManager
+from app.ops_store.repository import NoOpOperationsStore, OperationsStore
 from app.providers.base import ModelProvider
 from app.providers.registry import create_model_provider
 from app.routing.base import RouterConfig
 from app.routing.discovery import OllamaModelDiscovery
 from app.routing.hardware import LocalHardwareMonitor
+from app.routing.leases import GpuLeaseCoordinator, LeaseConfig
 from app.routing.service import ModelRouterService, load_persisted_router_config
+from app.security.audit import AuditService
+from app.security.auth import SessionAuthConfig, SessionAuthManager, SessionAuthMiddleware
+from app.security.path_guard import PathGuard, default_protected_paths
+from app.security.permissions import PermissionManager
+from app.agents.orchestrator import TaskOrchestrator
+from app.proactive.engine import ProactiveEngine
 from app.services.chat import ChatService
 from app.settings_store import AppSettingsStore
+from app.tools.dev_tools import build_dev_tools
+from app.tools.engine import ToolExecutionEngine
+from app.tools.fs_tools import build_fs_tools
+from app.tools.lifecycle import KillSwitchController
+from app.tools.memory_tools import build_memory_tools
+from app.tools.powershell_tool import PowerShellTool
+from app.tools.registry import ToolRegistry
+from app.tools.system_tools import build_system_tools
+from app.tools.ui_automation_tool import WindowsUiAutomationTool
+from app.voice.providers.turn_manager import VoiceTurnManager
+from app.voice.providers.wakeword import LocalWakeWordEngine
 from app.voice.registry import VoiceRegistry, build_default_voice_registry
 from app.voice.service import VoiceService, apply_persisted_voice_config
+from app.web.browser_adapter import IsolatedBrowserAdapter
+from app.web.fetch_client import SafeWebFetchClient
+from app.web.policy import WebPolicy
+from app.web.search_provider import SearXNGSearchProvider
 
 logger = logging.getLogger("jarvis.http")
 
@@ -43,10 +67,23 @@ def create_app(
     model_router: ModelRouterService | None = None,
     voice_registry: VoiceRegistry | None = None,
     voice_service: VoiceService | None = None,
+    event_bus: EventBus | None = None,
+    ops_store: OperationsStore | NoOpOperationsStore | None = None,
+    auth_manager: SessionAuthManager | None = None,
 ) -> FastAPI:
     """Factory dell'app FastAPI, utile sia in produzione locale sia nei test."""
     active_settings = settings if settings is not None else apply_persisted_voice_config(get_settings())
     configure_logging(active_settings.log_level)
+
+    active_auth = auth_manager or SessionAuthManager(
+        SessionAuthConfig(
+            auth_mode=active_settings.auth_mode,
+            runtime_mode=active_settings.runtime_mode,
+            configured_token=active_settings.session_token,
+            instance_id=active_settings.instance_id,
+        )
+    )
+    active_event_bus = event_bus or EventBus()
 
     active_provider = provider or create_model_provider(active_settings)
     if memory_manager is not None:
@@ -66,17 +103,98 @@ def create_app(
             extra={"event": "memory_disabled_fallback"},
         )
 
+    app_settings_store = AppSettingsStore(active_settings.resolve_app_settings_path())
+    consolidated_values = app_settings_store.load()
+    res_cfg = consolidated_values.get("resources") if isinstance(consolidated_values.get("resources"), dict) else {}
+    sec_cfg = consolidated_values.get("security") if isinstance(consolidated_values.get("security"), dict) else {}
+
+    if ops_store is not None:
+        active_ops_store: OperationsStore | NoOpOperationsStore = ops_store
+    elif active_settings.resolve_data_dir() is not None:
+        data_dir = active_settings.ensure_data_dirs()
+        assert data_dir is not None
+        active_ops_store = OperationsStore(data_dir=data_dir)
+    else:
+        active_ops_store = NoOpOperationsStore()
+
+    active_audit = AuditService(ops_store=active_ops_store, event_bus=active_event_bus)
+    if app_settings_store.last_migration_backups:
+        active_audit.record(
+            event_type="settings.migrated",
+            outcome="migrated",
+            actor="backend",
+            severity="info",
+            target_summary="settings/app_settings.json",
+            metadata={
+                "schema_version": consolidated_values.get("schema_version"),
+                "migrated_from": list(consolidated_values.get("migrated_from") or []),
+                "backup_count": len(app_settings_store.last_migration_backups),
+            },
+            publish_event=False,
+        )
+
+    active_path_guard = PathGuard(
+        allowed_roots=list(sec_cfg.get("allowed_roots") or []),
+        denied_paths=default_protected_paths(active_settings.resolve_data_dir()),
+    )
+    active_permission_manager = PermissionManager(
+        ops_store=active_ops_store,
+        audit=active_audit,
+        path_guard=active_path_guard,
+        event_bus=active_event_bus,
+        internet_enabled=bool(sec_cfg.get("internet_enabled", False)),
+        approval_ttl_seconds=int(sec_cfg.get("approval_ttl_seconds", 300)),
+        default_confirmations=bool(consolidated_values.get("confirmations", True)),
+    )
+
     if model_router is not None:
         active_router = model_router
+        active_lease_coordinator = active_router.leases
+        active_lease_coordinator.attach_services(audit=active_audit, event_bus=active_event_bus)
+        active_router.attach_persistence(
+            ops_store=active_ops_store,
+            on_config_saved=app_settings_store.sync_router_config,
+        )
     else:
         router_config_path = active_settings.resolve_router_config_path()
-        if router_config_path is not None and router_config_path.is_file():
+        saved_router = consolidated_values.get("router") if isinstance(consolidated_values.get("router"), dict) else None
+        migrated_from = consolidated_values.get("migrated_from") if isinstance(consolidated_values.get("migrated_from"), list) else []
+        if saved_router and ("router.json" in migrated_from or consolidated_values.get("updated_at") is not None):
+            initial_router_cfg = RouterConfig(
+                enabled=bool(saved_router.get("enabled", active_settings.router_enabled)),
+                mode=saved_router.get("mode", active_settings.router_default_mode),
+                manual_model=saved_router.get("manual_model"),
+                speed_quality_bias=float(saved_router.get("speed_quality_bias", 0.5)),
+                keep_loaded_preference=bool(saved_router.get("keep_loaded_preference", True)),
+                stickiness_margin=float(saved_router.get("stickiness_margin", 0.06)),
+                allow_manual_fallback=bool(saved_router.get("allow_manual_fallback", True)),
+                voice_prefer_speed=bool(saved_router.get("voice_prefer_speed", True)),
+            )
+        elif router_config_path is not None and router_config_path.is_file():
             initial_router_cfg = load_persisted_router_config(router_config_path)
         else:
             initial_router_cfg = RouterConfig(
                 enabled=active_settings.router_enabled,
                 mode=active_settings.router_default_mode,
             )
+        hw_monitor = LocalHardwareMonitor(cache_ttl_seconds=active_settings.router_hardware_ttl_seconds)
+        active_lease_coordinator = GpuLeaseCoordinator(
+            hardware_monitor=hw_monitor,
+            config=LeaseConfig(
+                safety_margin_gb=float(res_cfg.get("vram_safety_margin_gb", 1.5)),
+                default_ttl_seconds=float(res_cfg.get("default_lease_ttl_seconds", 120.0)),
+                default_wait_timeout_seconds=float(res_cfg.get("default_wait_timeout_seconds", 15.0)),
+                priorities=dict(res_cfg.get("priorities")) if isinstance(res_cfg.get("priorities"), dict) else {
+                    "voice_rt": 10,
+                    "chat": 20,
+                    "fg_agent": 30,
+                    "bg_agent": 40,
+                    "memory": 40,
+                },
+            ),
+            audit=active_audit,
+            event_bus=active_event_bus,
+        )
         active_router = ModelRouterService(
             discovery=OllamaModelDiscovery(
                 base_url=active_settings.ollama_url,
@@ -84,11 +202,12 @@ def create_app(
                 cache_ttl_seconds=active_settings.router_discovery_ttl_seconds,
             ),
             default_model=active_settings.ollama_model,
-            hardware_monitor=LocalHardwareMonitor(
-                cache_ttl_seconds=active_settings.router_hardware_ttl_seconds
-            ),
+            hardware_monitor=hw_monitor,
             config_path=router_config_path,
             initial_config=initial_router_cfg,
+            lease_coordinator=active_lease_coordinator,
+            ops_store=active_ops_store,
+            on_config_saved=app_settings_store.sync_router_config,
         )
 
     chat_service = ChatService(
@@ -96,17 +215,114 @@ def create_app(
         settings=active_settings,
         memory_manager=active_memory,
         model_router=active_router,
+        lease_coordinator=active_lease_coordinator,
     )
     active_voice_registry = voice_registry or build_default_voice_registry()
     active_voice_service = voice_service or VoiceService(
         settings=active_settings,
         registry=active_voice_registry,
+        lease_coordinator=active_lease_coordinator,
+        on_config_saved=app_settings_store.sync_voice_config,
     )
-    app_settings_store = AppSettingsStore(active_settings.resolve_app_settings_path())
+
+    # F3: Global Kill Switch & Tool Ecosystem
+    active_kill_switch = KillSwitchController(audit=active_audit, event_bus=active_event_bus)
+    resolved_data_dir = active_settings.resolve_data_dir()
+    active_hw_monitor = getattr(active_router, "_hardware_monitor", None) or LocalHardwareMonitor()
+    active_tool_registry = ToolRegistry()
+    for _tool in build_fs_tools(active_path_guard):
+        active_tool_registry.register(_tool)
+    for _tool in build_system_tools(active_hw_monitor, active_kill_switch):
+        active_tool_registry.register(_tool)
+    active_tool_registry.register(PowerShellTool(active_kill_switch))
+    active_tool_registry.register(WindowsUiAutomationTool())
+    for _tool in build_dev_tools(active_path_guard, active_kill_switch):
+        active_tool_registry.register(_tool)
+    for _tool in build_memory_tools(active_memory):
+        active_tool_registry.register(_tool)
+
+    active_tool_engine = ToolExecutionEngine(
+        registry=active_tool_registry,
+        permission_manager=active_permission_manager,
+        kill_switch=active_kill_switch,
+        ops_store=active_ops_store,
+        audit=active_audit,
+        event_bus=active_event_bus,
+    )
+
+    # F4: Web Intelligence & Isolated Browser
+    active_web_policy = WebPolicy()
+    active_web_fetch = SafeWebFetchClient(policy=active_web_policy)
+    active_web_search = SearXNGSearchProvider(base_url=str(sec_cfg.get("searxng_url") or ""))
+    active_browser = IsolatedBrowserAdapter(
+        data_dir=resolved_data_dir,
+        policy=active_web_policy,
+        kill_switch=active_kill_switch,
+    )
+
+    # F5: Autonomous Multi-Agent Orchestrator & Persistent Tasks
+    active_orchestrator = TaskOrchestrator(
+        ops_store=active_ops_store,
+        tool_engine=active_tool_engine,
+        kill_switch=active_kill_switch,
+        audit=active_audit,
+        event_bus=active_event_bus,
+        lease_coordinator=active_lease_coordinator,
+    )
+
+    # F6: Wake Word locale CPU («Jarvis»), Turn Manager (3 modalità) & Proactivity
+    wake_models_dir = (resolved_data_dir / "voice_models" / "wakeword") if resolved_data_dir is not None else None
+    active_wake_word = LocalWakeWordEngine(models_dir=wake_models_dir)
+    active_turn_manager = VoiceTurnManager(
+        mode=active_settings.voice_mode,
+        voice_enabled=active_settings.voice_enabled,
+        mic_enabled=bool(consolidated_values.get("microphone", True)),
+        wake_word_enabled=active_settings.voice_mode == "wake_word",
+    )
+    active_kill_switch.register_hook("voice_turn_manager", lambda reason: active_turn_manager.mute_emergency(reason))
+    active_proactive = ProactiveEngine(
+        ops_store=active_ops_store,
+        event_bus=active_event_bus,
+        enabled=bool(consolidated_values.get("notifications", True)),
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         retry_task: asyncio.Task[object] | None = None
+        runtime_session_id = ""
+        try:
+            interrupted = await asyncio.to_thread(
+                active_ops_store.mark_unclean_sessions_interrupted,
+                current_instance_id=active_auth.instance_id,
+            )
+            runtime_session_id = await asyncio.to_thread(
+                active_ops_store.start_session,
+                instance_id=active_auth.instance_id,
+                app_version=__version__,
+                runtime_mode=active_settings.runtime_mode,
+            )
+            if interrupted > 0:
+                await asyncio.to_thread(
+                    active_ops_store.record_audit_event,
+                    event_type="runtime.unclean_recovery",
+                    outcome="recovered",
+                    severity="warning",
+                    metadata={"interrupted_sessions": interrupted},
+                )
+            active_event_bus.publish(
+                "lifecycle.started",
+                {
+                    "instance_id": active_auth.instance_id,
+                    "version": __version__,
+                    "interrupted_sessions": interrupted,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Inizializzazione sessione operations.db non riuscita",
+                extra={"event": "ops_startup_error"},
+            )
+
         if isinstance(active_memory, SQLiteMemoryManager):
             async def _startup_retry() -> None:
                 try:
@@ -121,20 +337,45 @@ def create_app(
         try:
             yield
         finally:
+            active_event_bus.publish(
+                "lifecycle.stopping",
+                {"instance_id": active_auth.instance_id},
+            )
+            active_event_bus.close()
             if retry_task is not None and not retry_task.done():
                 retry_task.cancel()
+            await active_browser.close()
+            active_wake_word.close()
             await active_voice_service.aclose()
             if isinstance(active_memory, SQLiteMemoryManager):
                 active_memory.close()
+            if runtime_session_id:
+                try:
+                    await asyncio.to_thread(
+                        active_ops_store.end_session,
+                        runtime_session_id,
+                        status="stopped",
+                        exit_reason="graceful_shutdown",
+                    )
+                except Exception:
+                    pass
+            active_ops_store.close()
 
     app = FastAPI(
         title=active_settings.app_name,
         version=__version__,
-        description="Backend locale e indipendente per JARVIS (Chat + Voce V3 + Memoria Personale V4).",
+        description="Backend locale e indipendente per JARVIS (Chat + Voce V3 + Memoria Personale V4 + Foundation v0.4.0 F1).",
         lifespan=lifespan,
     )
 
     app.state.settings = active_settings
+    app.state.auth_manager = active_auth
+    app.state.event_bus = active_event_bus
+    app.state.ops_store = active_ops_store
+    app.state.audit_service = active_audit
+    app.state.path_guard = active_path_guard
+    app.state.permission_manager = active_permission_manager
+    app.state.gpu_lease_coordinator = active_lease_coordinator
     app.state.app_settings_store = app_settings_store
     app.state.provider = active_provider
     app.state.memory_manager = active_memory
@@ -142,15 +383,39 @@ def create_app(
     app.state.chat_service = chat_service
     app.state.voice_registry = active_voice_registry
     app.state.voice_service = active_voice_service
+    app.state.kill_switch = active_kill_switch
+    app.state.tool_registry = active_tool_registry
+    app.state.tool_engine = active_tool_engine
+    app.state.web_policy = active_web_policy
+    app.state.web_fetch_client = active_web_fetch
+    app.state.web_search_provider = active_web_search
+    app.state.browser_adapter = active_browser
+    app.state.task_orchestrator = active_orchestrator
+    app.state.wake_word_engine = active_wake_word
+    app.state.voice_turn_manager = active_turn_manager
+    app.state.proactive_engine = active_proactive
 
+    # Ordine middleware Starlette: l'ultimo aggiunto viene eseguito per primo.
+    # 1) request_context_middleware (outermost) -> assegna X-Request-Id anche ai 401
+    # 2) CORSMiddleware -> gestisce OPTIONS preflight e header CORS anche su errori 401
+    # 3) SessionAuthMiddleware -> impone Bearer token su tutte le route /api/*
+    app.add_middleware(SessionAuthMiddleware, auth_manager=active_auth)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.cors_origin_list,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept", "X-Request-Id", "X-Jarvis-Turn-Id"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Last-Event-ID",
+            "X-Request-Id",
+            "X-Jarvis-Turn-Id",
+        ],
         expose_headers=[
             "X-Request-Id",
+            "X-Jarvis-Instance-Id",
             "X-Jarvis-Conversation-Id",
             "X-Jarvis-Message-Id",
             "X-Jarvis-Provider",

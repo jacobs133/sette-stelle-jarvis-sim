@@ -118,6 +118,8 @@ class VoiceService:
         tts_provider: TextToSpeechProvider | None = None,
         vad_provider: VoiceActivityDetector | None = None,
         session_manager: VoiceSessionManager | None = None,
+        lease_coordinator: object | None = None,
+        on_config_saved: object | None = None,
     ) -> None:
         self._settings = settings
         self._registry = registry or build_default_voice_registry()
@@ -126,7 +128,37 @@ class VoiceService:
         self._injected_tts = tts_provider
         self._injected_vad = vad_provider
         self._injected_session_manager = session_manager
+        self._leases = lease_coordinator
+        self._on_config_saved = on_config_saved
         self._build_components()
+
+    async def _acquire_voice_lease(self, *, owner: str, model: str | None) -> str | None:
+        coord = self._leases
+        if coord is None or not hasattr(coord, "acquire"):
+            return None
+        # Su CPU non riserviamo VRAM, ma tracciamo il turno vocale a priorità massima (voice_rt).
+        requested_vram = 1.5 if self._settings.voice_device in {"cuda", "auto"} else 0.0
+        try:
+            res = await coord.acquire(
+                workload="voice_rt",
+                owner=owner,
+                model=model,
+                requested_vram_gb=requested_vram,
+                wait_timeout_seconds=3.0,
+            )
+            return str(res.lease.id) if res.lease is not None else None
+        except Exception:
+            return None
+
+    def _release_voice_lease(self, lease_id: str | None, *, reason: str = "voice_completed") -> None:
+        if not lease_id:
+            return
+        coord = self._leases
+        if coord is not None and hasattr(coord, "release"):
+            try:
+                coord.release(lease_id, reason=reason)
+            except Exception:
+                pass
 
     def _build_components(self) -> None:
         self._init_errors.clear()
@@ -405,9 +437,16 @@ class VoiceService:
                 vad_probability=vad_probability,
             )
 
-        result = await self._stt.transcribe(
-            TranscriptionRequest(audio=audio, language=language or self._settings.voice_language)
+        voice_lease_id = await self._acquire_voice_lease(
+            owner=f"voice_stt:{active_turn_id or 'ptt'}",
+            model=f"whisper:{self._settings.voice_stt_model}",
         )
+        try:
+            result = await self._stt.transcribe(
+                TranscriptionRequest(audio=audio, language=language or self._settings.voice_language)
+            )
+        finally:
+            self._release_voice_lease(voice_lease_id, reason="voice_stt_done")
 
         if self._is_turn_cancelled(active_turn_id):
             return VoiceTranscribeResponse(
@@ -445,14 +484,21 @@ class VoiceService:
             raise JarvisError("Turno vocale interrotto.", code="voice_turn_cancelled", status_code=409)
 
         effective_speed = speed if speed is not None else self._settings.voice_tts_speed
-        result = await self._tts.synthesize(
-            SpeechSynthesisRequest(
-                text=text,
-                voice=voice or self._settings.voice_tts_voice,
-                language=language or self._settings.voice_language,
-                speed=max(0.6, min(1.6, float(effective_speed))),
-            )
+        tts_lease_id = await self._acquire_voice_lease(
+            owner=f"voice_tts:{turn_id or 'tts'}",
+            model=f"piper:{voice or self._settings.voice_tts_voice}",
         )
+        try:
+            result = await self._tts.synthesize(
+                SpeechSynthesisRequest(
+                    text=text,
+                    voice=voice or self._settings.voice_tts_voice,
+                    language=language or self._settings.voice_language,
+                    speed=max(0.6, min(1.6, float(effective_speed))),
+                )
+            )
+        finally:
+            self._release_voice_lease(tts_lease_id, reason="voice_tts_done")
 
         if self._is_turn_cancelled(turn_id):
             raise JarvisError("Turno vocale interrotto.", code="voice_turn_cancelled", status_code=409)
@@ -549,27 +595,30 @@ class VoiceService:
             else:
                 self._settings = new_settings
 
+            persisted_payload = {
+                "enabled": self._settings.voice_enabled,
+                "stt_provider": self._settings.voice_stt_provider,
+                "tts_provider": self._settings.voice_tts_provider,
+                "vad_provider": self._settings.voice_vad_provider,
+                "stt_model": self._settings.voice_stt_model,
+                "tts_voice": self._settings.voice_tts_voice,
+                "tts_speed": self._settings.voice_tts_speed,
+                "tts_volume": self._settings.voice_tts_volume,
+                "language": self._settings.voice_language,
+                "device": self._settings.voice_device,
+                "mode": self._settings.voice_mode,
+                "vad_threshold": self._settings.voice_vad_threshold,
+                "max_audio_seconds": self._settings.voice_max_audio_seconds,
+                "microphone_device_id": self._settings.voice_microphone_device_id,
+            }
             config_path = self._settings.resolve_voice_config_path()
             if config_path is not None:
-                save_persisted_voice_config(
-                    config_path,
-                    {
-                        "enabled": self._settings.voice_enabled,
-                        "stt_provider": self._settings.voice_stt_provider,
-                        "tts_provider": self._settings.voice_tts_provider,
-                        "vad_provider": self._settings.voice_vad_provider,
-                        "stt_model": self._settings.voice_stt_model,
-                        "tts_voice": self._settings.voice_tts_voice,
-                        "tts_speed": self._settings.voice_tts_speed,
-                        "tts_volume": self._settings.voice_tts_volume,
-                        "language": self._settings.voice_language,
-                        "device": self._settings.voice_device,
-                        "mode": self._settings.voice_mode,
-                        "vad_threshold": self._settings.voice_vad_threshold,
-                        "max_audio_seconds": self._settings.voice_max_audio_seconds,
-                        "microphone_device_id": self._settings.voice_microphone_device_id,
-                    },
-                )
+                save_persisted_voice_config(config_path, persisted_payload)
+            if callable(self._on_config_saved):
+                try:
+                    self._on_config_saved(persisted_payload)
+                except Exception:
+                    pass
 
         return self.get_config()
 

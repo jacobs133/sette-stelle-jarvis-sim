@@ -119,11 +119,48 @@ class ChatService:
         settings: Settings,
         memory_manager: MemoryManager | None = None,
         model_router: ModelRouterService | None = None,
+        lease_coordinator: object | None = None,
     ) -> None:
         self._provider = provider
         self._settings = settings
         self._memory: MemoryManager = memory_manager or NoOpMemoryManager()
         self._router: ModelRouterService | None = model_router
+        self._leases = lease_coordinator if lease_coordinator is not None else getattr(model_router, "leases", None)
+
+    async def _acquire_chat_lease(self, *, model_name: str, input_mode: str, owner: str) -> str | None:
+        coord = self._leases
+        if coord is None or not hasattr(coord, "acquire"):
+            return None
+        workload = "voice_rt" if input_mode == "voice" else "chat"
+        vram_gb = 6.0
+        if self._router is not None and hasattr(self._router, "estimate_model_vram"):
+            try:
+                vram_gb = await self._router.estimate_model_vram(model_name)
+            except Exception:
+                vram_gb = 6.0
+        try:
+            lease_result = await coord.acquire(
+                workload=workload,
+                owner=owner,
+                model=model_name,
+                requested_vram_gb=vram_gb,
+                wait_timeout_seconds=10.0,
+            )
+            if lease_result.lease is not None:
+                return str(lease_result.lease.id)
+        except Exception:
+            pass
+        return None
+
+    def _release_chat_lease(self, lease_id: str | None, *, reason: str = "chat_completed") -> None:
+        if not lease_id:
+            return
+        coord = self._leases
+        if coord is not None and hasattr(coord, "release"):
+            try:
+                coord.release(lease_id, reason=reason)
+            except Exception:
+                pass
 
     def _resolve_model_label(self, request: ChatRequest) -> str:
         if request.model and self._settings.allow_model_override:
@@ -386,7 +423,15 @@ class ChatService:
             gen_request, context_mode, chunks_total, chunks_sent = self._build_generation_request(
                 request, conversation_id, memory_context
             )
-            result = await self._provider.generate(gen_request)
+            lease_id = await self._acquire_chat_lease(
+                model_name=self._resolve_model_label(request),
+                input_mode=request.input_mode,
+                owner=f"chat:{conversation_id[:8]}",
+            )
+            try:
+                result = await self._provider.generate(gen_request)
+            finally:
+                self._release_chat_lease(lease_id, reason="chat_completed")
         else:
             fallback_used = decision.fallback_used
             fallback_reason = decision.fallback_reason
@@ -398,6 +443,11 @@ class ChatService:
                     conversation_id,
                     memory_context,
                     selected_model=candidate,
+                )
+                lease_id = await self._acquire_chat_lease(
+                    model_name=candidate,
+                    input_mode=request.input_mode,
+                    owner=f"chat:{conversation_id[:8]}",
                 )
                 try:
                     result = await self._provider.generate(gen_request)
@@ -421,6 +471,8 @@ class ChatService:
                             "error_code": exc.code,
                         },
                     )
+                finally:
+                    self._release_chat_lease(lease_id, reason="chat_attempt_done")
             if result is None:
                 assert last_error is not None
                 raise last_error
@@ -635,6 +687,11 @@ class ChatService:
         )
 
         active_iter = provider_iter
+        stream_lease_id = await self._acquire_chat_lease(
+            model_name=selected_model,
+            input_mode=request.input_mode,
+            owner=f"chat_stream:{conversation_id[:8]}",
+        )
 
         async def _iter_chunks() -> AsyncIterator[str]:
             collected: list[str] = []
@@ -687,6 +744,10 @@ class ChatService:
                 )
                 raise
             finally:
+                self._release_chat_lease(
+                    stream_lease_id,
+                    reason="stream_cancelled" if cancelled else ("stream_completed" if completed else "stream_error"),
+                )
                 close_fn = getattr(active_iter, "aclose", None)
                 if callable(close_fn):
                     await close_fn()

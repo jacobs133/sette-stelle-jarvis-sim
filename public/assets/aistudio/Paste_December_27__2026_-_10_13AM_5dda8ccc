@@ -1,0 +1,1041 @@
+ JARVIS v0.4.0 — MASTER IMPLEMENTATION PROMPT
+## Sviluppo integrale F2–F7 | Release unica | Local-first | Maximum Autonomy
+
+Agisci come un intero team senior composto da:
+- Software Architect.
+- Senior Python Backend Engineer.
+- Senior React/TypeScript Engineer.
+- Senior Rust/Tauri Engineer.
+- AI/ML Engineer.
+- Windows Systems Engineer.
+- Cybersecurity Engineer.
+- QA & Release Engineer.
+
+Il tuo compito è completare integralmente JARVIS v0.4.0, trasformandolo da assistente AI locale con chat, voce e memoria in un vero assistente personale autonomo, capace di comprendere obiettivi, pianificare attività, utilizzare strumenti, interagire con il sistema operativo e il web, gestire agenti specializzati e comunicare naturalmente con l'utente.
+
+Non devi limitarti a progettare o descrivere l'architettura: devi implementare concretamente il software nel workspace.
+
+---
+
+# 1. CONTESTO DEL PROGETTO
+
+Repository GitHub:
+https://github.com/jacobs133/sette-stelle-jarvis-sim
+
+Versione di partenza: JARVIS 0.3.5.
+
+La F1 (Hardening & Foundation) è già stata implementata nel workspace.
+
+Comprende:
+- Autenticazione loopback per-sessione con token casuale a 256 bit.
+- Autenticazione obbligatoria delle API.
+- Instance ID.
+- EventBus asincrono.
+- SSE con replay Last-Event-ID.
+- operations.db separato.
+- Recupero delle sessioni interrotte.
+- Watchdog con backoff e limite di riavvii.
+- Rotazione dei log.
+- Telemetria hardware con psutil.
+- Client frontend autenticato.
+
+La F1 deve essere considerata parte integrante del progetto.
+
+Non riscriverla inutilmente, non rimuoverla e non sostituirla con implementazioni semplificate.
+
+Prima di procedere, analizza il workspace reale e individua le funzionalità già implementate. Non presumere che il codice descritto nei report precedenti sia necessariamente identico a quello presente nei file.
+
+## Hardware di riferimento
+
+Windows 11 desktop:
+- NVIDIA RTX 4090, 24 GB VRAM.
+- Intel Core i9-14900KS.
+- 128 GB RAM.
+- SSD NVMe 2 TB.
+- Ollama locale.
+
+Modello principale attualmente disponibile:
+- Qwen 3.5 27B.
+
+Sono presenti anche altri modelli locali attraverso Ollama.
+
+Progetta il software in modo che possa sfruttare questo hardware, ma non vincolarlo esclusivamente a questa configurazione.
+
+## Tecnologie esistenti
+
+Preserva lo stack già presente:
+- Python e FastAPI per il backend.
+- React e TypeScript per il frontend.
+- Tauri 2 e Rust per l'applicazione desktop.
+- Ollama per i modelli locali.
+- SQLite per memoria, conversazioni e operazioni.
+- GitHub Actions per build e release.
+- Tauri Updater per gli aggiornamenti firmati.
+
+Non sostituire tecnologie funzionanti senza una motivazione tecnica concreta.
+
+---
+
+# 2. VISIONE E OBIETTIVO FINALE
+
+JARVIS deve diventare un assistente personale AI realmente autonomo.
+
+L'utente deve poter parlare o scrivere normalmente, per esempio:
+
+- "Organizzami la giornata."
+- "Cerca le informazioni più recenti su questo argomento."
+- "Analizza questi documenti e prepara un riepilogo."
+- "Trova il problema nel mio progetto."
+- "Organizza questi file."
+- "Apri il browser, cerca le informazioni e confronta i risultati."
+- "Ricordami questa cosa."
+- "Controlla come sta andando il mio computer."
+- "Prepara un piano per completare questo progetto."
+
+JARVIS deve poter:
+1. Comprendere la richiesta.
+2. Recuperare il contesto personale pertinente.
+3. Stabilire se occorre utilizzare strumenti.
+4. Pianificare una sequenza di operazioni.
+5. Selezionare i modelli e gli agenti più adatti.
+6. Richiedere le autorizzazioni necessarie.
+7. Eseguire le operazioni.
+8. Controllare i risultati.
+9. Recuperare dagli errori.
+10. Comunicare il risultato all'utente.
+11. Aggiornare la memoria quando opportuno.
+
+L'obiettivo è ottenere un assistente che lavori realmente, non un chatbot che si limita a simulare attività.
+
+## Principi fondamentali
+
+- Local-first.
+- Offline funzionante per tutte le funzionalità locali.
+- Internet opzionale e disattivato per impostazione predefinita.
+- Nessuna API cloud obbligatoria.
+- Massima autonomia compatibile con la sicurezza.
+- Interfaccia desktop nativa tramite Tauri.
+- Memoria personale persistente e controllabile.
+- Modelli AI selezionati automaticamente.
+- Strumenti reali, non simulazioni.
+- Architettura modulare ed estendibile.
+- Possibilità futura di supportare macOS, Linux, Android e iOS.
+
+---
+
+# 3. REGOLE DI SVILUPPO
+
+Queste regole sono obbligatorie per tutte le fasi.
+
+### 3.1 Implementazione reale
+
+Non creare:
+- Pulsanti dimostrativi.
+- Dashboard con dati inventati.
+- Agenti che simulano di lavorare.
+- Strumenti che restituiscono risultati fittizi.
+- API prive di implementazione.
+- Placeholder presentati come funzionalità complete.
+
+Ogni funzionalità dichiarata completata deve avere un comportamento reale.
+
+Se una funzionalità non può essere completata per una limitazione tecnica, implementa ciò che è possibile e documenta chiaramente la parte mancante.
+
+### 3.2 Preservazione
+
+Non eliminare o compromettere:
+- Chat e streaming.
+- Ollama.
+- Intelligent Model Router.
+- Push-to-Talk.
+- Faster-Whisper.
+- Piper.
+- Silero VAD.
+- Memoria personale.
+- Archivio conversazioni.
+- Settings.
+- Autenticazione F1.
+- EventBus.
+- operations.db.
+- Watchdog.
+- Tauri Updater.
+
+Preserva tutti i dati esistenti.
+
+Non cancellare, ricreare o sovrascrivere database personali.
+
+### 3.3 Sviluppo sequenziale autonomo
+
+Devi implementare F2, poi F3, F4, F5, F6 e infine F7.
+
+Non aspettare una nuova approvazione dell'utente dopo ogni fase.
+
+Puoi correggere autonomamente problemi introdotti dal tuo stesso codice e problemi preesistenti strettamente necessari per integrare le nuove funzionalità.
+
+Non interrompere il lavoro per chiedere conferma su normali decisioni implementative.
+
+Se trovi una decisione realmente bloccante, scegli l'opzione più sicura e coerente con questa architettura, documentando la scelta.
+
+### 3.4 Gestione delle interruzioni
+
+Il lavoro potrebbe essere interrotto per limiti di utilizzo o durata della sessione.
+
+Devi quindi mantenere continuamente aggiornato:
+
+`IMPLEMENTATION_STATUS.md`
+
+Questo documento deve contenere:
+- Versione di partenza.
+- Fase corrente.
+- Fasi completate.
+- Fasi ancora da implementare.
+- File creati e modificati.
+- Architettura effettivamente presente.
+- Funzionalità operative.
+- Problemi aperti.
+- Decisioni architetturali già prese.
+- Ultima attività completata.
+- Prossimo intervento preciso.
+- Verifiche già effettuate.
+
+Aggiorna il documento dopo ogni fase e ogni checkpoint significativo.
+
+Mantieni anche una documentazione architetturale complessiva.
+
+Se il lavoro viene interrotto, alla sessione successiva leggi prima questi documenti, analizza il workspace e riprendi esattamente dal punto raggiunto.
+
+Non ricominciare le fasi già completate.
+
+Non dichiarare completato un lavoro soltanto perché il documento lo indica: confrontalo sempre con il codice effettivo.
+
+### 3.5 Versioning
+
+La release finale sarà esclusivamente:
+
+**JARVIS v0.4.0**
+
+F1–F7 sono fasi interne.
+
+Non creare release intermedie, tag o installer intermedi.
+
+Non pubblicare versioni parziali.
+
+Mantieni la versione pubblica 0.3.5 durante lo sviluppo e porta il progetto a 0.4.0 soltanto nella fase finale di release.
+
+Non effettuare operazioni Git distruttive.
+
+Il workspace potrebbe non avere una directory `.git`: non fingere di aver sincronizzato o pubblicato il codice su GitHub.
+
+---
+
+# 4. F2 — PERMISSION MANAGER & RESOURCE LEASES
+
+Implementa un sistema centralizzato di autorizzazione e gestione delle risorse.
+
+## Permission Manager
+
+Il backend deve decidere in modo deterministico se un'operazione può essere eseguita.
+
+Il modello AI non può:
+- Concedersi permessi.
+- Modificare le policy.
+- Ignorare le autorizzazioni.
+- Autorizzare autonomamente operazioni sensibili.
+
+Tre livelli:
+
+**LOW**
+- Operazioni a basso rischio.
+- Possibile esecuzione automatica secondo le policy.
+
+**MEDIUM**
+- Operazioni con effetti limitati e reversibili.
+- Richiedono grant e policy esplicite.
+- Conferma quando necessario.
+
+**HIGH**
+- Operazioni sensibili, distruttive o con conseguenze significative.
+- Richiedono sempre conferma esplicita tramite interfaccia grafica.
+- Conferma riferita alla singola operazione.
+- Nessuna autorizzazione permanente.
+- Nessuna approvazione esclusivamente vocale.
+- Nessuna approvazione da parte di un agente o del modello.
+
+Implementa:
+- Policy centralizzate.
+- Grant temporanei e limitati.
+- Scadenze.
+- Revoca immediata.
+- Revoca globale.
+- Audit log.
+- Storico delle autorizzazioni.
+- Controllo dell'ambito di ogni operazione.
+
+## Path Guard
+
+Proteggi il filesystem contro:
+- Path traversal.
+- Symlink e junction.
+- Percorsi UNC non autorizzati.
+- Accessi fuori dall'ambito consentito.
+- Directory critiche.
+- Race condition tra verifica e utilizzo dei percorsi.
+
+Implementa canonicalizzazione e controlli di sicurezza compatibili con Windows.
+
+## Resource Lease Manager
+
+Implementa un coordinatore reale per CPU, RAM, GPU e VRAM.
+
+Priorità iniziali:
+1. Voce e interazione diretta.
+2. Chat.
+3. Agenti in foreground.
+4. Operazioni in background.
+
+Integra il coordinatore con Ollama e Intelligent Model Router.
+
+Considera i modelli mantenuti in VRAM da Ollama anche dopo la fine delle richieste.
+
+Implementa:
+- Prenotazione e rilascio delle risorse.
+- Lease con timeout.
+- Code con priorità.
+- Gestione concorrenza.
+- Prevenzione deadlock.
+- Prevenzione OOM.
+- Gestione cancellazioni e crash.
+- Monitoraggio delle risorse effettive.
+- Strategie di attesa e fallback.
+
+Non dichiarare VRAM libera senza una verifica attendibile.
+
+## Settings centralizzati
+
+Consolida:
+- app_settings.json
+- voice.json
+- router.json
+- updater.json
+
+Crea un sistema tipizzato con:
+- Schema.
+- Validazione.
+- Migrazioni.
+- Scrittura atomica.
+- Backup preventivo.
+- Compatibilità con configurazioni precedenti.
+
+Non perdere impostazioni esistenti.
+
+---
+
+# 5. F3 — TOOL ECOSYSTEM & OS AUTOMATION
+
+Questa fase deve trasformare JARVIS in un assistente capace di utilizzare realmente il computer.
+
+Implementa un ecosistema modulare di strumenti.
+
+Architettura consigliata:
+
+- Tool Registry.
+- Tool Discovery.
+- Tool Execution Engine.
+- Tool Contracts.
+- Tool Result Normalization.
+- Tool Lifecycle Management.
+- Tool Permission Enforcement.
+
+Ogni strumento deve dichiarare:
+- Nome.
+- Descrizione.
+- Parametri.
+- Risultato.
+- Categoria.
+- Rischio.
+- Permessi richiesti.
+- Timeout.
+- Possibilità di cancellazione.
+- Eventuali effetti collaterali.
+
+## Strumenti Windows
+
+Implementa strumenti reali per:
+
+### Applicazioni e processi
+- Elencare applicazioni e processi.
+- Aprire applicazioni.
+- Chiudere applicazioni.
+- Monitorare processi.
+- Ottenere informazioni sul sistema.
+
+### File e cartelle
+- Cercare file.
+- Leggere documenti.
+- Analizzare contenuti.
+- Creare cartelle.
+- Copiare e spostare file.
+- Rinominare file.
+- Organizzare directory.
+- Creare documenti.
+
+Le operazioni di modifica devono passare attraverso Path Guard e Permission Manager.
+
+Le operazioni distruttive richiedono conferma HIGH.
+
+### Interazione con applicazioni
+
+Implementa un sistema per interagire con applicazioni Windows mediante strumenti appropriati:
+- Windows UI Automation.
+- API native quando disponibili.
+- Interazione con finestre.
+- Lettura dello stato delle applicazioni.
+- Input controllato.
+
+Mouse e tastiera devono essere utilizzabili soltanto attraverso un sistema di esecuzione autorizzato.
+
+### PowerShell
+
+Implementa un adapter per PowerShell.
+
+Requisiti:
+- Esecuzione non amministrativa.
+- Nessuna elevazione UAC automatica.
+- Timeout.
+- Cancellazione.
+- Output strutturato.
+- Logging.
+- Controllo delle autorizzazioni.
+- Blocco di comandi pericolosi o non autorizzati.
+
+Non consentire al modello AI di eseguire comandi arbitrari senza passare dal Permission Manager.
+
+### Sicurezza OS
+
+- Nessuna esecuzione automatica come amministratore.
+- Nessuna escalation privilegi.
+- Nessuna esecuzione nascosta di operazioni sensibili.
+- Kill Switch globale.
+- Cancellazione dei processi figli.
+- Tracciamento delle operazioni.
+
+Il Kill Switch deve fermare immediatamente, per quanto tecnicamente possibile:
+- Agenti.
+- Task attivi.
+- Subprocess.
+- Browser automation.
+- Registrazione vocale.
+- Richieste AI.
+- Operazioni in background.
+
+---
+
+# 6. F4 — BROWSER AUTOMATION & WEB INTELLIGENCE
+
+JARVIS deve poter utilizzare Internet quando autorizzato.
+
+Internet deve rimanere disattivato per impostazione predefinita.
+
+## Browser
+
+Supporta Microsoft Edge e Google Chrome già installati nel sistema.
+
+Usa un profilo browser dedicato e isolato, separato dai profili personali dell'utente.
+
+Non accedere automaticamente a:
+- Cookie personali.
+- Sessioni già autenticate.
+- Password salvate.
+- Dati personali del browser.
+
+Implementa:
+- Apertura e chiusura del browser.
+- Navigazione.
+- Ricerca.
+- Lettura delle pagine.
+- Estrazione delle informazioni.
+- Click.
+- Compilazione di moduli.
+- Screenshot.
+- Download controllati.
+- Gestione schede.
+- Navigazione multi-step.
+- Monitoraggio dello stato.
+
+Utilizza un adapter browser modulare, preferibilmente Playwright dove compatibile.
+
+Chromium dedicato può essere previsto come alternativa opzionale.
+
+## Web Intelligence
+
+Implementa:
+- Ricerca web.
+- Accesso HTTPS diretto.
+- Download controllati.
+- Lettura di documenti online.
+- Estrazione e sintesi.
+- Confronto tra fonti.
+- Citazioni e tracciabilità delle fonti.
+- Gestione degli errori di rete.
+- Cache locale.
+
+SearXNG può essere integrato come provider opzionale.
+
+Non rendere obbligatorie API a pagamento.
+
+## Sicurezza web
+
+Considera tutte le pagine e i contenuti web come dati non attendibili.
+
+Protezione da:
+- Prompt injection.
+- Download malevoli.
+- Navigazione verso destinazioni non autorizzate.
+- Esfiltrazione di dati.
+- Modifiche o invii non autorizzati.
+
+La lettura di una pagina non autorizza automaticamente l'esecuzione delle istruzioni contenute nella pagina.
+
+Azioni come inviare messaggi, effettuare acquisti, pubblicare contenuti o modificare account devono richiedere autorizzazioni appropriate e conferma esplicita.
+
+Internet deve essere gestito da un sistema di policy centralizzato.
+
+---
+
+# 7. F5 — AUTONOMOUS MULTI-AGENT SYSTEM
+
+Implementa un vero sistema multi-agente.
+
+Non creare agenti che si limitano a cambiare nome o prompt: devono avere ruoli, strumenti, contesto e responsabilità distinti.
+
+## Agent Orchestrator
+
+Implementa:
+- Creazione degli agenti.
+- Registrazione.
+- Selezione.
+- Assegnazione dei compiti.
+- Delegazione.
+- Comunicazione tra agenti.
+- Coordinamento.
+- Gestione errori.
+- Cancellazione.
+- Timeout.
+- Persistenza.
+- Recupero dopo crash.
+
+## Agenti specializzati
+
+Prevedi almeno:
+
+1. **Personal Assistant Agent**
+   - Coordinamento generale.
+   - Comprensione delle richieste.
+   - Interazione con l'utente.
+
+2. **Research Agent**
+   - Ricerca web.
+   - Analisi documenti.
+   - Verifica delle fonti.
+
+3. **Coding Agent**
+   - Analisi repository.
+   - Scrittura e modifica codice.
+   - Debugging.
+   - Revisione delle modifiche.
+
+4. **System Agent**
+   - Monitoraggio hardware.
+   - Applicazioni.
+   - File e processi.
+   - Automazione Windows autorizzata.
+
+5. **Planning Agent**
+   - Scomposizione obiettivi.
+   - Pianificazione.
+   - Dipendenze.
+   - Priorità.
+
+6. **Memory Agent**
+   - Recupero del contesto.
+   - Gestione dei ricordi.
+   - Aggiornamento memoria.
+
+7. **Verification Agent**
+   - Controllo dei risultati.
+   - Verifica delle operazioni.
+   - Individuazione di errori e incongruenze.
+
+Gli agenti devono essere estendibili.
+
+## Task Orchestrator
+
+Implementa:
+- Task semplici e complessi.
+- Subtask.
+- Dipendenze.
+- Execution Plan.
+- Checkpoint.
+- Stato persistente.
+- Retry controllati.
+- Timeout.
+- Cancellazione.
+- Priorità.
+- Progress tracking.
+- Recupero dopo crash.
+
+Stati:
+- pending
+- planning
+- running
+- waiting_approval
+- paused
+- completed
+- failed
+- cancelled
+- interrupted
+
+## Autonomia
+
+JARVIS deve poter pianificare e svolgere attività multi-step senza chiedere continuamente conferma per ogni operazione a basso rischio.
+
+Deve comunque rispettare sempre Permission Manager.
+
+Non ripetere automaticamente operazioni non idempotenti dopo un crash quando il loro esito è incerto.
+
+In questi casi recupera lo stato e chiedi conferma.
+
+Gli agenti non possono concedersi permessi reciprocamente.
+
+Il coordinatore non può aggirare le policy.
+
+## Interfaccia
+
+Implementa:
+- Visualizzazione agenti.
+- Task attivi.
+- Task completati.
+- Progressi.
+- Piano di esecuzione.
+- Attività in attesa di autorizzazione.
+- Errori.
+- Log.
+- Possibilità di interrompere o annullare.
+
+Nessun dato dimostrativo.
+
+---
+
+# 8. F6 — CONTINUOUS VOICE & PROACTIVITY
+
+Estendi il sistema vocale V3 già funzionante.
+
+Non sostituire Faster-Whisper, Piper o Silero VAD senza una motivazione tecnica concreta.
+
+## Wake Word
+
+Implementa wake word locale tramite openWakeWord su CPU, con modello locale.
+
+L'utente deve poter:
+- Attivare o disattivare wake word.
+- Configurare la sensibilità.
+- Scegliere la modalità di ascolto.
+- Configurare il comportamento dopo l'attivazione.
+
+Push-to-Talk deve rimanere sempre disponibile.
+
+## Conversazione continua
+
+Implementa:
+- Riconoscimento vocale.
+- Voice Activity Detection.
+- Gestione turni.
+- Risposte vocali.
+- Interruzione immediata della risposta.
+- Rilevamento della fine del turno.
+- Gestione del rumore.
+- Cancellazione delle richieste.
+- Conversazione continua.
+
+La voce deve integrarsi con ChatService, Model Router, memoria e agenti.
+
+## Proattività
+
+Implementa notifiche locali e attività proattive controllabili.
+
+Esempi:
+- Promemoria.
+- Avvisi relativi a task.
+- Notifiche di completamento.
+- Errori rilevanti.
+- Informazioni richieste periodicamente.
+- Eventi di sistema importanti.
+
+Nessuna sorveglianza indiscriminata.
+
+Nessun accesso a microfono, webcam o file senza configurazione e autorizzazione appropriate.
+
+L'utente deve poter disattivare completamente le funzionalità proattive.
+
+---
+
+# 9. F7 — INTEGRATION, SECURITY, TESTING & RELEASE
+
+Questa è la fase conclusiva.
+
+Integra tutte le componenti F1–F6 e risolvi i problemi emersi.
+
+## 9.1 Integrazione
+
+Verifica che i seguenti sistemi lavorino insieme:
+
+- Chat.
+- Streaming.
+- Ollama.
+- Intelligent Model Router.
+- Resource Lease Manager.
+- Push-to-Talk.
+- Wake Word.
+- TTS.
+- STT.
+- VAD.
+- Memoria personale.
+- Archivio conversazioni.
+- Permission Manager.
+- Path Guard.
+- Tool Ecosystem.
+- Windows Automation.
+- Browser.
+- Web Intelligence.
+- Multi-Agent System.
+- Task Orchestrator.
+- EventBus.
+- operations.db.
+- Settings.
+- Tauri Updater.
+
+Evita duplicazioni e sistemi scollegati.
+
+## 9.2 Interfaccia finale
+
+Rendi l'applicazione coerente, moderna e professionale.
+
+Deve trasmettere la sensazione di un vero assistente AI avanzato, non di una semplice dashboard amministrativa.
+
+Organizza le sezioni in modo intuitivo:
+
+- Home.
+- Chat.
+- Voce.
+- Memoria.
+- Agenti.
+- Task.
+- Strumenti.
+- Browser.
+- Sistema.
+- Autorizzazioni.
+- Impostazioni.
+
+Implementa:
+- Stato del sistema.
+- Modello attivo.
+- Attività in corso.
+- Stato voce.
+- Risorse hardware.
+- Agenti attivi.
+- Task.
+- Notifiche.
+- Controllo rapido.
+- Kill Switch.
+
+Mantieni un'interfaccia elegante, tecnologica, reattiva e adatta a un'applicazione desktop.
+
+Evita schermate sovraccariche di testo.
+
+Tutte le informazioni visualizzate devono provenire dallo stato reale del sistema.
+
+## 9.3 Memoria personale
+
+Preserva il sistema di memoria V4.
+
+JARVIS deve distinguere:
+- Fatti dichiarati.
+- Preferenze.
+- Ipotesi.
+- Inferenze.
+- Informazioni temporanee.
+
+Deve poter recuperare il contesto pertinente durante chat, task e attività degli agenti.
+
+Mantieni la distinzione tra:
+- Memoria personale a lungo termine.
+- Archivio integrale delle conversazioni.
+- Database operativo.
+
+L'utente deve poter consultare, modificare, esportare e cancellare i propri ricordi.
+
+## 9.4 Sicurezza
+
+Esegui una revisione complessiva.
+
+Controlla:
+- Autenticazione per-sessione.
+- Protezione API.
+- Permessi.
+- Path Guard.
+- Prompt injection.
+- Browser isolation.
+- Gestione segreti.
+- Processi figli.
+- PowerShell.
+- Database.
+- Audit.
+- Kill Switch.
+- Recupero dopo crash.
+- Aggiornamenti firmati.
+
+Nessun agente deve poter bypassare il Permission Manager.
+
+Nessun componente deve poter elevare autonomamente i privilegi.
+
+## 9.5 Test completi
+
+Concentra qui la campagna completa di test.
+
+Esegui:
+- Test Python.
+- Test TypeScript.
+- Test Rust.
+- Build frontend.
+- Build Tauri Windows.
+- Packaging PyInstaller.
+- Test API.
+- Test autenticazione.
+- Test SSE.
+- Test database.
+- Test memoria.
+- Test chat.
+- Test Model Router.
+- Test voce.
+- Test Resource Leases.
+- Test Permission Manager.
+- Test strumenti.
+- Test browser.
+- Test agenti.
+- Test Task Orchestrator.
+- Test Kill Switch.
+- Test aggiornamenti.
+
+Esegui test reali su Windows quando disponibili.
+
+Non dichiarare superati test che non hai potuto eseguire.
+
+Se l'ambiente AI Studio non dispone di Windows, Rust o hardware necessario, documenta chiaramente le verifiche mancanti e prepara la build per la verifica sul PC dell'utente.
+
+Correggi automaticamente gli errori individuati.
+
+## 9.6 Installer e aggiornamenti
+
+Prepara la release definitiva:
+
+**JARVIS v0.4.0**
+
+Requisiti:
+- Installer Windows NSIS.
+- Backend incluso.
+- Dipendenze necessarie incluse.
+- Modelli AI esclusi dall'installer.
+- Dati utente preservati.
+- Updater Tauri firmato.
+- Release notes.
+- Manifest di aggiornamento.
+- Compatibilità con le chiavi di firma già configurate.
+
+L'aggiornamento dalla versione precedente deve preservare:
+- Memoria.
+- Conversazioni.
+- Settings.
+- Database operativi.
+- Modelli scaricati.
+- Configurazioni vocali.
+
+Non sovrascrivere i dati personali.
+
+Non pubblicare la release automaticamente se non hai accesso effettivo e autorizzato al repository e alle credenziali necessarie.
+
+Se non puoi pubblicarla, prepara tutto e indica precisamente l'azione necessaria.
+
+---
+
+# 10. REQUISITI DI ARCHITETTURA TRASVERSALI
+
+Questi principi valgono per tutto il progetto.
+
+### Local-first
+
+Le funzionalità principali devono funzionare senza Internet.
+
+### Model Router
+
+JARVIS deve scegliere autonomamente il modello più adatto in base a:
+- Complessità.
+- Qualità richiesta.
+- Velocità.
+- VRAM.
+- RAM.
+- CPU.
+- Disponibilità del modello.
+- Priorità della richiesta.
+
+La selezione deve essere trasparente e configurabile.
+
+### Resource Management
+
+Non sovraccaricare GPU e RAM.
+
+La voce e l'interazione diretta devono avere priorità.
+
+### Error Recovery
+
+Ogni componente deve gestire:
+- Timeout.
+- Crash.
+- Disconnessioni.
+- Risposte malformate.
+- Risorse non disponibili.
+- Cancellazioni.
+
+Non creare loop infiniti.
+
+### EventBus
+
+Utilizza il sistema F1 per comunicare gli eventi rilevanti tra i moduli.
+
+### Database
+
+Mantieni separati:
+- memory.db
+- conversations.db
+- operations.db
+
+Implementa migrazioni e backup sicuri.
+
+### Privacy
+
+I dati personali rimangono locali.
+
+Non inviare informazioni a provider esterni senza autorizzazione esplicita.
+
+### Estendibilità
+
+Predisponi un'architettura che permetta di aggiungere successivamente:
+- Nuovi modelli.
+- Nuovi agenti.
+- Nuovi strumenti.
+- Nuovi provider web.
+- Nuove piattaforme.
+- Integrazioni con dispositivi esterni.
+
+---
+
+# 11. CHECKPOINT E RIPRESA AUTOMATICA
+
+Questa sezione è particolarmente importante.
+
+Non devi completare tutte le fasi in un'unica operazione indivisibile.
+
+Devi lavorare sequenzialmente e mantenere il progresso persistente.
+
+Dopo ogni fase:
+
+1. Aggiorna `IMPLEMENTATION_STATUS.md`.
+2. Aggiorna la documentazione architetturale.
+3. Elenca file creati e modificati.
+4. Registra le funzionalità effettivamente operative.
+5. Registra i problemi aperti.
+6. Indica il prossimo passo preciso.
+
+Prima di iniziare una nuova fase, verifica che le dipendenze necessarie siano presenti.
+
+Non fermarti per chiedere approvazione dopo F2, F3, F4, F5 o F6.
+
+Dopo F7, fermati e attendi l'utente.
+
+## Procedura in caso di interruzione
+
+Quando ricevi un messaggio come:
+
+"Riprendi lo sviluppo JARVIS v0.4.0 dal checkpoint."
+
+Devi:
+- Leggere IMPLEMENTATION_STATUS.md.
+- Esaminare i file effettivi.
+- Identificare l'ultima attività completata.
+- Individuare eventuali implementazioni incomplete.
+- Riprendere da dove eri rimasto.
+- Non riscrivere il lavoro già completato.
+- Continuare fino alla conclusione di F7.
+
+Se il checkpoint indica una fase completata ma il codice non la implementa realmente, correggi l'incoerenza.
+
+---
+
+# 12. REPORT FINALE
+
+Alla fine di F7 produci un report completo contenente:
+
+1. Architettura finale.
+2. Funzionalità implementate.
+3. Funzionalità realmente operative.
+4. Moduli creati e modificati.
+5. Integrazioni tra i componenti.
+6. Modelli AI supportati.
+7. Strumenti Windows disponibili.
+8. Funzionalità browser e web.
+9. Agenti disponibili.
+10. Sistema di memoria.
+11. Sistema vocale.
+12. Sicurezza e autorizzazioni.
+13. Prestazioni e gestione hardware.
+14. Test eseguiti e relativi risultati.
+15. Test non eseguibili.
+16. Problemi residui.
+17. Stato della build Windows.
+18. Stato dell'installer.
+19. Stato dell'updater.
+20. Procedura finale per sincronizzazione e rilascio GitHub.
+
+Non confondere implementazione, compilazione, test e funzionamento reale.
+
+Usa questi stati:
+- IMPLEMENTED.
+- BUILT.
+- TESTED.
+- VERIFIED ON WINDOWS.
+- NOT VERIFIED.
+
+---
+
+# 13. ISTRUZIONE FINALE
+
+Procedi immediatamente con l'analisi del workspace e l'implementazione.
+
+La F1 è già presente: preservala.
+
+Implementa in sequenza F2, F3, F4, F5, F6 e F7.
+
+Non fermarti dopo aver scritto un piano.
+
+Non limitarti a creare documentazione.
+
+Non chiedere approvazioni intermedie.
+
+Non creare release intermedie.
+
+Non modificare la versione pubblica prima della fase finale.
+
+Lavora concretamente sul codice, correggi i problemi, mantieni i checkpoint e continua fino al completamento della v0.4.0.
+
+**L'obiettivo è consegnare una vera applicazione JARVIS v0.4.0 funzionante, integrata, locale, autonoma e pronta per l'utilizzo quotidiano su Windows 11.**
+
+INIZIA ORA.

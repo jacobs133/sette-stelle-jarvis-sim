@@ -117,3 +117,94 @@ async def install_voice_model_endpoint(
     """Scarica esplicitamente una tantum un modello vocale nella cartella locale."""
     kind: Literal["stt", "tts", "vad"] = payload.kind  # type: ignore[assignment]
     return await _get_voice_service(request).install_model(kind, payload.name)
+
+
+@router.get("/voice/wakeword/status")
+async def get_wakeword_status(request: Request) -> dict[str, object]:
+    """Restituisce stato reale del motore locale openWakeWord CPU («Jarvis»)."""
+    ww = getattr(request.app.state, "wake_word_engine", None)
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    if ww is None:
+        return {"available": False, "reason": "Motore wake word non inizializzato.", "provider": "openwakeword_cpu"}
+    return {**ww.status(), "session": tm.snapshot() if tm is not None else None}
+
+
+@router.post("/voice/wakeword/detect")
+async def detect_wakeword_chunk(
+    request: Request,
+    sample_rate: int = Query(default=16000, ge=8000, le=48000),
+) -> dict[str, object]:
+    """Valuta un frame PCM s16le in memoria per la parola di attivazione «Jarvis»."""
+    ww = getattr(request.app.state, "wake_word_engine", None)
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    ks = getattr(request.app.state, "kill_switch", None)
+    if ks is not None and ks.is_active:
+        return {"detected": False, "keyword": "Jarvis", "score": 0.0, "reason": "kill_switch_active"}
+    if tm is not None:
+        snap = tm.snapshot()
+        if not snap["voice_enabled"] or not snap["mic_enabled"] or not snap["wake_word_enabled"]:
+            return {"detected": False, "keyword": "Jarvis", "score": 0.0, "reason": "privacy_or_mic_disabled", "session": snap}
+    if ww is None:
+        return {"detected": False, "keyword": "Jarvis", "score": 0.0, "reason": "wakeword_unavailable"}
+    pcm = await request.body()
+    det = ww.detect_pcm(pcm, sample_rate=sample_rate)
+    session_state = tm.on_wake_word_detected() if (det.detected and tm is not None) else (tm.snapshot() if tm is not None else None)
+    return {**det.to_dict(), "session": session_state}
+
+
+@router.get("/voice/session/state")
+async def get_voice_session_state(request: Request) -> dict[str, object]:
+    """Stato corrente delle 3 modalità vocali (PTT, Wake Word «Jarvis», Continua)."""
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    ww = getattr(request.app.state, "wake_word_engine", None)
+    if tm is None:
+        return {"mode": "push_to_talk", "state": "idle", "ptt_always_available": True}
+    return {**tm.snapshot(), "wake_word": ww.status() if ww is not None else None}
+
+
+@router.post("/voice/mode")
+async def set_voice_mode(request: Request) -> dict[str, object]:
+    """Seleziona in qualsiasi momento una delle 3 modalità vocali e aggiorna privacy/microfono."""
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    ww = getattr(request.app.state, "wake_word_engine", None)
+    vs = _get_voice_service(request)
+    body = await request.json()
+    mode = body.get("mode")
+    voice_enabled = body.get("voice_enabled")
+    mic_enabled = body.get("mic_enabled")
+    wake_word_enabled = body.get("wake_word_enabled")
+    follow_up_window_s = body.get("follow_up_window_s")
+    threshold = body.get("wake_word_threshold")
+
+    if ww is not None and threshold is not None:
+        ww.configure(threshold=float(threshold))
+
+    if mode in {"push_to_talk", "wake_word", "continuous"}:
+        await vs.update_config(VoiceConfigUpdateRequest(mode=mode))
+
+    if tm is not None:
+        state = tm.configure(
+            mode=mode if mode in {"push_to_talk", "wake_word", "continuous"} else None,
+            voice_enabled=bool(voice_enabled) if voice_enabled is not None else None,
+            mic_enabled=bool(mic_enabled) if mic_enabled is not None else None,
+            wake_word_enabled=bool(wake_word_enabled) if wake_word_enabled is not None else None,
+            follow_up_window_s=float(follow_up_window_s) if follow_up_window_s is not None else None,
+        )
+    else:
+        state = {"mode": mode or "push_to_talk", "ptt_always_available": True}
+
+    bus = getattr(request.app.state, "event_bus", None)
+    if bus is not None:
+        bus.publish("voice.mode_changed", state)
+    return {**state, "wake_word": ww.status() if ww is not None else None}
+
+
+@router.post("/voice/session/turn")
+async def advance_voice_turn(request: Request) -> dict[str, object]:
+    """Avanza la macchina a stati del turno continuo senza ripetere «Jarvis»."""
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    body = await request.json()
+    event = str(body.get("event") or "").strip().lower()
+    if tm is None:
+        return {"state": "idle", "ptt_always_available": True}
+    return tm.handle_event(event)

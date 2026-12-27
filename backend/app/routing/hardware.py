@@ -10,7 +10,6 @@ Funziona su Windows 11 e Linux senza dipendenze obbligatorie esterne:
 from __future__ import annotations
 
 import ctypes
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -158,7 +157,17 @@ class LocalHardwareMonitor(HardwareMonitor):
         self._cached: HardwareSnapshot | None = None
         self._cached_at = 0.0
         self._prev_cpu_sample: tuple[int, int] | None = None
-        self._has_psutil = importlib.util.find_spec("psutil") is not None
+        self._has_psutil = False
+        self._psutil_primed = False
+        try:
+            import psutil  # type: ignore[import-not-found]
+
+            # Inizializza la baseline del contatore CPU così la prima lettura reale non è 0.0 fittizio.
+            psutil.cpu_percent(interval=None)
+            self._has_psutil = True
+            self._psutil_primed = True
+        except Exception:
+            self._has_psutil = False
 
     def _probe_ram_and_cpu(self) -> tuple[float | None, float | None, float | None, float | None, str]:
         if self._has_psutil:
@@ -166,7 +175,11 @@ class LocalHardwareMonitor(HardwareMonitor):
                 import psutil  # type: ignore[import-not-found]
 
                 vm = psutil.virtual_memory()
-                cpu = float(psutil.cpu_percent(interval=None))
+                cpu: float | None = float(psutil.cpu_percent(interval=None))
+                if not self._psutil_primed:
+                    # Alla prima chiamata psutil non ha un intervallo precedente: restituisce None onesto.
+                    cpu = None
+                    self._psutil_primed = True
                 return (
                     vm.total / _GIB,
                     vm.used / _GIB,
@@ -211,7 +224,10 @@ class LocalHardwareMonitor(HardwareMonitor):
         if ram_total is None:
             notes.append("RAM di sistema non rilevata")
         if cpu_pct is None:
-            notes.append("Utilizzo CPU non disponibile")
+            if sys.platform == "win32" and not self._has_psutil:
+                notes.append("Utilizzo CPU su Windows non disponibile (psutil non installato)")
+            else:
+                notes.append("Utilizzo CPU non disponibile")
 
         gpu_name, vram_total, vram_used, vram_avail, gpu_pct = _probe_nvidia_smi()
         gpu_vendor: str | None = "nvidia" if gpu_name else None

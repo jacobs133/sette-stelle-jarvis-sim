@@ -169,15 +169,15 @@ export function Dashboard() {
               </span>
             </div>
             <div className="system-row">
-              <span>Agenti operativi</span>
+              <span>Agenti specializzati</span>
               <span>
-                0 <small>/ 8 configurati</small>
+                {backendStatus.connected ? "7" : "0"} <small>pronti (backend)</small>
               </span>
             </div>
             <div className="system-row">
               <span>Internet</span>
               <span>
-                <WifiOff size={13} /> Non autorizzato
+                <WifiOff size={13} /> Disabilitato per default
               </span>
             </div>
             <Link className="button outlined full-width" to="/impostazioni">

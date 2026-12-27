@@ -6,11 +6,15 @@ import {
   fetchVoiceConfig,
   fetchVoiceHealth,
   fetchVoiceModels,
+  fetchVoiceSessionState,
   installVoiceModel,
   updateVoiceConfig,
+  updateVoiceMode,
   type VoiceCatalogDto,
   type VoiceConfigDto,
   type VoiceHealthDto,
+  type VoiceModeType,
+  type VoiceSessionStateDto,
 } from "@/lib/jarvis/voice-api";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -40,6 +44,7 @@ export function VoiceSettingsPanel() {
   const [config, setConfig] = useState<VoiceConfigDto | null>(null);
   const [health, setHealth] = useState<VoiceHealthDto | null>(null);
   const [catalog, setCatalog] = useState<VoiceCatalogDto | null>(null);
+  const [sessionState, setSessionState] = useState<VoiceSessionStateDto | null>(null);
   const [microphones, setMicrophones] = useState<MediaDeviceInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -73,14 +78,16 @@ export function VoiceSettingsPanel() {
     setLoading(true);
     setLoadError("");
     try {
-      const [cfg, hlth, cat] = await Promise.all([
+      const [cfg, hlth, cat, sess] = await Promise.all([
         fetchVoiceConfig(settings.endpoint),
         fetchVoiceHealth(settings.endpoint),
         fetchVoiceModels(settings.endpoint),
+        fetchVoiceSessionState(settings.endpoint).catch(() => null),
       ]);
       setConfig(cfg);
       setHealth(hlth);
       setCatalog(cat);
+      setSessionState(sess);
       // Allinea le preferenze vocali nel contesto senza riscrivere su disco o ricreare loadAll.
       setSettings((prev) => ({
         ...prev,
@@ -259,6 +266,74 @@ export function VoiceSettingsPanel() {
                 <p className="muted">{health.vad.message}</p>
               </div>
             )}
+
+            <div className="space-y-2 rounded-md border border-border/60 bg-background/40 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong>Modalità vocale attiva (Push-to-Talk resta sempre disponibile)</strong>
+                <span className="muted">Stato: {sessionState?.state ?? "idle"}</span>
+              </div>
+              <div className="filters">
+                {(
+                  [
+                    { value: "push_to_talk", label: "Push-to-Talk" },
+                    { value: "wake_word", label: "Wake Word «Jarvis»" },
+                    { value: "continuous", label: "Conversazione continua" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className={`filter ${(config?.mode ?? settings.voiceMode) === item.value ? "selected" : ""}`}
+                    disabled={saving}
+                    onClick={() => {
+                      const nextMode: VoiceModeType = item.value;
+                      setSaving(true);
+                      void updateVoiceMode(settings.endpoint, {
+                        mode: nextMode,
+                        wake_word_enabled: nextMode === "wake_word",
+                      })
+                        .then((updated) => {
+                          setSessionState(updated);
+                          setConfig((prev) => (prev ? { ...prev, mode: nextMode } : prev));
+                          void updateSettings({ voiceMode: nextMode });
+                          toast.success(`Modalità vocale: ${item.label}`);
+                        })
+                        .catch((err) => {
+                          toast.error(
+                            err instanceof Error ? err.message : "Errore cambio modalità.",
+                          );
+                        })
+                        .finally(() => setSaving(false));
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              <p className="muted">
+                In modalità «Wake Word», dopo aver pronunciato <strong>Jarvis</strong> la finestra
+                continua consente turni successivi senza ripetere la parola di attivazione.
+              </p>
+              {sessionState?.wake_word && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span>
+                    <strong>Wake Word locale</strong> ({sessionState.wake_word.provider} · CPU)
+                  </span>
+                  <span
+                    className={
+                      sessionState.wake_word.available ? "text-emerald-400" : "text-amber-400"
+                    }
+                  >
+                    {sessionState.wake_word.available ? "Pronto" : "Non disponibile"}
+                  </span>
+                </div>
+              )}
+              {sessionState?.wake_word &&
+                !sessionState.wake_word.available &&
+                sessionState.wake_word.reason && (
+                  <p className="text-amber-400">{sessionState.wake_word.reason}</p>
+                )}
+            </div>
 
             <label className="setting-field">
               Modello Whisper (STT locale)

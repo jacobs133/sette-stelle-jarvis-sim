@@ -53,6 +53,9 @@ def _build_snapshot(request: Request, values: dict[str, Any], store: AppSettings
 
     return {
         "values": values,
+        "schema_version": values.get("schema_version", 2),
+        "migrated_from": list(values.get("migrated_from") or []),
+        "migration_backups": store.last_migration_backups,
         "persisted": store.path is not None and store.last_error is None,
         "settings_path": str(store.path) if store.path is not None else None,
         "storage_dir": str(app_settings.resolve_data_dir()) if app_settings.resolve_data_dir() is not None else None,
@@ -61,6 +64,39 @@ def _build_snapshot(request: Request, values: dict[str, Any], store: AppSettings
         "voice": voice_cfg,
         "memory_policy": memory_policy,
     }
+
+
+def _apply_live_settings(request: Request, saved: dict[str, Any], patch: dict[str, Any]) -> None:
+    perm_mgr = getattr(request.app.state, "permission_manager", None)
+    if perm_mgr is not None:
+        sec = saved.get("security") if isinstance(saved.get("security"), dict) else {}
+        perm_mgr.configure(
+            internet_enabled=bool(sec.get("internet_enabled", saved.get("internet", False))),
+            approval_ttl_seconds=int(sec.get("approval_ttl_seconds", 300)),
+            allowed_roots=list(sec.get("allowed_roots") or []),
+            default_confirmations=bool(saved.get("confirmations", True)),
+        )
+
+    coord = getattr(request.app.state, "gpu_lease_coordinator", None)
+    if coord is not None and isinstance(saved.get("resources"), dict):
+        res = saved["resources"]
+        coord.update_config(
+            safety_margin_gb=res.get("vram_safety_margin_gb"),
+            default_ttl_seconds=res.get("default_lease_ttl_seconds"),
+            default_wait_timeout_seconds=res.get("default_wait_timeout_seconds"),
+            priorities=res.get("priorities") if isinstance(res.get("priorities"), dict) else None,
+        )
+
+    audit = getattr(request.app.state, "audit_service", None)
+    if audit is not None:
+        audit.record(
+            event_type="settings.updated",
+            outcome="updated",
+            actor="user_ui",
+            severity="info",
+            target_summary="settings/app_settings.json",
+            metadata={"keys": sorted(str(k) for k in patch.keys())[:25]},
+        )
 
 
 def _extract_patch(payload: dict[str, Any]) -> dict[str, Any]:
@@ -84,6 +120,7 @@ async def replace_app_settings(payload: dict[str, Any], request: Request) -> dic
         saved = store.save(patch, replace=False)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    _apply_live_settings(request, saved, patch)
     return _build_snapshot(request, saved, store)
 
 
@@ -95,4 +132,5 @@ async def patch_app_settings(payload: dict[str, Any], request: Request) -> dict[
         saved = store.save(patch, replace=False)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    _apply_live_settings(request, saved, patch)
     return _build_snapshot(request, saved, store)

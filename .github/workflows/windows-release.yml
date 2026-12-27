@@ -275,7 +275,7 @@ jobs:
         with:
           tagName: ${{ needs.resolve-release.outputs.release_tag }}
           releaseName: "JARVIS Desktop ${{ needs.resolve-release.outputs.release_tag }}"
-          releaseBody: "JARVIS Desktop Windows v0.3.5: archivio conversazioni completo (schema v2) con salvataggio immediato pre-LLM e recupero parziale, estrazione automatica segmentata con coda retry, rimozione limiti arbitrari sui messaggi (elaborazione a segmenti trasparente per la finestra del modello), persistenza centralizzata impostazioni in %LOCALAPPDATA%\\JARVIS\\settings\\app_settings.json, controlli voce estesi (voce, velocità, volume, lingua, VAD, durata max, microfono), Intelligent Model Router, Memoria V4 e Voce locale V3."
+          releaseBody: "JARVIS Desktop Windows v0.4.0 — Autonomous Intelligence: autenticazione locale CSPRNG 256-bit (Bearer) e SSE EventBus, Permission Manager deterministico con PathGuard/Audit append-only/GPU Lease Coordinator e Settings v2, Tool Ecosystem e Global Kill Switch (<2s), Browser isolato (Edge/Chrome) e Web Intelligence anti-SSRF con Internet disabilitato di default, sistema Multi-Agent (7 specialisti) con Task Engine DAG persistente in operations.db, Voce continua a 3 modalità (Push-to-Talk sempre disponibile, Wake Word locale «Jarvis» su CPU con openWakeWord, conversazione continua senza ripetere la wake word) e notifiche proattive locali disattivabili. Conserva integralmente archivio conversazioni, memoria personale, Intelligent Model Router e aggiornamenti firmati."
           releaseCommitish: ${{ github.sha }}
           releaseDraft: false
           prerelease: false

@@ -49,7 +49,7 @@ export interface Settings {
   confirmations: boolean;
   startup: boolean;
   voiceLanguage: string;
-  voiceMode: "push_to_talk" | "continuous";
+  voiceMode: "push_to_talk" | "wake_word" | "continuous";
   ttsVoice: string;
   ttsSpeed: number;
   ttsVolume: number;

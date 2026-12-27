@@ -1,63 +1,181 @@
-import { useState } from "react";
-import { useSearch, useNavigate } from "@tanstack/react-router";
-import { ListTodo, Eye, X } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { ListTodo, Eye, Play, Pause, X, Plus, RefreshCw, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import { useJarvis } from "@/lib/jarvis/store";
-import { cancelTask, type Task } from "@/lib/jarvis/contracts";
+import {
+  cancelPersistentTask,
+  createPersistentTask,
+  fetchPersistentTasks,
+  pausePersistentTask,
+  runPersistentTask,
+  type PersistentTaskDto,
+} from "@/lib/jarvis/autonomy-api";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { PageHeading, DemoNotice, Badge } from "./shared";
+import { PageHeading, Badge } from "./shared";
+
+const STATUS_LABELS: Record<string, string> = {
+  all: "Tutte",
+  pending: "In attesa",
+  running: "In corso",
+  waiting_approval: "Conferma richiesta",
+  paused: "In pausa",
+  completed: "Completate",
+  failed: "Fallite",
+  cancelled: "Annullate",
+};
+
+function toneForStatus(status: string): "success" | "danger" | "cyan" | "amber" | "default" {
+  if (status === "completed") return "success";
+  if (status === "failed" || status === "cancelled") return "danger";
+  if (status === "running") return "cyan";
+  if (status === "waiting_approval" || status === "paused") return "amber";
+  return "default";
+}
+
 export function TasksPage() {
-  const { tasks, setTasks } = useJarvis();
-  const search = useSearch({ from: "/attivita" });
-  const navigate = useNavigate({ from: "/attivita" });
-  const filter = search.status ?? "Tutte";
-  const [detail, setDetail] = useState<Task | null>(null);
-  const [cancel, setCancel] = useState<Task | null>(null);
-  const filtered = tasks.filter((t) => filter === "Tutte" || t.status === filter);
+  const { settings, backendStatus } = useJarvis();
+  const [tasks, setTasks] = useState<PersistentTaskDto[]>([]);
+  const [filter, setFilter] = useState<string>("all");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [detail, setDetail] = useState<PersistentTaskDto | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newGoal, setNewGoal] = useState("");
+  const [newPriority, setNewPriority] = useState<"low" | "medium" | "high">("medium");
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const backendReady = settings.adapter === "http" && !settings.offline && backendStatus.connected;
+
+  const load = useCallback(async () => {
+    if (!backendReady) {
+      setTasks([]);
+      setError("");
+      return;
+    }
+    setLoading(true);
+    setError("");
+    try {
+      const res = await fetchPersistentTasks(settings.endpoint, filter);
+      setTasks(res.tasks);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Errore nel caricamento dei task.");
+    } finally {
+      setLoading(false);
+    }
+  }, [backendReady, filter, settings.endpoint]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function handleCreate() {
+    if (!newTitle.trim() || !newGoal.trim()) {
+      toast.error("Inserisci titolo e obiettivo del task.");
+      return;
+    }
+    setBusyId("create");
+    try {
+      await createPersistentTask(settings.endpoint, {
+        title: newTitle.trim(),
+        goal: newGoal.trim(),
+        priority: newPriority,
+        auto_run: false,
+      });
+      setNewTitle("");
+      setNewGoal("");
+      setCreateOpen(false);
+      toast.success("Task persistente creato.");
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Creazione task non riuscita.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleAction(taskId: string, action: "run" | "pause" | "cancel") {
+    setBusyId(taskId);
+    try {
+      if (action === "run") {
+        await runPersistentTask(settings.endpoint, taskId);
+        toast.success("Task eseguito.");
+      } else if (action === "pause") {
+        await pausePersistentTask(settings.endpoint, taskId);
+        toast.success("Task messo in pausa.");
+      } else {
+        await cancelPersistentTask(settings.endpoint, taskId);
+        toast.success("Task annullato.");
+      }
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Operazione sul task non riuscita.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
     <div className="page">
       <PageHeading
-        eyebrow="DALL’INTENZIONE ALL’ORGANIZZAZIONE"
+        eyebrow="ORCHESTRAZIONE PERSISTENTE"
         title="Attività"
-        description="Priorità, avanzamento e risultati. Ogni passo, visibile."
+        description="Task reali salvati in operations.db con step verificabili, approvazioni UI e pausa/annullamento."
       />
-      <DemoNotice />
       <div className="filters">
-        {["Tutte", "In corso", "In attesa", "Completata", "Fallita", "Annullata"].map((s) => (
+        {Object.entries(STATUS_LABELS).map(([key, label]) => (
           <button
-            key={s}
-            className={`filter ${filter === s ? "selected" : ""}`}
-            onClick={() => navigate({ to: ".", search: { status: s } })}
+            key={key}
+            className={`filter ${filter === key ? "selected" : ""}`}
+            onClick={() => setFilter(key)}
           >
-            {s === "Tutte" ? "Tutte le attività" : s}
+            {label}
           </button>
         ))}
+        <button
+          className="button primary"
+          disabled={!backendReady}
+          onClick={() => setCreateOpen(true)}
+        >
+          <Plus size={14} /> Nuovo task
+        </button>
+        <button
+          className="button outlined"
+          disabled={!backendReady || loading}
+          onClick={() => void load()}
+        >
+          <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Aggiorna
+        </button>
       </div>
+      {!backendReady && (
+        <div className="panel content-card">
+          <p className="muted">
+            <AlertCircle size={14} className="mr-1 inline" /> Backend locale non connesso. Collega
+            il backend per creare ed eseguire task persistenti reali.
+          </p>
+        </div>
+      )}
+      {error && (
+        <div className="panel content-card" role="alert">
+          <p className="connection-result">{error}</p>
+        </div>
+      )}
       <div className="task-list">
-        {filtered.map((t) => (
+        {tasks.map((t) => (
           <article key={t.id} className="panel task-card">
             <span className="agent-avatar">
               <ListTodo size={17} />
             </span>
             <div>
               <h3>{t.title}</h3>
-              <p>{t.agent} · Scenario dimostrativo</p>
+              <p>
+                {t.goal.slice(0, 120)} · {t.steps?.length ?? 0} step
+                {t.tainted ? " · dati esterni" : ""}
+              </p>
             </div>
             <span>
-              <Badge
-                tone={
-                  t.status === "Completata"
-                    ? "success"
-                    : t.status === "Fallita"
-                      ? "danger"
-                      : t.status === "In corso"
-                        ? "cyan"
-                        : "amber"
-                }
-              >
-                {t.status}
-              </Badge>
-              <Badge>Priorità {t.priority.toLowerCase()}</Badge>
+              <Badge tone={toneForStatus(t.status)}>{STATUS_LABELS[t.status] ?? t.status}</Badge>
+              <Badge>Priorità {t.priority}</Badge>
             </span>
             <button
               className="icon-button"
@@ -66,11 +184,32 @@ export function TasksPage() {
             >
               <Eye size={17} />
             </button>
-            {["In corso", "In attesa"].includes(t.status) && (
+            {["pending", "paused"].includes(t.status) && (
+              <button
+                className="icon-button"
+                aria-label={`Avvia ${t.title}`}
+                disabled={busyId === t.id}
+                onClick={() => void handleAction(t.id, "run")}
+              >
+                <Play size={16} />
+              </button>
+            )}
+            {t.status === "running" && (
+              <button
+                className="icon-button"
+                aria-label={`Metti in pausa ${t.title}`}
+                disabled={busyId === t.id}
+                onClick={() => void handleAction(t.id, "pause")}
+              >
+                <Pause size={16} />
+              </button>
+            )}
+            {["pending", "running", "waiting_approval", "paused"].includes(t.status) && (
               <button
                 className="icon-button"
                 aria-label={`Annulla ${t.title}`}
-                onClick={() => setCancel(t)}
+                disabled={busyId === t.id}
+                onClick={() => void handleAction(t.id, "cancel")}
               >
                 <X size={17} />
               </button>
@@ -78,46 +217,98 @@ export function TasksPage() {
           </article>
         ))}
       </div>
-      {!filtered.length && <div className="empty-state">Nessuna attività in questa categoria.</div>}
+      {backendReady && !tasks.length && !loading && (
+        <div className="empty-state">Nessun task reale registrato in questa categoria.</div>
+      )}
+
       <Dialog open={!!detail} onOpenChange={() => setDetail(null)}>
         <DialogContent>
           <DialogTitle>{detail?.title}</DialogTitle>
-          <DialogDescription>Dettagli dell’attività dimostrativa</DialogDescription>
-          <p className="muted">{detail?.detail}</p>
-          <p className="muted">
-            Agente: {detail?.agent}
-            <br />
-            Priorità: {detail?.priority}
-            <br />
-            Stato: {detail?.status}
-          </p>
-          <h3>Cronologia</h3>
-          <p className="muted">
-            Scenario di esempio caricato nella sessione. Nessuna esecuzione autonoma effettuata.
-          </p>
+          <DialogDescription>
+            Stato: {detail ? (STATUS_LABELS[detail.status] ?? detail.status) : ""} · Priorità{" "}
+            {detail?.priority}
+          </DialogDescription>
+          <p className="muted">{detail?.goal}</p>
+          {detail?.error && <p className="connection-result">{detail.error}</p>}
+          <h3>Step</h3>
+          <div className="space-y-2">
+            {(detail?.steps ?? []).map((s) => (
+              <div
+                key={s.id}
+                className="rounded-md border border-border/60 bg-background/40 p-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <strong>
+                    {s.seq}. [{s.agent_id}] {s.description}
+                  </strong>
+                  <Badge tone={toneForStatus(s.status)}>
+                    {STATUS_LABELS[s.status] ?? s.status}
+                  </Badge>
+                </div>
+                {s.output_summary && <p className="muted mt-1">{s.output_summary}</p>}
+                {s.error && <p className="connection-result mt-1">{s.error}</p>}
+                {s.approval_id && (
+                  <p className="mt-1 text-amber-400">
+                    In attesa di conferma UI in Sistema → Governance (ID:{" "}
+                    {s.approval_id.slice(0, 8)}…).
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
         </DialogContent>
       </Dialog>
-      <Dialog open={!!cancel} onOpenChange={() => setCancel(null)}>
+
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent>
-          <DialogTitle>Annullare l’attività demo?</DialogTitle>
+          <DialogTitle>Nuovo task persistente</DialogTitle>
           <DialogDescription>
-            La modifica riguarda soltanto lo scenario dimostrativo. Nessun processo reale verrà
-            interrotto.
+            Verrà creato in operations.db e pianificato automaticamente con i 7 agenti locali.
           </DialogDescription>
-          <div className="dialog-actions">
-            <button className="button" onClick={() => setCancel(null)}>
-              Mantieni attività
-            </button>
-            <button
-              className="button primary"
-              onClick={() => {
-                setTasks((prev) => prev.map((t) => (t.id === cancel?.id ? cancelTask(t) : t)));
-                setCancel(null);
-                toast.success("Attività demo annullata.");
-              }}
-            >
-              Conferma annullamento
-            </button>
+          <div className="space-y-3">
+            <label className="block text-xs">
+              Titolo
+              <input
+                className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="Es. Controllo stato sistema"
+              />
+            </label>
+            <label className="block text-xs">
+              Obiettivo
+              <textarea
+                className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                rows={3}
+                value={newGoal}
+                onChange={(e) => setNewGoal(e.target.value)}
+                placeholder="Descrivi cosa verificare o organizzare..."
+              />
+            </label>
+            <label className="block text-xs">
+              Priorità
+              <select
+                className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                value={newPriority}
+                onChange={(e) => setNewPriority(e.target.value as "low" | "medium" | "high")}
+              >
+                <option value="low">Bassa</option>
+                <option value="medium">Media</option>
+                <option value="high">Alta</option>
+              </select>
+            </label>
+            <div className="dialog-actions">
+              <button className="button" onClick={() => setCreateOpen(false)}>
+                Annulla
+              </button>
+              <button
+                className="button primary"
+                disabled={busyId === "create"}
+                onClick={() => void handleCreate()}
+              >
+                Crea task
+              </button>
+            </div>
           </div>
         </DialogContent>
       </Dialog>

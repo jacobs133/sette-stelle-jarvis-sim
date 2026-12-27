@@ -1,4 +1,5 @@
 import { validateEndpoint } from "./contracts";
+import { buildBackendAuthHeaders } from "./session";
 
 export interface VoiceComponentHealthDto {
   provider: string;
@@ -11,10 +12,39 @@ export interface VoiceComponentHealthDto {
   error_code: string | null;
 }
 
+export type VoiceModeType = "push_to_talk" | "wake_word" | "continuous";
+
+export interface WakeWordStatusDto {
+  provider: string;
+  keyword: string;
+  display_keyword: string;
+  device: string;
+  threshold: number;
+  package_installed: boolean;
+  model_path: string | null;
+  available: boolean;
+  reason: string;
+}
+
+export interface VoiceSessionStateDto {
+  mode: VoiceModeType;
+  state: "idle" | "wake_listening" | "active_listening" | "processing" | "speaking" | "muted";
+  voice_enabled: boolean;
+  mic_enabled: boolean;
+  wake_word_enabled: boolean;
+  ptt_always_available: boolean;
+  requires_wake_word_now: boolean;
+  follow_up_window_s: number;
+  follow_up_remaining_s: number;
+  turn_count: number;
+  last_trigger: string | null;
+  wake_word?: WakeWordStatusDto | null | undefined;
+}
+
 export interface VoiceHealthDto {
   enabled: boolean;
   status: "disabled" | "unconfigured" | "degraded" | "ready" | "error";
-  mode: "push_to_talk" | "continuous";
+  mode: VoiceModeType;
   language: string;
   device: string;
   sample_rate: number;
@@ -51,7 +81,7 @@ export interface VoiceConfigDto {
   tts_volume?: number | undefined;
   language: string;
   device: string;
-  mode?: "push_to_talk" | "continuous" | undefined;
+  mode?: VoiceModeType | undefined;
   vad_threshold: number;
   max_audio_seconds?: number | undefined;
   microphone_device_id?: string | undefined;
@@ -69,7 +99,7 @@ export interface VoiceConfigUpdateDto {
   tts_volume?: number | undefined;
   language?: string | undefined;
   device?: "cpu" | "cuda" | "auto" | undefined;
-  mode?: "push_to_talk" | "continuous" | undefined;
+  mode?: VoiceModeType | undefined;
   vad_threshold?: number | undefined;
   max_audio_seconds?: number | undefined;
   microphone_device_id?: string | undefined;
@@ -123,8 +153,10 @@ export async function fetchVoiceHealth(
   endpoint: string,
   signal?: AbortSignal,
 ): Promise<VoiceHealthDto> {
-  const response = await fetch(`${baseUrl(endpoint)}/health`, {
+  const url = `${baseUrl(endpoint)}/health`;
+  const response = await fetch(url, {
     method: "GET",
+    headers: buildBackendAuthHeaders(url),
     signal: signal ?? AbortSignal.timeout(5000),
     credentials: "omit",
   });
@@ -151,11 +183,13 @@ export async function transcribeVoicePcm(
     language: options.language ?? "it",
     turn_id: options.turnId,
   });
-  const response = await fetch(`${baseUrl(endpoint)}/transcribe?${params.toString()}`, {
+  const url = `${baseUrl(endpoint)}/transcribe?${params.toString()}`;
+  const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/octet-stream",
       "X-Jarvis-Turn-Id": options.turnId,
+      ...buildBackendAuthHeaders(url),
     },
     body: pcm,
     signal: options.signal,
@@ -188,11 +222,13 @@ export async function synthesizeVoiceWav(
     body["speed"] = options.speed;
   }
 
-  const response = await fetch(`${baseUrl(endpoint)}/speak`, {
+  const url = `${baseUrl(endpoint)}/speak`;
+  const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Jarvis-Turn-Id": options.turnId,
+      ...buildBackendAuthHeaders(url),
     },
     body: JSON.stringify(body),
     signal: options.signal,
@@ -206,9 +242,13 @@ export async function synthesizeVoiceWav(
 
 export async function sendVoiceInterrupt(endpoint: string, turnId?: string): Promise<void> {
   try {
-    await fetch(`${baseUrl(endpoint)}/interrupt`, {
+    const url = `${baseUrl(endpoint)}/interrupt`;
+    await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...buildBackendAuthHeaders(url),
+      },
       body: JSON.stringify({ turn_id: turnId ?? null }),
       signal: AbortSignal.timeout(2000),
       credentials: "omit",
@@ -219,8 +259,10 @@ export async function sendVoiceInterrupt(endpoint: string, turnId?: string): Pro
 }
 
 export async function fetchVoiceConfig(endpoint: string): Promise<VoiceConfigDto> {
-  const response = await fetch(`${baseUrl(endpoint)}/config`, {
+  const url = `${baseUrl(endpoint)}/config`;
+  const response = await fetch(url, {
     method: "GET",
+    headers: buildBackendAuthHeaders(url),
     signal: AbortSignal.timeout(5000),
     credentials: "omit",
   });
@@ -234,9 +276,13 @@ export async function updateVoiceConfig(
   endpoint: string,
   payload: VoiceConfigUpdateDto,
 ): Promise<VoiceConfigDto> {
-  const response = await fetch(`${baseUrl(endpoint)}/config`, {
+  const url = `${baseUrl(endpoint)}/config`;
+  const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...buildBackendAuthHeaders(url),
+    },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10000),
     credentials: "omit",
@@ -250,8 +296,10 @@ export async function updateVoiceConfig(
 }
 
 export async function fetchVoiceModels(endpoint: string): Promise<VoiceCatalogDto> {
-  const response = await fetch(`${baseUrl(endpoint)}/models`, {
+  const url = `${baseUrl(endpoint)}/models`;
+  const response = await fetch(url, {
     method: "GET",
+    headers: buildBackendAuthHeaders(url),
     signal: AbortSignal.timeout(5000),
     credentials: "omit",
   });
@@ -266,9 +314,13 @@ export async function installVoiceModel(
   kind: "stt" | "tts" | "vad",
   name: string,
 ): Promise<VoiceModelInstallDto> {
-  const response = await fetch(`${baseUrl(endpoint)}/models/install`, {
+  const url = `${baseUrl(endpoint)}/models/install`;
+  const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...buildBackendAuthHeaders(url),
+    },
     body: JSON.stringify({ kind, name }),
     signal: AbortSignal.timeout(300000),
     credentials: "omit",
@@ -277,4 +329,46 @@ export async function installVoiceModel(
     throw new Error(await readErrorMessage(response, "Download del modello locale fallito."));
   }
   return (await response.json()) as VoiceModelInstallDto;
+}
+
+export async function fetchVoiceSessionState(endpoint: string): Promise<VoiceSessionStateDto> {
+  const url = `${baseUrl(endpoint)}/session/state`;
+  const response = await fetch(url, {
+    method: "GET",
+    headers: buildBackendAuthHeaders(url),
+    signal: AbortSignal.timeout(5000),
+    credentials: "omit",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Stato sessione vocale non disponibile."));
+  }
+  return (await response.json()) as VoiceSessionStateDto;
+}
+
+export async function updateVoiceMode(
+  endpoint: string,
+  payload: {
+    mode?: VoiceModeType | undefined;
+    voice_enabled?: boolean | undefined;
+    mic_enabled?: boolean | undefined;
+    wake_word_enabled?: boolean | undefined;
+    follow_up_window_s?: number | undefined;
+    wake_word_threshold?: number | undefined;
+  },
+): Promise<VoiceSessionStateDto> {
+  const url = `${baseUrl(endpoint)}/mode`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...buildBackendAuthHeaders(url),
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000),
+    credentials: "omit",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Impossibile cambiare modalità vocale."));
+  }
+  return (await response.json()) as VoiceSessionStateDto;
 }

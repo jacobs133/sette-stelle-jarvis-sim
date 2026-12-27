@@ -36,17 +36,19 @@ class JsonLogFormatter(logging.Formatter):
     """Formatter che serializza ogni record come singola riga JSON UTF-8."""
 
     def format(self, record: logging.LogRecord) -> str:
+        from app.security.auth import redact_secrets
+
         payload: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_secrets(record.getMessage()),
         }
         for key in _ALLOWED_EXTRA_KEYS:
             if hasattr(record, key):
                 value = getattr(record, key)
                 if value is not None:
-                    payload[key] = value
+                    payload[key] = redact_secrets(value) if isinstance(value, str) else value
         if record.exc_info:
             payload["exception_type"] = record.exc_info[0].__name__ if record.exc_info[0] else None
         return json.dumps(payload, ensure_ascii=False)

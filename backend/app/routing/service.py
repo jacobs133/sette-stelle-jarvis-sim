@@ -24,6 +24,7 @@ from app.routing.base import (
 )
 from app.routing.classifier import classify_task
 from app.routing.hardware import LocalHardwareMonitor
+from app.routing.leases import GpuLeaseCoordinator
 from app.routing.selector import ModelSelectionEngine
 
 logger = logging.getLogger("jarvis.router")
@@ -69,7 +70,7 @@ def save_persisted_router_config(config_path: Path | None, config: RouterConfig)
 
 
 class ModelRouterService:
-    """Coordina discovery modelli, hardware awareness, classificazione, selezione e log sicuri."""
+    """Coordina discovery modelli, hardware awareness, lease GPU, classificazione, selezione e log sicuri."""
 
     def __init__(
         self,
@@ -80,6 +81,9 @@ class ModelRouterService:
         selector: ModelSelectionEngine | None = None,
         config_path: Path | None = None,
         initial_config: RouterConfig | None = None,
+        lease_coordinator: GpuLeaseCoordinator | None = None,
+        ops_store: object | None = None,
+        on_config_saved: object | None = None,
     ) -> None:
         self._discovery = discovery
         self._default_model = default_model.strip()
@@ -89,10 +93,23 @@ class ModelRouterService:
         self._config: RouterConfig = (
             initial_config if initial_config is not None else load_persisted_router_config(config_path)
         )
+        self._leases: GpuLeaseCoordinator = lease_coordinator or GpuLeaseCoordinator(
+            hardware_monitor=self._hardware
+        )
+        self._ops_store = ops_store
+        self._on_config_saved = on_config_saved
         self._state_lock = threading.Lock()
         self._last_decision: RoutingDecision | None = None
         self._last_used_model: str | None = None
         self._logs: deque[RoutingLogEntry] = deque(maxlen=_MAX_LOG_ENTRIES)
+
+    @property
+    def leases(self) -> GpuLeaseCoordinator:
+        return self._leases
+
+    @property
+    def hardware_monitor(self) -> HardwareMonitor:
+        return self._hardware
 
     @property
     def config(self) -> RouterConfig:
@@ -112,6 +129,12 @@ class ModelRouterService:
     def last_used_model(self) -> str | None:
         with self._state_lock:
             return self._last_used_model
+
+    def attach_persistence(self, *, ops_store: object | None = None, on_config_saved: object | None = None) -> None:
+        if ops_store is not None:
+            self._ops_store = ops_store
+        if on_config_saved is not None:
+            self._on_config_saved = on_config_saved
 
     def update_config(
         self,
@@ -167,10 +190,31 @@ class ModelRouterService:
             self._config = updated
 
         save_persisted_router_config(self._config_path, updated)
+        if callable(self._on_config_saved):
+            try:
+                self._on_config_saved(asdict(updated))
+            except Exception:
+                pass
         return updated
 
     async def discover(self, *, force_refresh: bool = False) -> DiscoverySnapshot:
-        return await self._discovery.discover(force_refresh=force_refresh)
+        snap = await self._discovery.discover(force_refresh=force_refresh)
+        if snap.ollama_available:
+            self._leases.sync_ollama_models(snap.models)
+        return snap
+
+    async def estimate_model_vram(self, model_name: str) -> float:
+        """Stima la VRAM richiesta per un modello usando la discovery Ollama corrente."""
+        clean = model_name.strip()
+        if not clean:
+            return 4.0
+        snap = await self._discovery.discover(force_refresh=False)
+        if snap.ollama_available:
+            self._leases.sync_ollama_models(snap.models)
+            for item in snap.models:
+                if item.name == clean:
+                    return max(0.5, float(item.estimated_vram_gb))
+        return 6.0
 
     async def hardware_snapshot(self, *, force_refresh: bool = False) -> HardwareSnapshot:
         return await asyncio.to_thread(self._hardware.snapshot, force_refresh=force_refresh)
@@ -186,7 +230,7 @@ class ModelRouterService:
         explicit_model_override: str | None = None,
         record_log: bool = True,
     ) -> RoutingDecision:
-        """Esegue classificazione, rilevamento risorse e selezione del modello."""
+        """Esegue classificazione, rilevamento risorse, sync VRAM Ollama e selezione del modello."""
         cfg = self.config
         if explicit_model_override and explicit_model_override.strip():
             # Override per singola richiesta ha sempre priorità massima.
@@ -230,6 +274,8 @@ class ModelRouterService:
             self._discovery.discover(force_refresh=False),
             asyncio.to_thread(self._hardware.snapshot, force_refresh=False),
         )
+        if discovery.ollama_available:
+            self._leases.sync_ollama_models(discovery.models)
 
         with self._state_lock:
             last_used = self._last_used_model
@@ -289,6 +335,31 @@ class ModelRouterService:
             self._last_decision = decision
             self._last_used_model = chosen
             self._logs.appendleft(entry)
+
+        # Persistenza tecnica in operations.db (nessun contenuto conversazionale).
+        record_fn = getattr(self._ops_store, "record_routing_history", None)
+        if callable(record_fn) and getattr(self._ops_store, "enabled", False):
+            try:
+                record_fn(
+                    {
+                        "id": entry.id,
+                        "timestamp": entry.timestamp,
+                        "task_category": entry.task_category,
+                        "complexity": entry.complexity,
+                        "input_mode": entry.input_mode,
+                        "mode": entry.mode,
+                        "selected_model": entry.selected_model,
+                        "provider": entry.provider,
+                        "selection_time_ms": entry.selection_time_ms,
+                        "fallback_used": entry.fallback_used,
+                        "vram_available_gb": entry.vram_available_gb,
+                        "ram_available_gb": entry.ram_available_gb,
+                        "gpu_percent": entry.gpu_percent,
+                        "cpu_percent": entry.cpu_percent,
+                    }
+                )
+            except Exception:
+                pass
 
         logger.info(
             "Decisione Model Router",

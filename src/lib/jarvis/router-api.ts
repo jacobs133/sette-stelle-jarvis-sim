@@ -1,4 +1,5 @@
 import { validateEndpoint, type InputMode, type RouterMode } from "./contracts";
+import { buildBackendAuthHeaders, mergeHeaders } from "./session";
 
 export interface HardwareSnapshotDto {
   ram_total_gb: number | null;
@@ -173,13 +174,17 @@ async function routerFetch<T>(
   init?: RequestInit,
   fallbackError = "Operazione Model Router non disponibile.",
 ): Promise<T> {
-  const response = await fetch(buildRouterUrl(endpoint, path), {
+  const url = buildRouterUrl(endpoint, path);
+  const response = await fetch(url, {
     ...init,
     signal: init?.signal ?? AbortSignal.timeout(8000),
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    headers: mergeHeaders(
+      {
+        "Content-Type": "application/json",
+        ...buildBackendAuthHeaders(url),
+      },
+      init?.headers,
+    ),
     credentials: "omit",
   });
   if (!response.ok) {

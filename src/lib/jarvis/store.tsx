@@ -12,11 +12,14 @@ import {
 } from "./contracts";
 import {
   checkDesktopOllama,
+  getDesktopBackendConnection,
   getDesktopRuntimeStatus,
   isTauriDesktop,
   restartDesktopBackend,
   type DesktopRuntimeStatus,
 } from "./tauri-platform";
+import { clearBackendSession, getBackendSessionInfo, setBackendSession } from "./session";
+import { connectJarvisEvents, type JarvisEventPayload } from "./events-api";
 import { useAppUpdater } from "@/hooks/use-app-updater";
 export interface Message {
   id: string;
@@ -46,6 +49,9 @@ function useJarvisState() {
   const [core, setCore] = useState<CoreState>("inattivo");
   const [backendStatus, setBackendStatus] = useState<HealthStatus>(initialBackendStatus);
   const [desktopStatus, setDesktopStatus] = useState<DesktopRuntimeStatus | null>(null);
+  const [backendSessionReady, setBackendSessionReady] = useState(false);
+  const [eventsConnected, setEventsConnected] = useState(false);
+  const [lastEvent, setLastEvent] = useState<JarvisEventPayload | null>(null);
   const [pollNonce, setPollNonce] = useState(0);
 
   const loadSettingsFromBackend = useCallback(async (endpoint: string) => {
@@ -151,20 +157,44 @@ function useJarvisState() {
   const syncHealthFromDesktop = useCallback(
     async (status: DesktopRuntimeStatus) => {
       setDesktopStatus(status);
-      if (!status.backendUrl) return;
+      if (status.backendState !== "ready") {
+        clearBackendSession();
+        setBackendSessionReady(false);
+        setEventsConnected(false);
+        return;
+      }
+      // Coordinamento bootstrap rigoroso: mai effettuare chiamate autenticate
+      // prima di avere ottenuto URL + token effimero tramite IPC Tauri.
+      let creds;
+      try {
+        creds = await getDesktopBackendConnection();
+        setBackendSession({
+          url: creds.url,
+          token: creds.sessionToken,
+          instanceId: creds.instanceId,
+        });
+        setBackendSessionReady(true);
+      } catch {
+        clearBackendSession();
+        setBackendSessionReady(false);
+        setEventsConnected(false);
+        setBackendStatus({
+          connected: false,
+          status: "backend_unreachable",
+          message: "Backend avviato, credenziali di sessione non ancora disponibili.",
+        });
+        return;
+      }
+
       setSettings((prev) => ({
         ...prev,
         adapter: "http",
         offline: false,
-        endpoint: status.backendUrl,
+        endpoint: creds.url,
       }));
-      if (status.backendState !== "ready") return;
       try {
-        const adapter = new HttpAdapter(status.backendUrl);
-        const [health] = await Promise.all([
-          adapter.health(),
-          loadSettingsFromBackend(status.backendUrl),
-        ]);
+        const adapter = new HttpAdapter(creds.url);
+        const [health] = await Promise.all([adapter.health(), loadSettingsFromBackend(creds.url)]);
         setBackendStatus(health);
         if (health.model) {
           setSettings((prev) =>
@@ -230,15 +260,26 @@ function useJarvisState() {
       try {
         const status = await getDesktopRuntimeStatus();
         if (cancelled) return;
-        await syncHealthFromDesktop(status);
-        if (
-          !cancelled &&
-          (status.backendState === "starting" || status.backendState === "restarting")
-        ) {
-          timer = setTimeout(poll, 700);
+        const currentSession = getBackendSessionInfo();
+        const instanceChanged =
+          status.backendState === "ready" &&
+          status.backendInstanceId != null &&
+          currentSession?.instanceId !== status.backendInstanceId;
+        if (status.backendState !== "ready" || !currentSession || instanceChanged) {
+          await syncHealthFromDesktop(status);
+        } else {
+          setDesktopStatus(status);
+        }
+        if (!cancelled) {
+          const delay =
+            status.backendState === "starting" || status.backendState === "restarting" ? 700 : 5000;
+          timer = setTimeout(poll, delay);
         }
       } catch (error) {
         if (cancelled) return;
+        clearBackendSession();
+        setBackendSessionReady(false);
+        setEventsConnected(false);
         setBackendStatus({
           connected: false,
           status: "backend_unreachable",
@@ -257,8 +298,35 @@ function useJarvisState() {
     };
   }, [syncHealthFromDesktop, pollNonce]);
 
+  // Connessione SSE autenticata dopo che il token di sessione è stato caricato in memoria.
+  useEffect(() => {
+    if (!isTauriDesktop() || !backendSessionReady) return;
+    const sessionInfo = getBackendSessionInfo();
+    if (!sessionInfo) return;
+
+    const abortController = new AbortController();
+    void connectJarvisEvents({
+      endpoint: sessionInfo.url,
+      signal: abortController.signal,
+      onConnectionChange: setEventsConnected,
+      onEvent: (event) => {
+        setLastEvent(event);
+      },
+      onUnauthorized: () => {
+        clearBackendSession();
+        setBackendSessionReady(false);
+        setPollNonce((n) => n + 1);
+      },
+    });
+
+    return () => {
+      abortController.abort();
+      setEventsConnected(false);
+    };
+  }, [backendSessionReady, desktopStatus?.backendInstanceId]);
+
   const appUpdater = useAppUpdater(
-    desktopStatus?.appVersion ?? "0.3.5",
+    desktopStatus?.appVersion ?? "0.4.0",
     desktopStatus?.updaterReady ?? false,
     desktopStatus !== null,
   );
@@ -286,6 +354,9 @@ function useJarvisState() {
     setCore,
     backendStatus,
     setBackendStatus,
+    backendSessionReady,
+    eventsConnected,
+    lastEvent,
     desktopStatus,
     refreshDesktopStatus,
     restartBackend,

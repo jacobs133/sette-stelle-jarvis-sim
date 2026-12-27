@@ -14,9 +14,21 @@ import {
   Command,
   WifiOff,
   Bell,
+  ShieldAlert,
+  RotateCcw,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { useJarvis } from "@/lib/jarvis/store";
+import {
+  fetchKillSwitchStatus,
+  fetchProactiveEvents,
+  markAllProactiveRead,
+  resetGlobalKillSwitch,
+  triggerGlobalKillSwitch,
+  type KillSwitchStatusDto,
+  type ProactiveEventDto,
+} from "@/lib/jarvis/autonomy-api";
 import { DesktopStatusBanner } from "./desktop-status-banner";
 import { UpdaterBanner } from "./updater-banner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
@@ -34,8 +46,57 @@ export function Shell({ children }: { children: ReactNode }) {
   const [menu, setMenu] = useState(false);
   const [notice, setNotice] = useState(false);
   const [ready, setReady] = useState(false);
+  const [killSwitch, setKillSwitch] = useState<KillSwitchStatusDto | null>(null);
+  const [proactiveEvents, setProactiveEvents] = useState<ProactiveEventDto[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
   const { settings, backendStatus, desktopStatus, appUpdater } = useJarvis();
-  useEffect(() => setReady(true), []);
+  const backendReady = settings.adapter === "http" && !settings.offline && backendStatus.connected;
+
+  const refreshShellState = useCallback(async () => {
+    if (!backendReady) {
+      setKillSwitch(null);
+      setProactiveEvents([]);
+      setUnreadCount(0);
+      return;
+    }
+    try {
+      const [ks, pe] = await Promise.all([
+        fetchKillSwitchStatus(settings.endpoint),
+        fetchProactiveEvents(settings.endpoint, 20),
+      ]);
+      setKillSwitch(ks);
+      setProactiveEvents(pe.items);
+      setUnreadCount(pe.unread_count);
+    } catch {
+      /* Silenzioso se il backend sta ripartendo */
+    }
+  }, [backendReady, settings.endpoint]);
+
+  useEffect(() => {
+    setReady(true);
+    void refreshShellState();
+  }, [refreshShellState]);
+
+  async function handleKillSwitchToggle() {
+    if (!backendReady) return;
+    try {
+      if (killSwitch?.active) {
+        const res = await resetGlobalKillSwitch(settings.endpoint);
+        setKillSwitch(res);
+        toast.success("Kill Switch disattivato.");
+      } else {
+        const res = await triggerGlobalKillSwitch(
+          settings.endpoint,
+          "Arresto rapido da barra superiore",
+        );
+        setKillSwitch(res);
+        toast.error("Kill Switch attivo: agenti, tool, browser e ascolto fermati.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Errore Kill Switch.");
+    }
+  }
+
   const current = navigation.find((n) => n.to === path)?.label ?? "JARVIS";
   const backendBadgeLabel =
     backendStatus.status === "model_ready"
@@ -98,7 +159,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <Settings size={15} />
           </div>
           <div className="sidebar-version">
-            <span>JARVIS v{desktopStatus?.appVersion ?? "0.3.5"}</span>
+            <span>JARVIS v{desktopStatus?.appVersion ?? "0.4.0"}</span>
             <span>{desktopStatus ? "DESKTOP" : "FRONTEND"}</span>
           </div>
         </div>
@@ -131,13 +192,31 @@ export function Shell({ children }: { children: ReactNode }) {
               />{" "}
               {backendBadgeLabel}
             </span>
+            {backendReady && (
+              <button
+                type="button"
+                className={`button ${killSwitch?.active ? "primary" : "outlined"}`}
+                onClick={() => void handleKillSwitchToggle()}
+                title={
+                  killSwitch?.active
+                    ? "Ripristina operazioni"
+                    : "Arresta immediatamente agenti, tool, browser e voce"
+                }
+              >
+                {killSwitch?.active ? <RotateCcw size={13} /> : <ShieldAlert size={13} />}
+                {killSwitch?.active ? "Ripristina" : "Stop"}
+              </button>
+            )}
             <button
               className="icon-button notification"
               aria-label="Notifiche"
-              onClick={() => setNotice(true)}
+              onClick={() => {
+                setNotice(true);
+                void refreshShellState();
+              }}
             >
               <Bell size={17} />
-              <i />
+              {unreadCount > 0 && <i />}
             </button>
           </div>
         </header>
@@ -157,14 +236,14 @@ export function Shell({ children }: { children: ReactNode }) {
           <span>
             LOCAL-FIRST <span className="tiny-dot">•</span>{" "}
             {desktopStatus ? "DESKTOP WINDOWS" : "FRONTEND WEB"} <span className="tiny-dot">•</span>{" "}
-            v{desktopStatus?.appVersion ?? "0.3.5"}
+            v{desktopStatus?.appVersion ?? "0.4.0"}
           </span>
         </footer>
       </div>
       <Dialog open={notice} onOpenChange={setNotice}>
         <DialogContent>
           <DialogTitle>Centro notifiche</DialogTitle>
-          <DialogDescription>Stato dell’ambiente JARVIS</DialogDescription>
+          <DialogDescription>Stato reale ed eventi locali di JARVIS</DialogDescription>
           <div className="notification-card">
             <WifiOff size={22} />
             <div>
@@ -174,11 +253,38 @@ export function Shell({ children }: { children: ReactNode }) {
               <p>
                 {backendStatus.connected
                   ? backendStatus.message
-                  : "L’interfaccia è in modalità dimostrativa. Nessun modello AI o agente è operativo."}
+                  : "Connetti il backend locale per ricevere notifiche proattive reali e approvazioni."}
               </p>
             </div>
           </div>
-          <p className="muted">Nessun’altra notifica.</p>
+          {proactiveEvents.length > 0 ? (
+            <div className="space-y-2">
+              {proactiveEvents.slice(0, 8).map((ev) => (
+                <div
+                  key={ev.id}
+                  className="rounded-md border border-border/60 bg-background/40 p-2 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <strong>{ev.title}</strong>
+                    <span className="muted">{ev.category}</span>
+                  </div>
+                  <p className="muted mt-1">{ev.message}</p>
+                </div>
+              ))}
+              {unreadCount > 0 && (
+                <button
+                  className="button outlined"
+                  onClick={() => {
+                    void markAllProactiveRead(settings.endpoint).then(() => refreshShellState());
+                  }}
+                >
+                  Segna tutte come lette ({unreadCount})
+                </button>
+              )}
+            </div>
+          ) : (
+            <p className="muted">Nessun evento proattivo recente.</p>
+          )}
         </DialogContent>
       </Dialog>
     </div>
