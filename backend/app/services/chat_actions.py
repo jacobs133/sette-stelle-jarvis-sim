@@ -1,18 +1,21 @@
-"""Bridge deterministico e sicuro tra Chat (testo/voce), Tool PC e Web Intelligence (JARVIS v0.4.0).
+"""Bridge deterministico e sicuro tra Chat (testo/voce), Tool PC e Web Intelligence (JARVIS v0.4.x).
 
 Principi non negoziabili:
 - Ogni azione passa SEMPRE da ``KillSwitchController``, ``PermissionManager`` e ``PathGuard`` / ``WebPolicy``.
 - Nessuna operazione ``HIGH`` (shell/PowerShell, delete, kill, close_app, UI automation, browser interact)
-  viene mai eseguita automaticamente dalla chat.
+  viene mai eseguita automaticamente dalla chat: genera sempre una richiesta di approvazione GUI.
 - I contenuti provenienti dal Web sono sempre marcati come dati non fidati (``tainted=web``).
-- Nessun risultato fittizio: se Internet è spento o manca un'approvazione, viene riportato onestamente.
+- Nessun risultato fittizio: se un'app non è installata, una cartella non è autorizzata o Internet è spento,
+  viene riportato onestamente.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from app.security.permissions import PermissionManager, PermissionRequest
@@ -34,28 +37,71 @@ _SYSTEM_READ_RE = re.compile(
     re.IGNORECASE,
 )
 _PROCESS_LIST_RE = re.compile(
-    r"\b(?:processi\s+attivi|quali\s+processi|elenca\s+i?\s*processi|programmi\s+aperti|cosa\s+sta\s+girando|task\s+manager|lista\s+processi)\b",
+    r"\b(?:processi\s+attivi|quali\s+processi|elenca\s+i?\s*processi|cosa\s+sta\s+girando|task\s+manager|lista\s+processi)\b",
     re.IGNORECASE,
 )
-_APP_ALIASES: tuple[tuple[str, str], ...] = (
-    ("blocco note", "notepad"),
-    ("notepad", "notepad"),
-    ("calcolatrice", "calculator"),
-    ("calculator", "calculator"),
-    ("esplora risorse", "explorer"),
-    ("esplora file", "explorer"),
-    ("explorer", "explorer"),
-    ("visual studio code", "vscode"),
-    ("vs code", "vscode"),
-    ("vscode", "vscode"),
-    ("mspaint", "paint"),
-    ("paint", "paint"),
+_LIST_WINDOWS_RE = re.compile(
+    r"\b(?:quali\s+applicazioni\s+sono\s+aperte|quali\s+app\s+sono\s+aperte|applicazioni\s+aperte|app\s+aperte|"
+    r"finestre\s+aperte|programmi\s+aperti|cosa\s+è\s+aperto|cosa\s+e'\s+aperto)\b",
+    re.IGNORECASE,
 )
-_OPEN_APP_VERB_RE = re.compile(r"\b(?:apri|avvia|lancia|open|launch|start)\b", re.IGNORECASE)
+_LIST_APPS_RE = re.compile(
+    r"\b(?:quali\s+applicazioni\s+(?:sono\s+installate|ho)|quali\s+app\s+(?:sono\s+installate|ho)|"
+    r"applicazioni\s+installate|app\s+installate|lista\s+app|elenco\s+app)\b",
+    re.IGNORECASE,
+)
+
+# Estrae il nome dell'applicazione da frasi italiane/inglesi reali escludendo file/cartelle.
+_OPEN_APP_RE = re.compile(
+    r"\b(?:apri|avvia|lancia|open|launch|start)\s+(?:mi\s+)?(?:l'|il\s+|la\s+|le\s+|lo\s+|the\s+)?"
+    r"([A-Za-z0-9À-ÿ][A-Za-z0-9À-ÿ .+\-_]{0,50})",
+    re.IGNORECASE,
+)
+_CLOSE_APP_RE = re.compile(
+    r"\b(?:chiudi|termina|spegni|kill|close)\s+(?:l'|il\s+|la\s+|le\s+|lo\s+|the\s+)?"
+    r"([A-Za-z0-9À-ÿ][A-Za-z0-9À-ÿ .+\-_]{0,40})",
+    re.IGNORECASE,
+)
+_MKDIR_RE = re.compile(
+    r"\bcrea(?:\s+una)?\s+cartella(?:\s+(?:su|sul|sulla|in|nel|nella)\s+(desktop|documenti|download|progetto\s+jarvis))?"
+    r"(?:\s+(?:chiamata|con\s+nome|di\s+nome)\s+|\s+)([\"']?)([^\"',;?!\n]{1,64})\2",
+    re.IGNORECASE,
+)
+_FS_SEARCH_RE = re.compile(
+    r"\b(?:cerca|trova|search)\s+(?:il\s+file|i\s+file|un\s+file|la\s+cartella|nel\s+pc)\s+([\"']?)([^\"',;?!\n]{1,80})\1",
+    re.IGNORECASE,
+)
+_OPEN_NON_APP_PREFIXES = (
+    "file ",
+    "il file",
+    "un file",
+    "cartella ",
+    "la cartella",
+    "una cartella",
+    "sito ",
+    "pagina ",
+    "link ",
+    "url ",
+    "scheda ",
+    "progetto ",
+)
+_CLOSE_NON_APP_PREFIXES = (
+    "la chat",
+    "chat",
+    "questa chat",
+    "connessione",
+    "conversazione",
+    "scheda",
+    "pagina",
+    "il file",
+    "file",
+    "finestra",
+)
 _WIN_PATH_RE = re.compile(r"([A-Za-z]:\\[^\s\"'<>|,;]+)")
 _POSIX_PATH_RE = re.compile(r"(/(?:home|Users|tmp|var|workspace)[^\s\"'<>|,;]*)")
 _FS_READ_CUE_RE = re.compile(r"\b(?:leggi|mostra|contenuto\s+di|apri\s+il?\s*file|read)\b", re.IGNORECASE)
 _FS_LIST_CUE_RE = re.compile(r"\b(?:elenca|lista|mostra\s+i?\s*file|contenuto\s+della?\s*cartella|ls|dir|list)\b", re.IGNORECASE)
+_OPEN_JARVIS_PROJECT_RE = re.compile(r"\b(?:apri|mostra)\s+(?:il\s+)?progetto\s+jarvis\b", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -84,6 +130,17 @@ class ChatActionContext:
         return header + "\n\n" + "\n\n".join(self.blocks)
 
 
+def _trim_app_phrase(raw: str) -> str:
+    cleaned = re.split(
+        r"\b(?:per\s+favore|grazie|adesso|subito|e\s+|poi\s+|sul\s+pc|sul\s+computer|per\s+me)\b|[.,;?!\n]",
+        raw,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \"'.,;:")
+    return cleaned
+
+
 def _extract_search_query(message: str) -> str | None:
     if not _EXPLICIT_WEB_CUE_RE.search(message):
         return None
@@ -100,13 +157,31 @@ def _extract_search_query(message: str) -> str | None:
 
 
 def _extract_open_app(message: str) -> str | None:
-    if not _OPEN_APP_VERB_RE.search(message):
+    if _URL_RE.search(message) or _OPEN_JARVIS_PROJECT_RE.search(message):
         return None
-    low = message.lower()
-    for alias, canonical in _APP_ALIASES:
-        if re.search(rf"\b{re.escape(alias)}\b", low):
-            return canonical
-    return None
+    m = _OPEN_APP_RE.search(message)
+    if not m:
+        return None
+    candidate = _trim_app_phrase(m.group(1))
+    low = candidate.lower()
+    if not candidate or len(candidate) < 2:
+        return None
+    if any(low.startswith(prefix) for prefix in _OPEN_NON_APP_PREFIXES):
+        return None
+    return candidate
+
+
+def _extract_close_app(message: str) -> str | None:
+    m = _CLOSE_APP_RE.search(message)
+    if not m:
+        return None
+    candidate = _trim_app_phrase(m.group(1))
+    low = candidate.lower()
+    if not candidate or len(candidate) < 2:
+        return None
+    if any(low.startswith(prefix) for prefix in _CLOSE_NON_APP_PREFIXES):
+        return None
+    return candidate
 
 
 def _extract_local_path(message: str) -> str | None:
@@ -116,6 +191,37 @@ def _extract_local_path(message: str) -> str | None:
     m_posix = _POSIX_PATH_RE.search(message)
     if m_posix:
         return m_posix.group(1).rstrip(".,;:")
+    return None
+
+
+def _resolve_friendly_root(alias: str | None, allowed_roots: list[str]) -> str | None:
+    if not allowed_roots:
+        return None
+    home = Path.home()
+    candidates: list[Path] = []
+    key = (alias or "").strip().lower()
+    if key == "desktop":
+        candidates.extend([home / "Desktop", home / "OneDrive" / "Desktop"])
+    elif key == "documenti":
+        candidates.extend([home / "Documents", home / "Documenti", home / "OneDrive" / "Documents"])
+    elif key == "download":
+        candidates.append(home / "Downloads")
+    elif key in ("progetto jarvis", "jarvis"):
+        for root in allowed_roots:
+            if "jarvis" in root.lower():
+                return root
+    else:
+        return allowed_roots[0]
+
+    for cand in candidates:
+        cand_norm = os.path.normcase(str(cand))
+        for root in allowed_roots:
+            root_norm = os.path.normcase(root.rstrip("\\/"))
+            if cand_norm == root_norm or cand_norm.startswith(root_norm + os.sep):
+                return str(cand)
+        if cand.exists():
+            # Esiste ma non è nelle cartelle autorizzate: ritorna None così segnaliamo PathGuard onestamente.
+            return None
     return None
 
 
@@ -137,13 +243,32 @@ class ChatActionBridge:
         self._fetcher = web_fetch_client
         self._ks = kill_switch
 
+    def _allowed_roots(self) -> list[str]:
+        if self._pm is None:
+            return []
+        pg = getattr(self._pm, "path_guard", None)
+        roots = getattr(pg, "allowed_roots", None)
+        return list(roots) if isinstance(roots, (list, tuple)) else []
+
     async def run_for_message(self, message: str, *, conversation_id: str) -> ChatActionContext:
         ctx = ChatActionContext()
         text = message.strip()
         if not text:
             return ctx
+        task_tag = f"chat:{conversation_id[:8]}"
+
         if self._ks is not None and getattr(self._ks, "is_active", False):
-            if _EXPLICIT_WEB_CUE_RE.search(text) or _SYSTEM_READ_RE.search(text) or _PROCESS_LIST_RE.search(text) or _extract_open_app(text):
+            if (
+                _EXPLICIT_WEB_CUE_RE.search(text)
+                or _SYSTEM_READ_RE.search(text)
+                or _PROCESS_LIST_RE.search(text)
+                or _LIST_WINDOWS_RE.search(text)
+                or _LIST_APPS_RE.search(text)
+                or _extract_open_app(text)
+                or _extract_close_app(text)
+                or _MKDIR_RE.search(text)
+                or _FS_SEARCH_RE.search(text)
+            ):
                 ctx.blocks.append("Kill Switch globale attivo: nessuna operazione PC o ricerca web eseguita.")
             return ctx
 
@@ -154,7 +279,7 @@ class ChatActionBridge:
                 {},
                 actor="chat",
                 agent_id="personal_assistant",
-                task_id=f"chat:{conversation_id[:8]}",
+                task_id=task_tag,
                 reason="Richiesta utente in chat sullo stato hardware del PC.",
             )
             ctx.executed_tools.append("system.read")
@@ -163,14 +288,46 @@ class ChatActionBridge:
             else:
                 ctx.blocks.append(f"Tool `system.read` non eseguito ({res.status}): {res.error or res.summary}")
 
-        # 2. Elenco processi attivi (system.process_list — LOW)
+        # 2. Elenco finestre/app aperte (os.list_windows — LOW read-only)
+        if _LIST_WINDOWS_RE.search(text) and self._tool_engine is not None:
+            res = await self._tool_engine.invoke(
+                "os.list_windows",
+                {"limit": 30},
+                actor="chat",
+                agent_id="system",
+                task_id=task_tag,
+                reason="Richiesta utente in chat sulle applicazioni e finestre aperte.",
+            )
+            ctx.executed_tools.append("os.list_windows")
+            if res.ok:
+                ctx.blocks.append(f"Risultato `os.list_windows` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
+            else:
+                ctx.blocks.append(f"Impossibile leggere le finestre aperte ({res.status}): {res.error or res.summary}")
+
+        # 3. Elenco applicazioni installate (os.list_apps — LOW read-only)
+        if _LIST_APPS_RE.search(text) and self._tool_engine is not None:
+            res = await self._tool_engine.invoke(
+                "os.list_apps",
+                {"limit": 50},
+                actor="chat",
+                agent_id="system",
+                task_id=task_tag,
+                reason="Richiesta utente in chat sulle applicazioni installate.",
+            )
+            ctx.executed_tools.append("os.list_apps")
+            if res.ok:
+                ctx.blocks.append(f"Risultato `os.list_apps` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)[:3500]}")
+            else:
+                ctx.blocks.append(f"Impossibile elencare le app installate ({res.status}): {res.error or res.summary}")
+
+        # 4. Elenco processi attivi (system.process_list — LOW)
         if _PROCESS_LIST_RE.search(text) and self._tool_engine is not None:
             res = await self._tool_engine.invoke(
                 "system.process_list",
                 {"limit": 15},
                 actor="chat",
                 agent_id="system",
-                task_id=f"chat:{conversation_id[:8]}",
+                task_id=task_tag,
                 reason="Richiesta utente in chat sui processi attivi.",
             )
             ctx.executed_tools.append("system.process_list")
@@ -179,7 +336,33 @@ class ChatActionBridge:
             else:
                 ctx.blocks.append(f"Tool `system.process_list` non eseguito ({res.status}): {res.error or res.summary}")
 
-        # 3. Apertura applicazione allowlistata (os.open_app — controllata dal PermissionManager)
+        # 5. Apertura progetto JARVIS in Esplora file (solo se dentro cartelle autorizzate)
+        if _OPEN_JARVIS_PROJECT_RE.search(text) and self._tool_engine is not None:
+            jarvis_root = _resolve_friendly_root("progetto jarvis", self._allowed_roots())
+            if not jarvis_root:
+                ctx.blocks.append(
+                    "Non ho una cartella progetto JARVIS tra le cartelle autorizzate di PathGuard. "
+                    "Aggiungila in Sistema -> Strumenti, Web & Kill Switch -> Cartelle autorizzate."
+                )
+            else:
+                res = await self._tool_engine.invoke(
+                    "fs.list",
+                    {"path": jarvis_root},
+                    actor="chat",
+                    agent_id="personal_assistant",
+                    task_id=task_tag,
+                    reason="Richiesta utente di ispezionare il progetto JARVIS.",
+                )
+                ctx.executed_tools.append("fs.list")
+                if res.ok:
+                    ctx.blocks.append(
+                        f"Cartella progetto JARVIS ({jarvis_root}) letta correttamente:\n"
+                        f"{json.dumps(res.data, ensure_ascii=False)[:3000]}"
+                    )
+                else:
+                    ctx.blocks.append(f"Accesso al progetto JARVIS bloccato ({res.status}): {res.error or res.summary}")
+
+        # 6. Apertura applicazione dinamica (os.open_app — controllata dal PermissionManager)
         target_app = _extract_open_app(text)
         if target_app and self._tool_engine is not None:
             res = await self._tool_engine.invoke(
@@ -187,7 +370,7 @@ class ChatActionBridge:
                 {"app": target_app},
                 actor="chat",
                 agent_id="system",
-                task_id=f"chat:{conversation_id[:8]}",
+                task_id=task_tag,
                 reason=f"Richiesta utente in chat di aprire '{target_app}'.",
             )
             ctx.executed_tools.append("os.open_app")
@@ -196,12 +379,96 @@ class ChatActionBridge:
             elif res.status == "awaiting_approval":
                 ctx.blocks.append(
                     f"L'apertura di '{target_app}' richiede approvazione dell'utente "
-                    f"(approval_id={res.approval_id}). Invita l'utente a confermarla in Sistema -> Governance."
+                    f"(approval_id={res.approval_id}). Invita l'utente a confermarla nel Centro attività globale o in Sistema -> Governance."
                 )
             else:
                 ctx.blocks.append(f"Impossibile aprire '{target_app}' ({res.status}): {res.error or res.summary}")
 
-        # 4. Operazioni filesystem read/list esplicite con percorso nel messaggio (sempre via PathGuard)
+        # 7. Chiusura applicazione (os.close_app — SEMPRE HIGH, mai eseguita senza GUI approval)
+        close_app = _extract_close_app(text)
+        if close_app and self._tool_engine is not None:
+            res = await self._tool_engine.invoke(
+                "os.close_app",
+                {"app": close_app},
+                actor="chat",
+                agent_id="system",
+                task_id=task_tag,
+                reason=f"Richiesta utente in chat di chiudere '{close_app}'.",
+            )
+            ctx.executed_tools.append("os.close_app")
+            if res.status == "awaiting_approval":
+                ctx.blocks.append(
+                    f"La chiusura di '{close_app}' è un'operazione ad alto rischio (HIGH) e NON è stata eseguita automaticamente. "
+                    f"È stata creata la richiesta di approvazione GUI (approval_id={res.approval_id}). "
+                    "Chiedi all'utente di confermarla dal Centro attività globale o in Sistema -> Governance."
+                )
+            elif res.ok:
+                ctx.blocks.append(f"Azione PC completata: `os.close_app({close_app})` -> {res.summary}.")
+            else:
+                ctx.blocks.append(f"Impossibile chiudere '{close_app}' ({res.status}): {res.error or res.summary}")
+
+        # 8. Creazione cartella (fs.mkdir — MEDIUM + PathGuard)
+        mkdir_match = _MKDIR_RE.search(text)
+        if mkdir_match and self._tool_engine is not None:
+            location_alias = mkdir_match.group(1)
+            folder_name = mkdir_match.group(3).strip().strip(".,;:")
+            base_dir = _resolve_friendly_root(location_alias, self._allowed_roots())
+            if not base_dir:
+                label = location_alias or "predefinita"
+                ctx.blocks.append(
+                    f"Impossibile creare la cartella '{folder_name}': la posizione '{label}' non è tra le cartelle autorizzate di PathGuard. "
+                    "Aggiungila in Sistema -> Strumenti, Web & Kill Switch -> Cartelle autorizzate."
+                )
+            else:
+                target_dir = os.path.join(base_dir, folder_name)
+                res = await self._tool_engine.invoke(
+                    "fs.mkdir",
+                    {"path": target_dir},
+                    actor="chat",
+                    agent_id="personal_assistant",
+                    task_id=task_tag,
+                    reason=f"Richiesta utente di creare la cartella '{folder_name}'.",
+                )
+                ctx.executed_tools.append("fs.mkdir")
+                if res.ok:
+                    ctx.blocks.append(f"Cartella creata correttamente: `{target_dir}`.")
+                elif res.status == "awaiting_approval":
+                    ctx.blocks.append(
+                        f"La creazione della cartella '{target_dir}' richiede approvazione dell'utente "
+                        f"(approval_id={res.approval_id})."
+                    )
+                else:
+                    ctx.blocks.append(f"`fs.mkdir({target_dir})` bloccato/fallito ({res.status}): {res.error or res.summary}")
+
+        # 9. Ricerca file locale (fs.search — LOW + PathGuard)
+        search_match = _FS_SEARCH_RE.search(text)
+        if search_match and self._tool_engine is not None and not _EXPLICIT_WEB_CUE_RE.search(text):
+            pattern = search_match.group(2).strip()
+            roots = self._allowed_roots()
+            if not roots:
+                ctx.blocks.append(
+                    f"Ricerca file '{pattern}' non eseguita: nessuna cartella autorizzata configurata in PathGuard. "
+                    "Configurala in Sistema -> Strumenti, Web & Kill Switch -> Cartelle autorizzate."
+                )
+            else:
+                res = await self._tool_engine.invoke(
+                    "fs.search",
+                    {"path": roots[0], "query": pattern},
+                    actor="chat",
+                    agent_id="personal_assistant",
+                    task_id=task_tag,
+                    reason=f"Richiesta utente di cercare il file '{pattern}'.",
+                )
+                ctx.executed_tools.append("fs.search")
+                if res.ok:
+                    ctx.blocks.append(
+                        f"Risultato `fs.search({roots[0]}, {pattern})`:\n"
+                        f"{json.dumps(res.data, ensure_ascii=False)[:3500]}"
+                    )
+                else:
+                    ctx.blocks.append(f"`fs.search` bloccato/fallito ({res.status}): {res.error or res.summary}")
+
+        # 10. Operazioni filesystem read/list esplicite con percorso nel messaggio (sempre via PathGuard)
         local_path = _extract_local_path(text)
         if local_path and self._tool_engine is not None:
             if _FS_LIST_CUE_RE.search(text):
@@ -210,7 +477,7 @@ class ChatActionBridge:
                     {"path": local_path},
                     actor="chat",
                     agent_id="personal_assistant",
-                    task_id=f"chat:{conversation_id[:8]}",
+                    task_id=task_tag,
                     reason="Richiesta esplicita utente di elencare una cartella.",
                 )
                 ctx.executed_tools.append("fs.list")
@@ -224,7 +491,7 @@ class ChatActionBridge:
                     {"path": local_path},
                     actor="chat",
                     agent_id="personal_assistant",
-                    task_id=f"chat:{conversation_id[:8]}",
+                    task_id=task_tag,
                     reason="Richiesta esplicita utente di leggere un file.",
                 )
                 ctx.executed_tools.append("fs.read")
@@ -233,7 +500,7 @@ class ChatActionBridge:
                 else:
                     ctx.blocks.append(f"`fs.read({local_path})` bloccato/fallito ({res.status}): {res.error or res.summary}")
 
-        # 5. Fetch diretto HTTPS di un URL esplicito
+        # 11. Fetch diretto HTTPS di un URL esplicito
         url_match = _URL_RE.search(text)
         if url_match and self._fetcher is not None and self._pm is not None:
             target_url = url_match.group(0).rstrip(".,;:")
@@ -243,7 +510,7 @@ class ChatActionBridge:
                     target_summary=target_url[:300],
                     actor="chat",
                     agent_id="research",
-                    task_id=f"chat:{conversation_id[:8]}",
+                    task_id=task_tag,
                 )
             )
             if not ev.allowed:
@@ -264,7 +531,7 @@ class ChatActionBridge:
                 else:
                     ctx.blocks.append(f"Impossibile leggere {target_url}: {page.get('error')}")
 
-        # 6. Ricerca web reale (SearXNG configurato oppure fallback DuckDuckGo HTTPS)
+        # 12. Ricerca web reale (SearXNG configurato oppure fallback DuckDuckGo HTTPS)
         query = _extract_search_query(text)
         if query and self._searcher is not None and self._pm is not None:
             ev = self._pm.evaluate(
@@ -273,7 +540,7 @@ class ChatActionBridge:
                     target_summary=query[:200],
                     actor="chat",
                     agent_id="research",
-                    task_id=f"chat:{conversation_id[:8]}",
+                    task_id=task_tag,
                 )
             )
             if not ev.allowed:

@@ -1,5 +1,15 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { defaultSettings, HttpAdapter } from "./api";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { toast } from "sonner";
+import { defaultSettings, HttpAdapter, MockAdapter } from "./api";
 import { memories as initialMemories, tasks as initialTasks } from "./demo";
 import {
   initialBackendStatus,
@@ -20,7 +30,25 @@ import {
 } from "./tauri-platform";
 import { clearBackendSession, getBackendSessionInfo, setBackendSession } from "./session";
 import { connectJarvisEvents, type JarvisEventPayload } from "./events-api";
+import {
+  cancelPersistentTask,
+  fetchKillSwitchStatus,
+  fetchPersistentTasks,
+  fetchProactiveEvents,
+  fetchSpecialistAgents,
+  markAllProactiveRead,
+  resetGlobalKillSwitch,
+  triggerGlobalKillSwitch,
+  type KillSwitchStatusDto,
+  type PersistentTaskDto,
+  type ProactiveEventDto,
+  type SpecialistAgentDto,
+} from "./autonomy-api";
+import { fetchApprovals, type ApprovalDto } from "./permissions-api";
+import { isTaskActive, type GlobalActivityNote } from "./activity";
 import { useAppUpdater } from "@/hooks/use-app-updater";
+import { useVoiceAssistant } from "@/hooks/use-voice-assistant";
+
 export interface Message {
   id: string;
   role: "user" | "assistant";
@@ -33,6 +61,7 @@ export interface Conversation {
   title: string;
   messages: Message[];
 }
+
 function useJarvisState() {
   const [memories, setMemories] = useState<Memory[]>(initialMemories);
   const [tasks, setTasks] = useState<Task[]>(initialTasks);
@@ -53,6 +82,279 @@ function useJarvisState() {
   const [eventsConnected, setEventsConnected] = useState(false);
   const [lastEvent, setLastEvent] = useState<JarvisEventPayload | null>(null);
   const [pollNonce, setPollNonce] = useState(0);
+
+  // Stato globale di esecuzione in background (persiste al cambio pagina)
+  const [activeChatIds, setActiveChatIds] = useState<string[]>([]);
+  const [chatErrors, setChatErrors] = useState<Record<string, string>>({});
+  const chatControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
+  const activeConversationRef = useRef(activeConversation);
+  activeConversationRef.current = activeConversation;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  // Stato globale Activity Center (task persistenti, agenti, approvazioni HIGH, kill switch, notifiche)
+  const [persistentTasks, setPersistentTasks] = useState<PersistentTaskDto[]>([]);
+  const [specialistAgents, setSpecialistAgents] = useState<SpecialistAgentDto[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<ApprovalDto[]>([]);
+  const [killSwitch, setKillSwitch] = useState<KillSwitchStatusDto | null>(null);
+  const [proactiveEvents, setProactiveEvents] = useState<ProactiveEventDto[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [activityNotes, setActivityNotes] = useState<GlobalActivityNote[]>([]);
+
+  const pushActivityNote = useCallback((note: Omit<GlobalActivityNote, "id" | "timestamp">) => {
+    const entry: GlobalActivityNote = {
+      ...note,
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+    };
+    setActivityNotes((prev) => [entry, ...prev].slice(0, 30));
+  }, []);
+
+  const upsertMessage = useCallback((conversationId: string, message: Message) => {
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === conversationId
+          ? {
+              ...c,
+              messages: c.messages.some((m) => m.id === message.id)
+                ? c.messages.map((m) => (m.id === message.id ? message : m))
+                : [...c.messages, message],
+            }
+          : c,
+      ),
+    );
+  }, []);
+
+  const patchMessage = useCallback(
+    (conversationId: string, messageId: string, patch: Partial<Message>) => {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? {
+                ...c,
+                messages: c.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
+              }
+            : c,
+        ),
+      );
+    },
+    [],
+  );
+
+  // Unica istanza GLOBALE di useVoiceAssistant: Wake Word, microfono e TTS non si interrompono cambiando pagina.
+  const voice = useVoiceAssistant(settings, {
+    getConversationContext: () => {
+      const current =
+        conversationsRef.current.find((c) => c.id === activeConversationRef.current) ??
+        conversationsRef.current[0];
+      if (!current) return null;
+      const win = settingsRef.current.chatHistoryWindow;
+      const allMessages = current.messages.filter((m) => m.content.trim().length > 0);
+      const selected = win > 0 ? allMessages.slice(-win) : allMessages;
+      return {
+        conversationId: current.id,
+        history: selected.map((m) => ({ role: m.role, content: m.content })),
+      };
+    },
+    onUserTranscript: (conversationId, text) => {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId && c.messages.length === 0
+            ? { ...c, title: text.slice(0, 35) }
+            : c,
+        ),
+      );
+      upsertMessage(conversationId, {
+        id: crypto.randomUUID(),
+        role: "user",
+        content: text,
+        time: new Date().toISOString(),
+      });
+    },
+    onAssistantStart: (conversationId, messageId) => {
+      upsertMessage(conversationId, {
+        id: messageId,
+        role: "assistant",
+        content: "",
+        time: new Date().toISOString(),
+      });
+    },
+    onAssistantUpdate: (conversationId, messageId, content) => {
+      patchMessage(conversationId, messageId, { content });
+    },
+    onAssistantMeta: (conversationId, messageId, modelMeta) => {
+      patchMessage(conversationId, messageId, { modelMeta });
+    },
+    onCoreState: setCore,
+  });
+
+  const stopChatStream = useCallback((conversationId?: string) => {
+    if (conversationId) {
+      const ctrl = chatControllersRef.current.get(conversationId);
+      if (ctrl) {
+        ctrl.abort();
+        chatControllersRef.current.delete(conversationId);
+        setActiveChatIds(Array.from(chatControllersRef.current.keys()));
+      }
+      if (chatControllersRef.current.size === 0) setCore("inattivo");
+      return;
+    }
+    for (const ctrl of chatControllersRef.current.values()) {
+      ctrl.abort();
+    }
+    chatControllersRef.current.clear();
+    setActiveChatIds([]);
+    setCore("inattivo");
+  }, []);
+
+  const clearChatError = useCallback((conversationId: string) => {
+    setChatErrors((prev) => {
+      if (!(conversationId in prev)) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+  }, []);
+
+  const sendChatMessage = useCallback(
+    async (text: string, targetConversationId?: string) => {
+      const content = text.trim();
+      if (!content) return false;
+      const conversation =
+        conversationsRef.current.find(
+          (c) => c.id === (targetConversationId ?? activeConversationRef.current),
+        ) ?? conversationsRef.current[0];
+      if (!conversation) return false;
+      const id = conversation.id;
+      if (chatControllersRef.current.has(id)) return false;
+
+      if (voice.isVoiceActive) {
+        await voice.interrupt();
+      }
+
+      const currentSettings = settingsRef.current;
+      const nonEmpty = conversation.messages.filter((m) => m.content.trim().length > 0);
+      const selectedHistory =
+        currentSettings.chatHistoryWindow > 0
+          ? nonEmpty.slice(-currentSettings.chatHistoryWindow)
+          : nonEmpty;
+      const history = selectedHistory.map((m) => ({ role: m.role, content: m.content }));
+
+      const abort = new AbortController();
+      chatControllersRef.current.set(id, abort);
+      setActiveChatIds(Array.from(chatControllersRef.current.keys()));
+      clearChatError(id);
+      setCore("elaborazione");
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === id && c.messages.length === 0 ? { ...c, title: content.slice(0, 35) } : c,
+        ),
+      );
+      upsertMessage(id, {
+        id: crypto.randomUUID(),
+        role: "user",
+        content,
+        time: new Date().toISOString(),
+      });
+      const replyId = crypto.randomUUID();
+      let replyContent = "";
+      let replyMeta: ChatStreamMeta | undefined;
+      upsertMessage(id, {
+        id: replyId,
+        role: "assistant",
+        content: "",
+        time: new Date().toISOString(),
+      });
+
+      try {
+        if (currentSettings.adapter === "http" && currentSettings.offline) {
+          throw new Error(
+            "Disattiva la modalità offline e autorizza la connessione nelle Impostazioni.",
+          );
+        }
+        const adapter =
+          currentSettings.adapter === "demo"
+            ? new MockAdapter()
+            : new HttpAdapter(currentSettings.endpoint);
+
+        for await (const chunk of adapter.stream(content, abort.signal, {
+          conversationId: id,
+          history,
+          inputMode: "text",
+          temperature: currentSettings.temperature,
+          numCtx: currentSettings.context,
+          onMeta: (modelMeta) => {
+            replyMeta = modelMeta;
+            patchMessage(id, replyId, { modelMeta });
+          },
+        })) {
+          replyContent += chunk;
+          setCore("conversazione");
+          patchMessage(id, replyId, { content: replyContent, modelMeta: replyMeta });
+        }
+
+        if (abort.signal.aborted && !replyContent) {
+          patchMessage(id, replyId, { content: "Generazione interrotta." });
+          pushActivityNote({
+            kind: "chat",
+            status: "interrupted",
+            title: "Risposta interrotta",
+            detail: content.slice(0, 80),
+            route: "/conversazione",
+            conversationId: id,
+          });
+        } else {
+          const title =
+            conversation.title === "Nuova conversazione"
+              ? content.slice(0, 35)
+              : conversation.title;
+          pushActivityNote({
+            kind: "chat",
+            status: "succeeded",
+            title: `Risposta completata: ${title}`,
+            detail: replyContent.slice(0, 90) || "Risposta disponibile in Conversazione.",
+            route: "/conversazione",
+            conversationId: id,
+          });
+          if (typeof window !== "undefined" && window.location.pathname !== "/conversazione") {
+            toast.success(`JARVIS ha risposto in «${title}»`);
+          }
+        }
+        if (chatControllersRef.current.size <= 1) setCore("inattivo");
+        return true;
+      } catch (e) {
+        if (!abort.signal.aborted) {
+          const message = e instanceof Error ? e.message : "Connessione non disponibile.";
+          setChatErrors((prev) => ({ ...prev, [id]: message }));
+          patchMessage(id, replyId, {
+            content: "Nessuna risposta ricevuta. Verifica la connessione al backend locale.",
+          });
+          pushActivityNote({
+            kind: "chat",
+            status: "error",
+            title: "Errore risposta chat",
+            detail: message,
+            route: "/conversazione",
+            conversationId: id,
+          });
+          setCore("errore");
+          if (typeof window !== "undefined" && window.location.pathname !== "/conversazione") {
+            toast.error(`Errore chat: ${message}`);
+          }
+        }
+        return false;
+      } finally {
+        if (chatControllersRef.current.get(id) === abort) {
+          chatControllersRef.current.delete(id);
+        }
+        setActiveChatIds(Array.from(chatControllersRef.current.keys()));
+      }
+    },
+    [clearChatError, patchMessage, pushActivityNote, upsertMessage, voice],
+  );
 
   const loadSettingsFromBackend = useCallback(async (endpoint: string) => {
     try {
@@ -154,6 +456,91 @@ function useJarvisState() {
     [],
   );
 
+  const backendReady = settings.adapter === "http" && !settings.offline && backendStatus.connected;
+
+  const refreshGlobalActivity = useCallback(async () => {
+    const current = settingsRef.current;
+    if (current.adapter !== "http" || current.offline) {
+      setKillSwitch(null);
+      setProactiveEvents([]);
+      setUnreadCount(0);
+      setPersistentTasks([]);
+      setSpecialistAgents([]);
+      setPendingApprovals([]);
+      return;
+    }
+    try {
+      const [ksRes, peRes, tasksRes, agentsRes, apprRes] = await Promise.allSettled([
+        fetchKillSwitchStatus(current.endpoint),
+        fetchProactiveEvents(current.endpoint, 25),
+        fetchPersistentTasks(current.endpoint),
+        fetchSpecialistAgents(current.endpoint),
+        fetchApprovals(current.endpoint, "pending"),
+      ]);
+      if (ksRes.status === "fulfilled") setKillSwitch(ksRes.value);
+      if (peRes.status === "fulfilled") {
+        setProactiveEvents(peRes.value.items);
+        setUnreadCount(peRes.value.unread_count);
+      }
+      if (tasksRes.status === "fulfilled") setPersistentTasks(tasksRes.value.tasks);
+      if (agentsRes.status === "fulfilled") setSpecialistAgents(agentsRes.value.agents);
+      if (apprRes.status === "fulfilled") setPendingApprovals(apprRes.value.approvals);
+    } catch {
+      /* Silenzioso se il backend sta ripartendo */
+    }
+  }, []);
+
+  const cancelBackgroundTask = useCallback(
+    async (taskId: string) => {
+      const current = settingsRef.current;
+      if (current.adapter !== "http" || current.offline) return;
+      try {
+        await cancelPersistentTask(current.endpoint, taskId);
+        toast.success("Task annullato.");
+        pushActivityNote({
+          kind: "task",
+          status: "interrupted",
+          title: "Task annullato",
+          detail: `Task ${taskId.slice(0, 8)} fermato dal Centro attività globale.`,
+          route: "/agenti",
+        });
+        await refreshGlobalActivity();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Impossibile annullare il task.");
+      }
+    },
+    [pushActivityNote, refreshGlobalActivity],
+  );
+
+  const toggleKillSwitch = useCallback(async () => {
+    if (!backendReady) return;
+    try {
+      if (killSwitch?.active) {
+        const res = await resetGlobalKillSwitch(settingsRef.current.endpoint);
+        setKillSwitch(res);
+        toast.success("Kill Switch disattivato.");
+      } else {
+        stopChatStream();
+        await voice.interrupt();
+        const res = await triggerGlobalKillSwitch(
+          settingsRef.current.endpoint,
+          "Arresto rapido da barra superiore",
+        );
+        setKillSwitch(res);
+        toast.error("Kill Switch attivo: agenti, tool, browser, chat e ascolto fermati.");
+      }
+      await refreshGlobalActivity();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Errore Kill Switch.");
+    }
+  }, [backendReady, killSwitch?.active, refreshGlobalActivity, stopChatStream, voice]);
+
+  const markAllNotificationsRead = useCallback(async () => {
+    if (!backendReady) return;
+    await markAllProactiveRead(settingsRef.current.endpoint);
+    await refreshGlobalActivity();
+  }, [backendReady, refreshGlobalActivity]);
+
   const syncHealthFromDesktop = useCallback(
     async (status: DesktopRuntimeStatus) => {
       setDesktopStatus(status);
@@ -163,8 +550,6 @@ function useJarvisState() {
         setEventsConnected(false);
         return;
       }
-      // Coordinamento bootstrap rigoroso: mai effettuare chiamate autenticate
-      // prima di avere ottenuto URL + token effimero tramite IPC Tauri.
       let creds;
       try {
         creds = await getDesktopBackendConnection();
@@ -298,24 +683,72 @@ function useJarvisState() {
     };
   }, [syncHealthFromDesktop, pollNonce]);
 
-  // Connessione SSE autenticata dopo che il token di sessione è stato caricato in memoria.
+  // Connessione SSE globale (sia desktop Tauri sia HTTP locale) con ri-sincronizzazione automatica.
   useEffect(() => {
-    if (!isTauriDesktop() || !backendSessionReady) return;
+    const canConnectDesktop = isTauriDesktop() && backendSessionReady;
+    const canConnectWeb = !isTauriDesktop() && settings.adapter === "http" && !settings.offline;
+    if (!canConnectDesktop && !canConnectWeb) return;
+
     const sessionInfo = getBackendSessionInfo();
-    if (!sessionInfo) return;
+    const sseEndpoint = canConnectDesktop && sessionInfo ? sessionInfo.url : settings.endpoint;
 
     const abortController = new AbortController();
     void connectJarvisEvents({
-      endpoint: sessionInfo.url,
+      endpoint: sseEndpoint,
       signal: abortController.signal,
-      onConnectionChange: setEventsConnected,
+      onConnectionChange: (connected) => {
+        setEventsConnected(connected);
+        if (connected) void refreshGlobalActivity();
+      },
       onEvent: (event) => {
         setLastEvent(event);
+        const type = event.event ?? "";
+        if (
+          type.startsWith("tasks.") ||
+          type.startsWith("tools.") ||
+          type.startsWith("permissions.") ||
+          type.startsWith("proactive.") ||
+          type.startsWith("kill_switch")
+        ) {
+          void refreshGlobalActivity();
+        }
+        if (type === "permissions.approval_requested") {
+          toast.warning("Nuova approvazione HIGH richiesta nel Centro attività globale.");
+          pushActivityNote({
+            kind: "approval",
+            status: "awaiting_approval",
+            title: "Approvazione HIGH richiesta",
+            detail: String(
+              event.data?.["tool_name"] ?? "Operazione sensibile in attesa di conferma GUI.",
+            ),
+            route: "/sistema",
+          });
+        }
+        if (type === "tasks.completed") {
+          pushActivityNote({
+            kind: "task",
+            status: "succeeded",
+            title: "Task completato",
+            detail: String(event.data?.["title"] ?? "Un task in background è terminato."),
+            route: "/agenti",
+          });
+        }
+        if (type === "tasks.failed") {
+          pushActivityNote({
+            kind: "task",
+            status: "error",
+            title: "Task in errore",
+            detail: String(event.data?.["error"] ?? "Controlla i dettagli nella sezione Agenti."),
+            route: "/agenti",
+          });
+        }
       },
       onUnauthorized: () => {
-        clearBackendSession();
-        setBackendSessionReady(false);
-        setPollNonce((n) => n + 1);
+        if (isTauriDesktop()) {
+          clearBackendSession();
+          setBackendSessionReady(false);
+          setPollNonce((n) => n + 1);
+        }
       },
     });
 
@@ -323,7 +756,41 @@ function useJarvisState() {
       abortController.abort();
       setEventsConnected(false);
     };
-  }, [backendSessionReady, desktopStatus?.backendInstanceId]);
+  }, [
+    backendSessionReady,
+    desktopStatus?.backendInstanceId,
+    pushActivityNote,
+    refreshGlobalActivity,
+    settings.adapter,
+    settings.endpoint,
+    settings.offline,
+  ]);
+
+  // Refresh iniziale e leggero polling di sicurezza per lo stato globale solo quando il backend è raggiungibile.
+  useEffect(() => {
+    if (!backendReady) {
+      setKillSwitch(null);
+      setProactiveEvents([]);
+      setUnreadCount(0);
+      setPersistentTasks([]);
+      setSpecialistAgents([]);
+      setPendingApprovals([]);
+      return;
+    }
+    void refreshGlobalActivity();
+    const interval = setInterval(
+      () => {
+        void refreshGlobalActivity();
+      },
+      eventsConnected ? 15000 : 8000,
+    );
+    return () => clearInterval(interval);
+  }, [backendReady, eventsConnected, refreshGlobalActivity]);
+
+  const activeBackgroundTasks = useMemo(
+    () => persistentTasks.filter(isTaskActive),
+    [persistentTasks],
+  );
 
   const appUpdater = useAppUpdater(
     desktopStatus?.appVersion ?? "0.4.1",
@@ -350,6 +817,12 @@ function useJarvisState() {
     setConversations,
     activeConversation,
     setActiveConversation,
+    activeChatIds,
+    chatErrors,
+    clearChatError,
+    sendChatMessage,
+    stopChatStream,
+    voice,
     core,
     setCore,
     backendStatus,
@@ -361,6 +834,18 @@ function useJarvisState() {
     refreshDesktopStatus,
     restartBackend,
     refreshOllama,
+    killSwitch,
+    toggleKillSwitch,
+    proactiveEvents,
+    unreadCount,
+    markAllNotificationsRead,
+    persistentTasks,
+    activeBackgroundTasks,
+    specialistAgents,
+    pendingApprovals,
+    activityNotes,
+    refreshGlobalActivity,
+    cancelBackgroundTask,
     appUpdater,
   };
 }

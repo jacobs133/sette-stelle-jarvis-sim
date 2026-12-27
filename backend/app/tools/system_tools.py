@@ -13,20 +13,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.routing.hardware import LocalHardwareMonitor
+from app.tools.app_launcher import WindowsAppLauncher
 from app.tools.base import ToolAdapter, ToolAvailability, ToolContext, ToolExecutionError, ToolResult, ToolSpec
 from app.tools.lifecycle import KillSwitchController
 
-_SAFE_APPS_WINDOWS: dict[str, list[str]] = {
-    "notepad": ["notepad.exe"],
-    "calculator": ["calc.exe"],
-    "explorer": ["explorer.exe"],
-    "paint": ["mspaint.exe"],
-    "vscode": ["code"],
-}
-_SAFE_APPS_POSIX: dict[str, list[str]] = {
-    "vscode": ["code"],
-    "terminal": ["x-terminal-emulator"],
-}
+_DEFAULT_LAUNCHER = WindowsAppLauncher()
 
 _PROTECTED_PROCESS_NAMES = frozenset(
     {
@@ -205,13 +196,137 @@ class ProcessKillTool(ToolAdapter):
         return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Terminato PID {pid}", data=data)
 
 
+class ListInstalledAppsTool(ToolAdapter):
+    def __init__(self, launcher: WindowsAppLauncher | None = None) -> None:
+        self._launcher = launcher or _DEFAULT_LAUNCHER
+        self._spec = ToolSpec(
+            name="os.list_apps",
+            title="Applicazioni installate",
+            description="Elenca le applicazioni realmente rilevate sul sistema (Win32, Start Menu, UWP, PATH).",
+            category="os",
+            read_only=True,
+            idempotent=True,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "filter": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "refresh": {"type": "boolean"},
+                },
+            },
+        )
+
+    @property
+    def spec(self) -> ToolSpec:
+        return self._spec
+
+    async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
+        filt = str(args.get("filter") or "").strip().lower()
+        limit = max(1, min(150, int(args.get("limit", 40))))
+        refresh = bool(args.get("refresh", False))
+        apps = await asyncio.to_thread(self._launcher.discover_apps, force_refresh=refresh)
+        if filt:
+            apps = [a for a in apps if filt in a.name.lower() or filt in a.id]
+        shown = [a.to_dict() for a in apps[:limit]]
+        return ToolResult(
+            ok=True,
+            tool_name=self.spec.name,
+            status="succeeded",
+            summary=f"{len(shown)} applicazioni trovate" + (f" (su {len(apps)})" if len(apps) > len(shown) else ""),
+            data={"total": len(apps), "count": len(shown), "apps": shown},
+        )
+
+
+class ListWindowsTool(ToolAdapter):
+    def __init__(self) -> None:
+        self._spec = ToolSpec(
+            name="os.list_windows",
+            title="Finestre aperte",
+            description="Elenca in sola lettura le finestre e applicazioni aperte dall'utente.",
+            category="os",
+            read_only=True,
+            idempotent=True,
+            parameters_schema={"type": "object", "properties": {"limit": {"type": "integer"}}},
+        )
+
+    @property
+    def spec(self) -> ToolSpec:
+        return self._spec
+
+    async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
+        limit = max(1, min(80, int(args.get("limit", 30))))
+
+        def _run() -> dict[str, Any]:
+            windows: list[dict[str, Any]] = []
+            if sys.platform == "win32":
+                import json
+
+                ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+                if not ps:
+                    raise ToolExecutionError("PowerShell non disponibile per leggere le finestre aperte.", code="powershell_missing")
+                res = subprocess.run(
+                    [
+                        ps,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object Id, ProcessName, MainWindowTitle | ConvertTo-Json -Compress",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    raise ToolExecutionError(res.stderr.strip() or "Errore lettura finestre Windows.", code="list_windows_failed")
+                raw_out = (res.stdout or "").strip()
+                if raw_out:
+                    parsed = json.loads(raw_out)
+                    items = parsed if isinstance(parsed, list) else [parsed]
+                    for it in items:
+                        if isinstance(it, dict):
+                            windows.append(
+                                {
+                                    "pid": int(it.get("Id") or 0),
+                                    "process": str(it.get("ProcessName") or ""),
+                                    "title": str(it.get("MainWindowTitle") or ""),
+                                }
+                            )
+                return {"source": "powershell_non_admin", "count": len(windows[:limit]), "windows": windows[:limit]}
+
+            # Fallback honest cross-platform via wmctrl se presente
+            wmctrl = shutil.which("wmctrl")
+            if wmctrl:
+                res = subprocess.run([wmctrl, "-lp"], capture_output=True, text=True, timeout=4, check=False)
+                if res.returncode == 0:
+                    for line in (res.stdout or "").splitlines():
+                        parts = line.split(None, 4)
+                        if len(parts) >= 5:
+                            windows.append({"pid": int(parts[2]) if parts[2].isdigit() else 0, "process": "", "title": parts[4]})
+                    return {"source": "wmctrl", "count": len(windows[:limit]), "windows": windows[:limit]}
+            raise ToolExecutionError(
+                "Lettura delle finestre aperte disponibile su Windows 11 (o Linux con wmctrl).",
+                code="list_windows_unavailable",
+            )
+
+        data = await asyncio.to_thread(_run)
+        return ToolResult(
+            ok=True,
+            tool_name=self.spec.name,
+            status="succeeded",
+            summary=f"{data['count']} finestre aperte rilevate ({data['source']})",
+            data=data,
+        )
+
+
 class OpenAppTool(ToolAdapter):
-    def __init__(self, kill_switch: KillSwitchController) -> None:
+    def __init__(self, kill_switch: KillSwitchController, launcher: WindowsAppLauncher | None = None) -> None:
         self._kill_switch = kill_switch
+        self._launcher = launcher or _DEFAULT_LAUNCHER
         self._spec = ToolSpec(
             name="os.open_app",
             title="Avvia applicazione",
-            description="Avvia un'applicazione presente nella allowlist locale (senza elevazione).",
+            description="Avvia un'applicazione installata sul PC scoperta dal Windows App Launcher (senza elevazione).",
             category="os",
             read_only=False,
             idempotent=False,
@@ -222,26 +337,45 @@ class OpenAppTool(ToolAdapter):
     def spec(self) -> ToolSpec:
         return self._spec
 
-    def _allowed_map(self) -> dict[str, list[str]]:
-        return _SAFE_APPS_WINDOWS if sys.platform == "win32" else _SAFE_APPS_POSIX
-
     def validate_args(self, args: Mapping[str, Any]) -> None:
-        app = str(args.get("app") or "").strip().lower()
+        app = str(args.get("app") or "").strip()
         if not app:
             raise ToolExecutionError("Parametro 'app' obbligatorio.", code="missing_arg")
-        if app not in self._allowed_map():
-            allowed = ", ".join(sorted(self._allowed_map().keys()))
-            raise ToolExecutionError(f"Applicazione non in allowlist. Consentite: {allowed}", code="app_not_allowlisted")
+        if len(app) > 120 or any(ch in app for ch in ("\x00", ";", "|", "&", "`", "$")):
+            raise ToolExecutionError("Nome applicazione non valido.", code="invalid_app_name")
 
     async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
-        app = str(args["app"]).strip().lower()
-        cmd = self._allowed_map()[app]
-        resolved = shutil.which(cmd[0])
-        if not resolved:
-            return ToolResult(ok=False, tool_name=self.spec.name, status="unavailable", summary=f"Applicazione '{app}' non trovata sul sistema.", error=f"Eseguibile '{cmd[0]}' assente.", error_code="app_missing")
-        proc = subprocess.Popen([resolved, *cmd[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
-        self._kill_switch.register_subprocess(proc)
-        return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Avviata '{app}' (PID {proc.pid})", data={"app": app, "pid": proc.pid})
+        query = str(args["app"]).strip()
+        result = await asyncio.to_thread(self._launcher.launch, query, kill_switch=self._kill_switch)
+        if not result.get("ok"):
+            return ToolResult(
+                ok=False,
+                tool_name=self.spec.name,
+                status=str(result.get("status") or "unavailable"),
+                summary=str(result.get("error") or f"Applicazione '{query}' non avviata."),
+                error=str(result.get("error") or "app_launch_failed"),
+                error_code=str(result.get("error_code") or "app_launch_failed"),
+                data={"suggestions": result.get("suggestions") or []},
+            )
+        app_info = result.get("app") or {}
+        label = str(app_info.get("name") or query)
+        already = bool(result.get("already_running"))
+        pid = result.get("pid")
+        verified = bool(result.get("verified"))
+        details = f"Avviata '{label}'"
+        if pid:
+            details += f" (PID {pid})"
+        if already:
+            details += " · era già in esecuzione"
+        if not verified:
+            details += " · verifica processo non confermata"
+        return ToolResult(
+            ok=True,
+            tool_name=self.spec.name,
+            status="succeeded",
+            summary=details,
+            data=result,
+        )
 
 
 class CloseAppTool(ToolAdapter):
@@ -264,11 +398,14 @@ class CloseAppTool(ToolAdapter):
         app = str(args.get("app") or "").strip().lower()
         if not app:
             raise ToolExecutionError("Parametro 'app' obbligatorio.", code="missing_arg")
-        if app in _PROTECTED_PROCESS_NAMES:
+        if len(app) > 100 or any(ch in app for ch in ("\x00", ";", "|", "&", "`", "$", "/", "\\")):
+            raise ToolExecutionError("Nome applicazione non valido.", code="invalid_app_name")
+        if app in _PROTECTED_PROCESS_NAMES or f"{app}.exe" in _PROTECTED_PROCESS_NAMES:
             raise ToolExecutionError("Impossibile chiudere un processo protetto di sistema.", code="protected_process")
 
     async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         app = str(args["app"]).strip().lower()
+        clean_name = app.removesuffix(".exe")
 
         def _run() -> dict[str, Any]:
             closed = 0
@@ -278,25 +415,79 @@ class CloseAppTool(ToolAdapter):
                 for p in psutil.process_iter(["pid", "name"]):
                     try:
                         pname = str(p.info.get("name") or "").lower()
-                        if pname == app or pname == f"{app}.exe":
+                        if pname == clean_name or pname == f"{clean_name}.exe":
                             if int(p.info["pid"]) != os.getpid():
                                 p.terminate()
                                 closed += 1
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         continue
-            except Exception as exc:
-                raise ToolExecutionError(f"psutil non disponibile per chiusura app: {exc}", code="psutil_missing")
-            return {"app": app, "closed_count": closed}
+                return {"app": app, "closed_count": closed, "source": "psutil"}
+            except Exception:
+                if sys.platform == "win32":
+                    img = f"{clean_name}.exe"
+                    if img in _PROTECTED_PROCESS_NAMES:
+                        raise ToolExecutionError("Processo critico protetto.", code="protected_process")
+                    # Chiusura gentile prima di /F, senza shell=True
+                    list_res = subprocess.run(
+                        ["tasklist", "/FI", f"IMAGENAME eq {img}", "/FO", "CSV", "/NH"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        check=False,
+                    )
+                    matched_pids: list[int] = []
+                    for line in (list_res.stdout or "").splitlines():
+                        parts = [part.strip('"') for part in line.split('","')]
+                        if len(parts) >= 2 and parts[0].lower() == img:
+                            try:
+                                pid_val = int(parts[1])
+                                if pid_val != os.getpid() and pid_val > 4:
+                                    matched_pids.append(pid_val)
+                            except ValueError:
+                                continue
+                    for pid_val in matched_pids:
+                        kill_res = subprocess.run(
+                            ["taskkill", "/PID", str(pid_val)],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            check=False,
+                        )
+                        if kill_res.returncode == 0:
+                            closed += 1
+                    return {"app": app, "closed_count": closed, "matched_pids": matched_pids, "source": "taskkill"}
+                raise ToolExecutionError("psutil non disponibile per chiusura app su questa piattaforma.", code="psutil_missing")
 
         data = await asyncio.to_thread(_run)
-        return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Terminati {data['closed_count']} processi di '{app}'", data=data)
+        if data["closed_count"] == 0:
+            return ToolResult(
+                ok=True,
+                tool_name=self.spec.name,
+                status="succeeded",
+                summary=f"Nessun processo attivo trovato per '{app}'.",
+                data=data,
+            )
+        return ToolResult(
+            ok=True,
+            tool_name=self.spec.name,
+            status="succeeded",
+            summary=f"Inviata chiusura a {data['closed_count']} processi di '{app}'",
+            data=data,
+        )
 
 
-def build_system_tools(hardware_monitor: LocalHardwareMonitor, kill_switch: KillSwitchController) -> list[ToolAdapter]:
+def build_system_tools(
+    hardware_monitor: LocalHardwareMonitor,
+    kill_switch: KillSwitchController,
+    launcher: WindowsAppLauncher | None = None,
+) -> list[ToolAdapter]:
+    active_launcher = launcher or WindowsAppLauncher()
     return [
         SystemReadTool(hardware_monitor),
         ProcessListTool(),
         ProcessKillTool(),
-        OpenAppTool(kill_switch),
+        ListInstalledAppsTool(active_launcher),
+        ListWindowsTool(),
+        OpenAppTool(kill_switch, active_launcher),
         CloseAppTool(),
     ]

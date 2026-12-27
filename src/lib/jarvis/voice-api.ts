@@ -19,12 +19,26 @@ export interface WakeWordStatusDto {
   keyword: string;
   display_keyword: string;
   device: string;
+  sample_rate?: number | undefined;
+  chunk_samples?: number | undefined;
   threshold: number;
+  last_score?: number | undefined;
+  peak_score?: number | undefined;
+  frames_processed?: number | undefined;
+  trigger_count?: number | undefined;
+  last_detection_at?: string | null | undefined;
   package_installed: boolean;
   model_path: string | null;
   models_dir?: string | null | undefined;
+  model_loaded?: boolean | undefined;
+  model_labels?: string[] | undefined;
+  backbone_present?: boolean | undefined;
+  custom_model_active?: boolean | undefined;
+  custom_model_hint?: string | undefined;
+  verified?: boolean | undefined;
   available: boolean;
   reason: string;
+  session?: VoiceSessionStateDto | null | undefined;
 }
 
 export interface WakeWordDetectDto {
@@ -34,6 +48,8 @@ export interface WakeWordDetectDto {
   threshold?: number | undefined;
   provider?: string | undefined;
   reason?: string | undefined;
+  frames_processed?: number | undefined;
+  model_labels?: string[] | undefined;
   session?: VoiceSessionStateDto | null | undefined;
 }
 
@@ -397,6 +413,23 @@ export async function fetchWakeWordStatus(
   });
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, "Stato wake word non disponibile."));
+  }
+  return (await response.json()) as WakeWordStatusDto;
+}
+
+export async function verifyWakeWordModel(
+  endpoint: string,
+  signal?: AbortSignal,
+): Promise<WakeWordStatusDto> {
+  const url = `${baseUrl(endpoint)}/wakeword/verify`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: buildBackendAuthHeaders(url),
+    signal: signal ?? AbortSignal.timeout(15000),
+    credentials: "omit",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Verifica modello wake word non riuscita."));
   }
   return (await response.json()) as WakeWordStatusDto;
 }

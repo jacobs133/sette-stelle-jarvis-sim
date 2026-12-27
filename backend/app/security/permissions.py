@@ -104,6 +104,8 @@ OPERATION_RISK_REGISTRY: dict[str, OperationSpec] = {
     "fs.rename": OperationSpec("fs.rename", "filesystem", "medium", "Rinomina file in cartella autorizzata", path_mode="write"),
     "fs.delete": OperationSpec("fs.delete", "filesystem", "high", "Eliminazione irreversibile di file o cartelle", path_mode="delete"),
     # OS / Shell / Automazione UI
+    "os.list_apps": OperationSpec("os.list_apps", "system", "low", "Elenco delle applicazioni installate sul PC"),
+    "os.list_windows": OperationSpec("os.list_windows", "system", "low", "Elenco delle finestre e applicazioni aperte"),
     "os.open_app": OperationSpec("os.open_app", "os", "medium", "Avvio di un'applicazione locale"),
     "os.close_app": OperationSpec("os.close_app", "os", "high", "Chiusura forzata di un'applicazione locale"),
     "os.shell": OperationSpec("os.shell", "shell", "high", "Esecuzione comando shell o PowerShell"),

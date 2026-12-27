@@ -473,10 +473,16 @@ export class ProgressiveAudioPlayer {
   }
 }
 
+export interface WakeWordChunkMeta {
+  level: number;
+  sourceSampleRate: number;
+  deviceLabel: string;
+}
+
 /**
  * Ascoltatore leggero in memoria per la Wake Word locale «Jarvis»:
- * campiona il microfono, ricampiona a 16 kHz mono PCM s16le ed emette chunk da ~320 ms.
- * Nessun audio viene salvato su disco e le tracce vengono rilasciate immediatamente su stop().
+ * campiona il microfono, ricampiona in modo continuo (fase preservata) a 16 kHz mono PCM s16le
+ * ed emette chunk regolari. Nessun audio viene salvato su disco e le tracce vengono rilasciate su stop().
  */
 export class WakeWordListener {
   private stream: MediaStream | null = null;
@@ -486,14 +492,60 @@ export class WakeWordListener {
   private silentGain: GainNode | null = null;
   private pending: Float32Array[] = [];
   private pendingSamples = 0;
+  private resampleCarry: Float32Array = new Float32Array(0);
+  private resamplePos = 0;
   private active = false;
+  private _sampleRate = TARGET_SAMPLE_RATE;
+  private _deviceLabel = "";
 
   get isListening(): boolean {
     return this.active;
   }
 
+  get activeSampleRate(): number {
+    return this._sampleRate;
+  }
+
+  get activeDeviceLabel(): string {
+    return this._deviceLabel;
+  }
+
+  private resampleContinuous(input: Float32Array, sourceRate: number): ArrayBuffer {
+    const ratio = sourceRate / TARGET_SAMPLE_RATE;
+    const total = this.resampleCarry.length + input.length;
+    const merged = new Float32Array(total);
+    merged.set(this.resampleCarry, 0);
+    merged.set(input, this.resampleCarry.length);
+
+    const outSamples: number[] = [];
+    let pos = this.resamplePos;
+    while (pos + ratio <= merged.length) {
+      const start = Math.floor(pos);
+      const end = Math.min(merged.length, Math.max(start + 1, Math.floor(pos + ratio)));
+      let acc = 0;
+      for (let j = start; j < end; j += 1) {
+        acc += merged[j] ?? 0;
+      }
+      outSamples.push(Math.max(-1, Math.min(1, acc / (end - start))));
+      pos += ratio;
+    }
+
+    const consume = Math.floor(pos);
+    this.resampleCarry = merged.slice(consume);
+    this.resamplePos = pos - consume;
+
+    const buffer = new ArrayBuffer(outSamples.length * 2);
+    const view = new DataView(buffer);
+    for (let i = 0; i < outSamples.length; i += 1) {
+      const sample = outSamples[i] ?? 0;
+      const intSample = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+      view.setInt16(i * 2, Math.round(intSample), true);
+    }
+    return buffer;
+  }
+
   async start(
-    onChunk: (pcm: ArrayBuffer, level: number) => void,
+    onChunk: (pcm: ArrayBuffer, level: number, meta?: WakeWordChunkMeta) => void,
     options?: { deviceId?: string | undefined; chunkMs?: number | undefined },
   ): Promise<void> {
     if (this.active) return;
@@ -501,18 +553,32 @@ export class WakeWordListener {
       throw new Error("Microfono non disponibile o accesso bloccato dal sistema.");
     }
 
-    const audioConstraints: MediaTrackConstraints = {
+    const cleanedDeviceId = options?.deviceId?.trim();
+    const preferredConstraints: MediaTrackConstraints = {
       channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
+      echoCancellation: false,
+      noiseSuppression: false,
       autoGainControl: true,
     };
-    const cleanedDeviceId = options?.deviceId?.trim();
     if (cleanedDeviceId) {
-      audioConstraints.deviceId = { ideal: cleanedDeviceId };
+      preferredConstraints.deviceId = { ideal: cleanedDeviceId };
     }
 
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: preferredConstraints });
+    } catch {
+      const fallbackConstraints: MediaTrackConstraints = cleanedDeviceId
+        ? { deviceId: { ideal: cleanedDeviceId } }
+        : {};
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: Object.keys(fallbackConstraints).length > 0 ? fallbackConstraints : true,
+      });
+    }
+
+    const track = stream.getAudioTracks()[0];
+    this._deviceLabel = track?.label?.trim() || "Microfono predefinito di sistema";
+
     const AudioCtx = window.AudioContext;
     const context = new AudioCtx();
     if (context.state === "suspended") {
@@ -520,7 +586,8 @@ export class WakeWordListener {
     }
 
     const sampleRate = context.sampleRate;
-    const chunkMs = Math.max(160, Math.min(1000, options?.chunkMs ?? 320));
+    this._sampleRate = sampleRate;
+    const chunkMs = Math.max(160, Math.min(800, options?.chunkMs ?? 240));
     const targetInputSamples = Math.max(1024, Math.floor((sampleRate * chunkMs) / 1000));
 
     const source = context.createMediaStreamSource(stream);
@@ -530,6 +597,8 @@ export class WakeWordListener {
 
     this.pending = [];
     this.pendingSamples = 0;
+    this.resampleCarry = new Float32Array(0);
+    this.resamplePos = 0;
 
     processor.onaudioprocess = (event: AudioProcessingEvent) => {
       if (!this.active) return;
@@ -545,19 +614,30 @@ export class WakeWordListener {
       this.pending = [];
       this.pendingSamples = 0;
 
+      let totalLen = 0;
       let sum = 0;
-      let count = 0;
       for (const arr of batch) {
+        totalLen += arr.length;
         for (let i = 0; i < arr.length; i += 1) {
           const s = arr[i] ?? 0;
           sum += s * s;
         }
-        count += arr.length;
       }
-      const level = Math.min(1, Math.sqrt(sum / Math.max(1, count)) * 4.5);
-      const pcm = downsampleTo16kPcmS16Le(batch, sampleRate, TARGET_SAMPLE_RATE);
+      const merged = new Float32Array(totalLen);
+      let off = 0;
+      for (const arr of batch) {
+        merged.set(arr, off);
+        off += arr.length;
+      }
+
+      const level = Math.min(1, Math.sqrt(sum / Math.max(1, totalLen)) * 4.5);
+      const pcm = this.resampleContinuous(merged, sampleRate);
       if (pcm.byteLength >= 640) {
-        onChunk(pcm, level);
+        onChunk(pcm, level, {
+          level,
+          sourceSampleRate: sampleRate,
+          deviceLabel: this._deviceLabel,
+        });
       }
     };
 
@@ -577,6 +657,8 @@ export class WakeWordListener {
     this.active = false;
     this.pending = [];
     this.pendingSamples = 0;
+    this.resampleCarry = new Float32Array(0);
+    this.resamplePos = 0;
     try {
       this.processor?.disconnect();
       this.source?.disconnect();

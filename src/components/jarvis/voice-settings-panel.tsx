@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Download, Loader2, RefreshCw, CheckCircle2, AlertCircle } from "lucide-react";
+import { Download, Loader2, RefreshCw, CheckCircle2, AlertCircle, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { useJarvis } from "@/lib/jarvis/store";
 import {
@@ -40,7 +40,7 @@ const VOICE_LANGUAGES = [
 ];
 
 export function VoiceSettingsPanel() {
-  const { settings, setSettings, updateSettings } = useJarvis();
+  const { settings, setSettings, updateSettings, voice } = useJarvis();
   const [config, setConfig] = useState<VoiceConfigDto | null>(null);
   const [health, setHealth] = useState<VoiceHealthDto | null>(null);
   const [catalog, setCatalog] = useState<VoiceCatalogDto | null>(null);
@@ -48,6 +48,8 @@ export function VoiceSettingsPanel() {
   const [microphones, setMicrophones] = useState<MediaDeviceInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [verifyingWake, setVerifyingWake] = useState(false);
+  const [thresholdDraft, setThresholdDraft] = useState<number | null>(null);
   const [installingKey, setInstallingKey] = useState<string | null>(null);
   const [loadError, setLoadError] = useState("");
 
@@ -163,12 +165,47 @@ export function VoiceSettingsPanel() {
       const res = await installVoiceModel(settings.endpoint, kind, name);
       toast.success(res.message);
       await loadAll();
+      await voice.refreshVoiceHealth();
     } catch (error) {
       toast.error(
         error instanceof Error ? error.message : "Download del modello locale non riuscito.",
       );
     } finally {
       setInstallingKey(null);
+    }
+  }
+
+  async function handleVerifyWakeWord() {
+    if (!backendReady) return;
+    setVerifyingWake(true);
+    try {
+      const res = await voice.verifyWakeWord();
+      await loadAll();
+      if (res?.verified) {
+        toast.success("Modello ONNX Wake Word «Jarvis» caricato e verificato localmente.");
+      } else {
+        toast.error(res?.reason || "Modello Wake Word non verificabile.");
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Verifica modello Wake Word fallita.");
+    } finally {
+      setVerifyingWake(false);
+    }
+  }
+
+  async function handleWakeThresholdChange(value: number) {
+    if (!backendReady) return;
+    const clamped = Math.max(0.15, Math.min(0.95, Number(value.toFixed(2))));
+    setThresholdDraft(clamped);
+    try {
+      const updated = await updateVoiceMode(settings.endpoint, { wake_word_threshold: clamped });
+      setSessionState(updated);
+      await voice.refreshWakeWordStatus();
+      toast.success(`Soglia Wake Word «Jarvis» impostata a ${clamped.toFixed(2)}`);
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Errore aggiornamento soglia Wake Word.",
+      );
     }
   }
 
@@ -315,28 +352,157 @@ export function VoiceSettingsPanel() {
                 continua consente turni successivi senza ripetere la parola di attivazione.
               </p>
               {sessionState?.wake_word && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span>
-                    <strong>Wake Word locale</strong> ({sessionState.wake_word.provider} · CPU)
-                  </span>
-                  <span
-                    className={
-                      sessionState.wake_word.available ? "text-emerald-400" : "text-amber-400"
-                    }
-                  >
-                    {sessionState.wake_word.available ? "Pronto" : "Non disponibile"}
-                  </span>
+                <div className="mt-2 space-y-2 rounded-md border border-border/60 bg-background/60 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">Diagnostica reale Wake Word «Jarvis»</span>
+                    <button
+                      type="button"
+                      className="button outlined"
+                      disabled={verifyingWake || saving}
+                      onClick={() => void handleVerifyWakeWord()}
+                    >
+                      {verifyingWake ? (
+                        <>
+                          <Loader2 size={13} className="animate-spin" /> Verifica…
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck size={13} /> Verifica modello ONNX
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
+                    <div>
+                      <span className="muted">Motore: </span>
+                      <strong>
+                        {sessionState.wake_word.provider} · {sessionState.wake_word.device}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Modello caricato (ONNX): </span>
+                      <strong
+                        className={
+                          (voice.wakeWordStatus?.model_loaded ??
+                          sessionState.wake_word.model_loaded)
+                            ? "text-emerald-400"
+                            : "text-amber-400"
+                        }
+                      >
+                        {(voice.wakeWordStatus?.model_loaded ?? sessionState.wake_word.model_loaded)
+                          ? "Sì (verificato)"
+                          : "No / non verificato"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Backbone ONNX: </span>
+                      <strong>
+                        {(voice.wakeWordStatus?.backbone_present ??
+                        sessionState.wake_word.backbone_present)
+                          ? "Presente"
+                          : "Mancante / n.d."}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Acquisizione microfono: </span>
+                      <strong
+                        className={
+                          voice.wakeListeningActive ? "text-emerald-400" : "text-muted-foreground"
+                        }
+                      >
+                        {voice.wakeListeningActive ? "Attiva (globale)" : "In attesa / disattiva"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Dispositivo input: </span>
+                      <strong>{voice.wakeDiagnostics.deviceLabel || "Predefinito"}</strong>
+                    </div>
+                    <div>
+                      <span className="muted">Sample rate: </span>
+                      <strong>
+                        {voice.wakeDiagnostics.sourceSampleRate
+                          ? `${voice.wakeDiagnostics.sourceSampleRate} Hz → 16000 Hz`
+                          : `${sessionState.wake_word.sample_rate ?? 16000} Hz target`}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Frame inviati: </span>
+                      <strong>
+                        {Math.max(
+                          voice.wakeDiagnostics.chunksSent,
+                          sessionState.wake_word.frames_processed ?? 0,
+                        )}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Punteggio (ultimo / picco): </span>
+                      <strong>
+                        {voice.wakeDiagnostics.lastScore.toFixed(3)} /{" "}
+                        {voice.wakeDiagnostics.peakScore.toFixed(3)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Ultimo rilevamento: </span>
+                      <strong>
+                        {voice.wakeDiagnostics.lastDetectedAt ||
+                          sessionState.wake_word.last_detection_at ||
+                          "Mai"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="muted">Stato sessione vocale: </span>
+                      <strong>{voice.voiceLabel}</strong>
+                    </div>
+                  </div>
+                  {(sessionState.wake_word.model_labels?.length ?? 0) > 0 && (
+                    <p className="muted break-all text-[11px]">
+                      Etichette modello: {sessionState.wake_word.model_labels?.join(", ")}
+                    </p>
+                  )}
+                  {sessionState.wake_word.model_path && (
+                    <p className="muted break-all text-[11px]">
+                      Percorso modello: {sessionState.wake_word.model_path}
+                    </p>
+                  )}
+                  {sessionState.wake_word.models_dir && (
+                    <p className="muted break-all text-[11px]">
+                      Cartella drop-in <code>jarvis.onnx</code>: {sessionState.wake_word.models_dir}
+                    </p>
+                  )}
+                  <label className="setting-field pt-1">
+                    Sensibilità Wake Word «Jarvis» (soglia){" "}
+                    {(thresholdDraft ?? sessionState.wake_word.threshold ?? 0.35).toFixed(2)}
+                    <input
+                      type="range"
+                      aria-label="Soglia rilevamento Wake Word Jarvis"
+                      min="0.15"
+                      max="0.90"
+                      step="0.05"
+                      value={thresholdDraft ?? sessionState.wake_word.threshold ?? 0.35}
+                      onChange={(e) => setThresholdDraft(Number(e.target.value))}
+                      onMouseUp={(e) =>
+                        void handleWakeThresholdChange(Number((e.target as HTMLInputElement).value))
+                      }
+                      onTouchEnd={(e) =>
+                        void handleWakeThresholdChange(Number((e.target as HTMLInputElement).value))
+                      }
+                      onKeyUp={(e) =>
+                        void handleWakeThresholdChange(Number((e.target as HTMLInputElement).value))
+                      }
+                    />
+                  </label>
+                  {sessionState.wake_word.custom_model_hint && (
+                    <p className="muted text-[11px]">{sessionState.wake_word.custom_model_hint}</p>
+                  )}
+                  {!sessionState.wake_word.available && sessionState.wake_word.reason && (
+                    <p className="text-amber-400 text-[11px]">{sessionState.wake_word.reason}</p>
+                  )}
+                  {(voice.wakeDiagnostics.lastError || voice.voiceError) && (
+                    <p className="text-amber-400 text-[11px]" role="alert">
+                      Errore audio/inferenza: {voice.wakeDiagnostics.lastError || voice.voiceError}
+                    </p>
+                  )}
                 </div>
-              )}
-              {sessionState?.wake_word &&
-                !sessionState.wake_word.available &&
-                sessionState.wake_word.reason && (
-                  <p className="text-amber-400">{sessionState.wake_word.reason}</p>
-                )}
-              {sessionState?.wake_word?.models_dir && (
-                <p className="muted break-all">
-                  Cartella wake word: {sessionState.wake_word.models_dir}
-                </p>
               )}
             </div>
 

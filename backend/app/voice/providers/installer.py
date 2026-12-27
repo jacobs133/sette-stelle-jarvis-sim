@@ -237,6 +237,16 @@ async def install_voice_model(
                         if not dest.is_file():
                             shutil.copy2(onnx_file, dest)
 
+            # Alcune versioni di openWakeWord scaricano solo hey_jarvis senza backbone se model_names è valorizzato.
+            for required_backbone in ("melspectrogram.onnx", "embedding_model.onnx"):
+                if not (target_dir / required_backbone).is_file() and not (resources_dir / required_backbone).is_file():
+                    if "target_directory" in sig.parameters:
+                        try:
+                            download_models(model_names=[], target_directory=str(target_dir))
+                        except Exception:
+                            pass
+                    break
+
             for cand in sorted(target_dir.glob("*.onnx")):
                 if "jarvis" in cand.name.lower():
                     return cand

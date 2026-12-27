@@ -14,6 +14,7 @@ import {
   sendVoiceInterrupt,
   synthesizeVoiceWav,
   transcribeVoicePcm,
+  verifyWakeWordModel,
   type VoiceHealthDto,
   type WakeWordStatusDto,
 } from "@/lib/jarvis/voice-api";
@@ -57,6 +58,23 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
   const [wakeListeningActive, setWakeListeningActive] = useState(false);
   const [followUpActive, setFollowUpActive] = useState(false);
   const [killSwitchPaused, setKillSwitchPaused] = useState(false);
+  const [wakeDiagnostics, setWakeDiagnostics] = useState<{
+    deviceLabel: string;
+    sourceSampleRate: number | null;
+    chunksSent: number;
+    lastScore: number;
+    peakScore: number;
+    lastError: string;
+    lastDetectedAt: string | null;
+  }>({
+    deviceLabel: "",
+    sourceSampleRate: null,
+    chunksSent: 0,
+    lastScore: 0,
+    peakScore: 0,
+    lastError: "",
+    lastDetectedAt: null,
+  });
 
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
@@ -135,10 +153,37 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     try {
       const status = await fetchWakeWordStatus(current.endpoint);
       setWakeWordStatus(status);
+      setWakeDiagnostics((prev) => ({
+        ...prev,
+        lastScore: status.last_score ?? prev.lastScore,
+        peakScore: Math.max(prev.peakScore, status.peak_score ?? 0),
+        lastDetectedAt: status.last_detection_at ?? prev.lastDetectedAt,
+      }));
       return status;
     } catch {
       setWakeWordStatus(null);
       return null;
+    }
+  }, []);
+
+  const verifyWakeWord = useCallback(async () => {
+    const current = settingsRef.current;
+    if (current.adapter !== "http" || current.offline) {
+      setWakeWordStatus(null);
+      return null;
+    }
+    try {
+      const status = await verifyWakeWordModel(current.endpoint);
+      setWakeWordStatus(status);
+      setWakeDiagnostics((prev) => ({
+        ...prev,
+        lastError: status.verified ? "" : status.reason || "Modello non caricabile.",
+      }));
+      return status;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Verifica modello fallita.";
+      setWakeDiagnostics((prev) => ({ ...prev, lastError: msg }));
+      throw error;
     }
   }, []);
 
@@ -578,12 +623,12 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
 
     void listener
       .start(
-        (pcm, level) => {
+        (pcm, level, meta) => {
           if (cancelled || wakeDetectInFlightRef.current || voiceStateRef.current !== "idle") {
             return;
           }
-          // Evita richieste HTTP su silenzio assoluto mantenendo comunque passaggi frequenti.
-          if (level < 0.015) return;
+          // Non tagliare consonanti silenziose (es. 'j'/'s' in Jarvis): salta solo silenzio digitale assoluto.
+          if (level < 0.0003) return;
 
           wakeDetectInFlightRef.current = true;
           const abort = new AbortController();
@@ -593,12 +638,28 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
           void detectWakeWordChunk(endpoint, pcm, 16000, abort.signal)
             .then((res) => {
               if (cancelled || abort.signal.aborted) return;
+              setWakeDiagnostics((prev) => ({
+                deviceLabel: meta?.deviceLabel || prev.deviceLabel,
+                sourceSampleRate: meta?.sourceSampleRate ?? prev.sourceSampleRate,
+                chunksSent: prev.chunksSent + 1,
+                lastScore: res.score ?? prev.lastScore,
+                peakScore: Math.max(prev.peakScore, res.score ?? 0),
+                lastError:
+                  res.reason && res.reason !== "cooldown" && res.reason !== "wake_word_detected"
+                    ? res.reason
+                    : "",
+                lastDetectedAt: res.detected ? new Date().toISOString() : prev.lastDetectedAt,
+              }));
               if (res.reason === "kill_switch_active") {
                 setKillSwitchPaused(true);
+                setVoiceError("Ascolto Wake Word in pausa: Kill Switch globale attivo.");
                 void stopWakeWordListener();
                 return;
               }
               if (res.reason === "privacy_or_mic_disabled") {
+                setVoiceError(
+                  "Wake Word bloccata dalle impostazioni di privacy/microfono. Verifica che 'Attiva assistente vocale' e la modalità 'Wake Word' siano abilitati.",
+                );
                 void stopWakeWordListener();
                 return;
               }
@@ -614,19 +675,29 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
                 });
               }
             })
-            .catch(() => {
-              /* Non interrompere l'ascolto su timeout sporadico del loopback. */
+            .catch((err) => {
+              if (!cancelled && !abort.signal.aborted) {
+                const msg =
+                  err instanceof Error ? err.message : "Errore invio frame Wake Word al backend.";
+                setWakeDiagnostics((prev) => ({ ...prev, lastError: msg }));
+              }
             })
             .finally(() => {
               if (wakeAbortRef.current === abort) wakeAbortRef.current = null;
               wakeDetectInFlightRef.current = false;
             });
         },
-        { deviceId: settings.microphoneDeviceId || undefined, chunkMs: 320 },
+        { deviceId: settings.microphoneDeviceId || undefined, chunkMs: 240 },
       )
       .then(() => {
         if (!cancelled) {
           setWakeListeningActive(true);
+          setWakeDiagnostics((prev) => ({
+            ...prev,
+            deviceLabel: listener.activeDeviceLabel || prev.deviceLabel,
+            sourceSampleRate: listener.activeSampleRate || prev.sourceSampleRate,
+            lastError: "",
+          }));
         } else {
           void listener.stop();
         }
@@ -634,11 +705,12 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
       .catch((error) => {
         if (!cancelled) {
           setWakeListeningActive(false);
-          setVoiceError(
+          const msg =
             error instanceof Error && error.message
               ? error.message
-              : "Impossibile avviare il microfono per la wake word locale.",
-          );
+              : "Impossibile avviare il microfono per la wake word locale.";
+          setVoiceError(msg);
+          setWakeDiagnostics((prev) => ({ ...prev, lastError: msg }));
         }
       });
 
@@ -704,6 +776,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     voiceError,
     voiceHealth,
     wakeWordStatus,
+    wakeDiagnostics,
     wakeListeningActive,
     followUpActive,
     isVoiceActive:
@@ -712,6 +785,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     interrupt,
     refreshVoiceHealth,
     refreshWakeWordStatus,
+    verifyWakeWord,
     clearVoiceError: () => setVoiceError(""),
   };
 }

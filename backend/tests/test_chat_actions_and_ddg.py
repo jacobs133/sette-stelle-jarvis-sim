@@ -97,7 +97,7 @@ def test_intent_extractors_stay_selective() -> None:
     assert _extract_search_query("notizie su missioni lunari") == "notizie su missioni lunari"
     assert _extract_search_query("meteo a Roma oggi") == "meteo a Roma oggi"
     assert _extract_search_query("scrivi una poesia sul mare") is None
-    assert _extract_open_app("Apri blocco note") == "notepad"
+    assert _extract_open_app("Apri blocco note") == "blocco note"
     assert _extract_open_app("Chiudi blocco note") is None
     assert _extract_local_path(r"Elenca i file in C:\Users\Mario\Documents") == r"C:\Users\Mario\Documents"
 

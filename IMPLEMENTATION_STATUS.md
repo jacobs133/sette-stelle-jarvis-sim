@@ -78,6 +78,27 @@
   - `src/components/jarvis/autonomy-panel.tsx`: switch **Accesso a Internet controllato**, campo URL SearXNG, ricerca web di prova, gestione **Cartelle PC autorizzate** (`Path Guard`) e pulsanti **Test** per `system.read` / `system.process_list`.
   - Test aggiunti in `backend/tests/test_chat_actions_and_ddg.py` (4/4 passati via stdlib) e `src/test/f3-f6-autonomy-api.test.ts` (31/31 Vitest).
 
+## Release `v0.4.1` — Critical Fixes (Wake Word «Jarvis», PC Automation & Background Intelligence)
+- **Wake Word «Jarvis» reale e diagnostica** (`backend/app/voice/providers/wakeword.py`, `backend/app/api/v1/voice.py`, `src/lib/jarvis/voice-audio.ts`, `src/lib/jarvis/voice-api.ts`, `src/hooks/use-voice-assistant.ts`, `src/components/jarvis/voice-settings-panel.tsx`):
+  - Rimossi i falsi stati "pronto": verifica reale di caricamento ONNX (`model_loaded`, `backbone_present`, `model_labels`, `verify_load()`), priorità al modello personalizzato `jarvis.onnx` in `voice_models/wakeword/`, endpoint `POST /api/v1/voice/wakeword/verify`.
+  - Ricampionamento continuo phase-preserving verso 16 kHz (`WakeWordListener`), soglia di silenzio ridotta (`0.0003`) per non tagliare le consonanti di «Jarvis», errori espliciti per `kill_switch_active` e `privacy_or_mic_disabled`.
+  - Pannello **Diagnostica reale Wake Word «Jarvis»** in Impostazioni con pulsante **Verifica modello ONNX**, slider soglia `0.15–0.90`, microfono selezionato, sample rate, frame inviati, punteggio ultimo/picco, ultimo rilevamento ed errori.
+  - Nota onesta: il modello predefinito `openWakeWord` (`hey_jarvis`) è addestrato in inglese ("Hey Jarvis"); per pronuncia italiana affidabile è consigliato `jarvis.onnx` custom o regolazione della soglia.
+- **Windows 11 PC Automation reale** (`backend/app/tools/app_launcher.py`, `backend/app/tools/system_tools.py`, `backend/app/security/permissions.py`, `backend/app/services/chat_actions.py`):
+  - Sostituita la lista statica da 5 app con `WindowsAppLauncher` dinamico: built-in e URI ufficiali (`ms-settings:`, `explorer.exe`, `calc.exe`, `notepad.exe`, `mspaint.exe`, `wt.exe`), Registry `App Paths`, Start Menu `.lnk`, Registry `Uninstall`, `PATH`, app UWP/Store via `Get-StartApps` non-admin (`shell:AppsFolder\<AppID>`).
+  - Nessun `shell=True`, nessuna elevazione/bypass UAC, verifica post-avvio (`proc.poll()` / PID in esecuzione) e rilevazione `already_running`.
+  - Nuovi tool read-only `LOW`: `os.list_apps`, `os.list_windows`; fallback `tasklist`/`taskkill` su `os.close_app` (che resta sempre `HIGH` con approvazione GUI obbligatoria).
+  - `ChatActionBridge` esteso per comandi naturali italiani (`apri Chrome`, `apri Discord`, `avvia Steam`, `apri Esplora file`, `apri le impostazioni di Windows`, `apri il progetto JARVIS`, `quali applicazioni sono aperte`, `quali app sono installate`, `crea una cartella sul desktop chiamata X`, `cerca il file X`, `chiudi Discord` con richiesta GUI `HIGH`).
+- **Background Intelligence & Centro attività globale** (`src/lib/jarvis/activity.ts`, `src/lib/jarvis/store.tsx`, `src/components/jarvis/chat.tsx`, `src/components/jarvis/shell.tsx`):
+  - Rimossi `controller.current?.abort()` e l'istanza locale di `useVoiceAssistant()` da `ChatPage`.
+  - Unica istanza globale di `useVoiceAssistant()` + streaming chat in background + connessione SSE globale (desktop Tauri e HTTP locale) spostate in `JarvisProvider`: cambiare pagina non interrompe mai risposte AI, Wake Word, voce, task o agenti.
+  - Barra superiore con indicatore live **«Jarvis» attivo** e nuovo **Centro attività globale** (conversazioni in streaming, task persistenti con % avanzamento reale e **Annulla**, agenti attivi, approvazioni `HIGH` in attesa, notifiche proattive e completati/errori recenti).
+- **Test aggiunti**: `backend/tests/test_critical_fixes.py`, `src/test/critical-fixes.test.ts`.
+- **Verifiche reali su Windows 11 ancora PENDING** (non eseguibili in questo container Linux):
+  - Pronuncia reale «Jarvis» con microfono Windows 11 e modello `openWakeWord` ONNX caricato.
+  - Apertura reale app Win32/UWP (Chrome, Discord, Steam, Impostazioni di Windows) e lettura `os.list_windows` tramite PowerShell non-admin.
+  - Navigazione tra pagine Windows desktop durante streaming Ollama, risposta vocale TTS e task multi-agente reali.
+
 ## Open Items & Toolchain Limits
 - Nessuna directory `.git` presente nel container: nessuna operazione di commit/push/tag/release GitHub è stata eseguita né simulata.
 - `pytest`, `fastapi`, `pydantic`, `httpx`, `starlette`, `psutil`, `openwakeword`, `playwright`, `cargo`/`rustc` e PyInstaller non sono installati in questo container Linux.

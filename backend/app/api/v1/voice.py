@@ -116,7 +116,31 @@ async def install_voice_model_endpoint(
 ) -> VoiceModelInstallResponse:
     """Scarica esplicitamente una tantum un modello vocale nella cartella locale."""
     kind: Literal["stt", "tts", "vad", "wakeword"] = payload.kind  # type: ignore[assignment]
-    return await _get_voice_service(request).install_model(kind, payload.name)
+    res = await _get_voice_service(request).install_model(kind, payload.name)
+    if kind == "wakeword":
+        ww = getattr(request.app.state, "wake_word_engine", None)
+        if ww is not None and hasattr(ww, "verify_load"):
+            verified = ww.verify_load()
+            if not verified.get("verified"):
+                res.message = (
+                    f"{res.message} Attenzione: verifica caricamento ONNX non riuscita — "
+                    f"{verified.get('reason') or 'errore sconosciuto'}"
+                )
+            else:
+                labels = ", ".join(verified.get("model_labels") or []) or "hey_jarvis"
+                res.message = f"{res.message} Modello verificato in memoria ({labels})."
+    return res
+
+
+@router.post("/voice/wakeword/verify")
+async def verify_wakeword_model(request: Request) -> dict[str, object]:
+    """Forza il caricamento reale ONNX del modello Wake Word «Jarvis» e restituisce diagnostica."""
+    ww = getattr(request.app.state, "wake_word_engine", None)
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    if ww is None:
+        return {"available": False, "verified": False, "reason": "Motore wake word non inizializzato.", "provider": "openwakeword_cpu"}
+    snap = ww.verify_load() if hasattr(ww, "verify_load") else ww.status()
+    return {**snap, "session": tm.snapshot() if tm is not None else None}
 
 
 @router.get("/voice/wakeword/status")

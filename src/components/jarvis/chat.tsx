@@ -3,9 +3,7 @@ import { Plus, Send, Copy, Mic, MicOff, Square, MessageSquare, Volume2 } from "l
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
-import { useJarvis, type Message } from "@/lib/jarvis/store";
-import { MockAdapter, HttpAdapter } from "@/lib/jarvis/api";
-import { useVoiceAssistant } from "@/hooks/use-voice-assistant";
+import { useJarvis } from "@/lib/jarvis/store";
 import { PageHeading, DemoNotice, Badge, date } from "./shared";
 import { JarvisCore } from "./core";
 
@@ -15,196 +13,47 @@ export function ChatPage() {
     setConversations,
     activeConversation,
     setActiveConversation,
+    activeChatIds,
+    chatErrors,
+    clearChatError,
+    sendChatMessage,
+    stopChatStream,
+    voice,
     settings,
-    setCore,
     core,
     backendStatus,
   } = useJarvis();
   const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const controller = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const conversation = conversations.find((c) => c.id === activeConversation) ?? conversations[0];
-  const conversationRef = useRef(conversation);
-  conversationRef.current = conversation;
+  const currentId = conversation?.id ?? "";
+  const busy = currentId ? activeChatIds.includes(currentId) : false;
+  const error = currentId ? (chatErrors[currentId] ?? "") : "";
 
-  function update(id: string, message: Message) {
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === id
-          ? {
-              ...c,
-              messages: c.messages.some((m) => m.id === message.id)
-                ? c.messages.map((m) => (m.id === message.id ? message : m))
-                : [...c.messages, message],
-            }
-          : c,
-      ),
-    );
-  }
-
-  const voice = useVoiceAssistant(settings, {
-    getConversationContext: () => {
-      const current = conversationRef.current;
-      if (!current) return null;
-      const allMessages = current.messages.filter((m) => m.content.trim().length > 0);
-      const selected =
-        settings.chatHistoryWindow > 0
-          ? allMessages.slice(-settings.chatHistoryWindow)
-          : allMessages;
-      return {
-        conversationId: current.id,
-        history: selected.map((m) => ({ role: m.role, content: m.content })),
-      };
-    },
-    onUserTranscript: (conversationId, text) => {
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === conversationId && c.messages.length === 0
-            ? { ...c, title: text.slice(0, 35) }
-            : c,
-        ),
-      );
-      update(conversationId, {
-        id: crypto.randomUUID(),
-        role: "user",
-        content: text,
-        time: new Date().toISOString(),
-      });
-    },
-    onAssistantStart: (conversationId, messageId) => {
-      update(conversationId, {
-        id: messageId,
-        role: "assistant",
-        content: "",
-        time: new Date().toISOString(),
-      });
-    },
-    onAssistantUpdate: (conversationId, messageId, content) => {
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === conversationId
-            ? {
-                ...c,
-                messages: c.messages.map((m) => (m.id === messageId ? { ...m, content } : m)),
-              }
-            : c,
-        ),
-      );
-    },
-    onAssistantMeta: (conversationId, messageId, modelMeta) => {
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === conversationId
-            ? {
-                ...c,
-                messages: c.messages.map((m) => (m.id === messageId ? { ...m, modelMeta } : m)),
-              }
-            : c,
-        ),
-      );
-    },
-    onCoreState: setCore,
-  });
-
-  useEffect(
-    () => () => {
-      controller.current?.abort();
-      setCore("inattivo");
-    },
-    [setCore],
-  );
+  // Nota: NESSUN abort all'unmount. Streaming chat, Wake Word, STT e TTS vivono nel runtime globale
+  // (JarvisProvider) e continuano regolarmente anche quando l'utente cambia pagina.
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "instant", block: "nearest" });
   }, [conversation?.messages]);
 
   function fresh() {
-    controller.current?.abort();
-    void voice.interrupt();
     const id = crypto.randomUUID();
     setConversations((prev) => [{ id, title: "Nuova conversazione", messages: [] }, ...prev]);
     setActiveConversation(id);
     setInput("");
-    setError("");
   }
 
   async function send(text = input) {
     if (busy || !text.trim() || !conversation) return;
-    if (voice.isVoiceActive) {
-      await voice.interrupt();
-    }
-    const content = text.trim();
-    const id = conversation.id;
-    const nonEmpty = conversation.messages.filter((m) => m.content.trim().length > 0);
-    const selectedHistory =
-      settings.chatHistoryWindow > 0 ? nonEmpty.slice(-settings.chatHistoryWindow) : nonEmpty;
-    const history = selectedHistory.map((m) => ({ role: m.role, content: m.content }));
-    const abort = new AbortController();
-    controller.current = abort;
-    setBusy(true);
-    setError("");
     setInput("");
-    setCore("elaborazione");
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === id && c.messages.length === 0 ? { ...c, title: content.slice(0, 35) } : c,
-      ),
-    );
-    update(id, { id: crypto.randomUUID(), role: "user", content, time: new Date().toISOString() });
-    const reply: Message = {
-      id: crypto.randomUUID(),
-      role: "assistant",
-      content: "",
-      time: new Date().toISOString(),
-    };
-    update(id, reply);
-    try {
-      if (settings.adapter === "http" && settings.offline)
-        throw new Error(
-          "Disattiva la modalità offline e autorizza la connessione nelle Impostazioni.",
-        );
-      const adapter =
-        settings.adapter === "demo" ? new MockAdapter() : new HttpAdapter(settings.endpoint);
-      for await (const chunk of adapter.stream(content, abort.signal, {
-        conversationId: id,
-        history,
-        inputMode: "text",
-        temperature: settings.temperature,
-        numCtx: settings.context,
-        onMeta: (modelMeta) => {
-          reply.modelMeta = modelMeta;
-          update(id, { ...reply });
-        },
-      })) {
-        reply.content += chunk;
-        setCore("conversazione");
-        update(id, { ...reply });
-      }
-      if (abort.signal.aborted && !reply.content)
-        update(id, { ...reply, content: "Generazione interrotta." });
-      setCore("inattivo");
-    } catch (e) {
-      if (!abort.signal.aborted) {
-        const message = e instanceof Error ? e.message : "Connessione non disponibile.";
-        setError(message);
-        update(id, {
-          ...reply,
-          content: "Nessuna risposta ricevuta. Verifica la connessione al backend locale.",
-        });
-        setCore("errore");
-      }
-    } finally {
-      setBusy(false);
-    }
+    await sendChatMessage(text, conversation.id);
   }
 
   async function handleMicClick() {
-    if (busy) {
-      controller.current?.abort();
-      setBusy(false);
+    if (busy && currentId) {
+      stopChatStream(currentId);
     }
-    setError("");
+    if (currentId) clearChatError(currentId);
     voice.clearVoiceError();
     await voice.togglePushToTalk();
   }
@@ -247,9 +96,9 @@ export function ChatPage() {
             : settings.adapter === "http" && !settings.offline
               ? settings.voiceMode === "wake_word"
                 ? voice.wakeListeningActive
-                  ? "In attesa della wake word «Jarvis» (CPU locale) · Push-to-Talk sempre pronto"
+                  ? "In attesa della wake word «Jarvis» (CPU locale · attiva in tutte le pagine)"
                   : voice.wakeWordStatus && !voice.wakeWordStatus.available
-                    ? "Wake Word non ancora pronta (scarica il modello nelle Impostazioni) · Push-to-Talk attivo"
+                    ? "Wake Word non ancora pronta (verifica modello nelle Impostazioni) · Push-to-Talk attivo"
                     : "Modalità Wake Word «Jarvis» · Push-to-Talk sempre disponibile"
                 : settings.voiceMode === "continuous"
                   ? "Conversazione continua · premi il microfono per iniziare"
@@ -263,7 +112,7 @@ export function ChatPage() {
       <PageHeading
         eyebrow="UNO SPAZIO PER PENSARE"
         title="Conversazione"
-        description="Idee, domande e codice. La tua linea diretta con JARVIS."
+        description="Idee, domande, controllo PC e ricerche. Continua a elaborare anche se cambi pagina."
       />
       {settings.adapter === "demo" && <DemoNotice />}
       <div className="chat-layout">
@@ -271,26 +120,28 @@ export function ChatPage() {
           <button
             className="button outlined full-width"
             onClick={fresh}
-            disabled={busy || voice.voiceState === "listening"}
+            disabled={voice.voiceState === "listening"}
           >
             <Plus size={15} /> Nuova conversazione
           </button>
-          {conversations.map((c) => (
-            <button
-              key={c.id}
-              className={`conversation-item ${c.id === activeConversation ? "active" : ""}`}
-              disabled={busy}
-              onClick={() => {
-                if (voice.isVoiceActive) void voice.interrupt();
-                setActiveConversation(c.id);
-                setError("");
-                voice.clearVoiceError();
-              }}
-            >
-              <MessageSquare size={13} className="inline mr-2" />
-              {c.title}
-            </button>
-          ))}
+          {conversations.map((c) => {
+            const cBusy = activeChatIds.includes(c.id);
+            return (
+              <button
+                key={c.id}
+                className={`conversation-item ${c.id === activeConversation ? "active" : ""}`}
+                onClick={() => {
+                  setActiveConversation(c.id);
+                  clearChatError(c.id);
+                  voice.clearVoiceError();
+                }}
+              >
+                <MessageSquare size={13} className="inline mr-2" />
+                {c.title}
+                {cBusy && <span className="ml-2 text-[10px] text-cyan-400">●</span>}
+              </button>
+            );
+          })}
         </aside>
         <section className="panel chat-workspace">
           <div className="chat-top">
@@ -300,6 +151,7 @@ export function ChatPage() {
               {voice.voiceState !== "idle" && (
                 <Badge tone={voiceBadgeTone}>{voice.voiceLabel}</Badge>
               )}
+              {busy && <Badge tone="success">Elaborazione in background</Badge>}
               <Badge tone={badgeTone}>{badgeLabel}</Badge>
             </div>
           </div>
@@ -309,12 +161,16 @@ export function ChatPage() {
                 <JarvisCore small state={core} />
                 <h2>Da dove cominciamo?</h2>
                 <p>
-                  Scrivi un messaggio o premi il microfono per parlare localmente con JARVIS. Puoi
-                  interrompere la risposta vocale in qualsiasi momento.
+                  Scrivi un messaggio, chiedi di aprire un&apos;app Windows o premi il microfono per
+                  parlare localmente con JARVIS.
                 </p>
                 <div className="suggestions">
-                  {["Esploriamo JARVIS", "Mostrami un esempio di codice"].map((s) => (
-                    <button className="filter" key={s} onClick={() => send(s)}>
+                  {[
+                    "Esploriamo JARVIS",
+                    "Quali applicazioni sono aperte?",
+                    "Mostrami stato RAM e CPU",
+                  ].map((s) => (
+                    <button className="filter" key={s} onClick={() => void send(s)}>
                       {s}
                     </button>
                   ))}
@@ -465,12 +321,9 @@ export function ChatPage() {
                   className="button outlined"
                   type="button"
                   onClick={() => {
-                    controller.current?.abort();
-                    setBusy(false);
+                    if (currentId) stopChatStream(currentId);
                     if (voice.isVoiceActive) {
                       void voice.interrupt();
-                    } else {
-                      setCore("inattivo");
                     }
                   }}
                 >
