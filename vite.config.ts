@@ -10,7 +10,9 @@ export default defineConfig(({ command }) => ({
     tailwindcss(),
     tsconfigPaths(),
     tanstackStart({ server: { entry: "server" } }),
-    ...(command === "build" ? [nitro({ preset: "node-server" })] : []),
+    ...(command === "build"
+      ? [nitro({ preset: "node-server", output: { dir: "dist", serverDir: "dist/server", publicDir: "dist/client" } })]
+      : []),
     react(),
   ],
   server: {
