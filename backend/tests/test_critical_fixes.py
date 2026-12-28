@@ -197,6 +197,169 @@ class TestCriticalFixes(unittest.TestCase):
         self.assertEqual(chat_actions_mod._extract_open_app("avvia Steam"), "Steam")
         self.assertEqual(chat_actions_mod._extract_open_app("apri le impostazioni di Windows"), "impostazioni di Windows")
 
+    def test_wakeword_guards_missing_backbone_and_forwards_kwargs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp)
+            (models_dir / "hey_jarvis_v0.1.onnx").write_bytes(b"jarvis-onnx")
+
+            calls: list[dict] = []
+
+            class FakeModel:
+                def __init__(self, wakeword_models=None, inference_framework="onnx", **kwargs):
+                    calls.append(
+                        {
+                            "wakeword_models": wakeword_models,
+                            "inference_framework": inference_framework,
+                            **kwargs,
+                        }
+                    )
+                    self.models = {"hey_jarvis": object()}
+
+            fake_oww = types.ModuleType("openwakeword")
+            fake_oww.__file__ = str(models_dir / "__init__.py")
+            fake_oww_model = types.ModuleType("openwakeword.model")
+            fake_oww_model.Model = FakeModel
+            fake_oww.model = fake_oww_model
+
+            orig_oww = sys.modules.get("openwakeword")
+            orig_oww_model = sys.modules.get("openwakeword.model")
+            orig_find_spec = wakeword_mod.importlib.util.find_spec
+            sys.modules["openwakeword"] = fake_oww
+            sys.modules["openwakeword.model"] = fake_oww_model
+            wakeword_mod.importlib.util.find_spec = (
+                lambda name, package=None: types.SimpleNamespace(origin=fake_oww.__file__)
+                if name == "openwakeword"
+                else orig_find_spec(name, package)
+            )
+            try:
+                engine = wakeword_mod.LocalWakeWordEngine(models_dir=models_dir)
+                # 1) Senza backbone ONNX: non deve chiamare Model(...) né cercare in _internal\openwakeword\...
+                ok, err = engine._ensure_loaded()
+                self.assertFalse(ok)
+                self.assertIn("melspectrogram.onnx", err)
+                self.assertIn("embedding_model.onnx", err)
+                self.assertEqual(calls, [])
+
+                # 2) Con backbone presenti in voice_models/wakeword: deve passare entrambi via **kwargs
+                melspec = models_dir / "melspectrogram.onnx"
+                embedding = models_dir / "embedding_model.onnx"
+                melspec.write_bytes(b"mel")
+                embedding.write_bytes(b"emb")
+
+                ok, err = engine._ensure_loaded()
+                self.assertTrue(ok, msg=err)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["melspec_model_path"], str(melspec))
+                self.assertEqual(calls[0]["embedding_model_path"], str(embedding))
+                self.assertEqual(calls[0]["inference_framework"], "onnx")
+                self.assertEqual(calls[0]["wakeword_models"], [str(models_dir / "hey_jarvis_v0.1.onnx")])
+            finally:
+                wakeword_mod.importlib.util.find_spec = orig_find_spec
+                if orig_oww is None:
+                    sys.modules.pop("openwakeword", None)
+                else:
+                    sys.modules["openwakeword"] = orig_oww
+                if orig_oww_model is None:
+                    sys.modules.pop("openwakeword.model", None)
+                else:
+                    sys.modules["openwakeword.model"] = orig_oww_model
+
+    def test_wakeword_installer_requires_backbone_and_repairs_via_fallback(self) -> None:
+        if "httpx" not in sys.modules:
+            httpx_stub = types.ModuleType("httpx")
+            httpx_stub.HTTPError = Exception
+            sys.modules["httpx"] = httpx_stub
+        if "app.errors" not in sys.modules:
+            errors_stub = types.ModuleType("app.errors")
+
+            class JarvisError(Exception):
+                def __init__(self, message: str, code: str = "error", status_code: int = 500):
+                    super().__init__(message)
+                    self.message = message
+                    self.code = code
+                    self.status_code = status_code
+
+            errors_stub.JarvisError = JarvisError
+            sys.modules["app.errors"] = errors_stub
+
+        installer_mod = _load_module("app.voice.providers.installer", "app/voice/providers/installer.py")
+        spec = installer_mod.find_model_spec("wakeword", "hey_jarvis")
+        self.assertIsNotNone(spec)
+        assert spec is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ww_dir = Path(tmp) / "wakeword"
+            ww_dir.mkdir(parents=True)
+            (ww_dir / "hey_jarvis_v0.1.onnx").write_bytes(b"jarvis")
+
+            # Solo hey_jarvis senza backbone -> NON installato
+            self.assertFalse(
+                installer_mod.is_model_installed(
+                    spec,
+                    whisper_dir=Path(tmp) / "whisper",
+                    piper_dir=Path(tmp) / "piper",
+                    vad_path=Path(tmp) / "silero_vad.onnx",
+                    wakeword_dir=ww_dir,
+                )
+            )
+
+            # Simula openwakeword.utils.download_models che fallisce in build frozen:
+            # install_voice_model deve riparare i backbone mancanti via _download_file fallback.
+            downloaded: list[tuple[str, str]] = []
+
+            async def fake_download(url: str, dest: Path) -> None:
+                downloaded.append((url, dest.name))
+                dest.write_bytes(b"downloaded-onnx")
+
+            fake_oww = types.ModuleType("openwakeword")
+            fake_oww.__file__ = str(Path(tmp) / "pkg" / "__init__.py")
+            fake_oww_utils = types.ModuleType("openwakeword.utils")
+
+            def failing_download_models(model_names=None, target_directory=None):
+                raise RuntimeError("frozen download_models failure")
+
+            fake_oww_utils.download_models = failing_download_models
+            fake_oww.utils = fake_oww_utils
+
+            orig_oww = sys.modules.get("openwakeword")
+            orig_oww_utils = sys.modules.get("openwakeword.utils")
+            orig_dl = installer_mod._download_file
+            sys.modules["openwakeword"] = fake_oww
+            sys.modules["openwakeword.utils"] = fake_oww_utils
+            installer_mod._download_file = fake_download
+            try:
+                out_path = asyncio.run(
+                    installer_mod.install_voice_model(
+                        spec,
+                        whisper_dir=Path(tmp) / "whisper",
+                        piper_dir=Path(tmp) / "piper",
+                        vad_path=Path(tmp) / "silero_vad.onnx",
+                        wakeword_dir=ww_dir,
+                    )
+                )
+                self.assertEqual(out_path.name, "hey_jarvis_v0.1.onnx")
+                names = [name for _, name in downloaded]
+                self.assertEqual(names, ["melspectrogram.onnx", "embedding_model.onnx"])
+                self.assertTrue(
+                    installer_mod.is_model_installed(
+                        spec,
+                        whisper_dir=Path(tmp) / "whisper",
+                        piper_dir=Path(tmp) / "piper",
+                        vad_path=Path(tmp) / "silero_vad.onnx",
+                        wakeword_dir=ww_dir,
+                    )
+                )
+            finally:
+                installer_mod._download_file = orig_dl
+                if orig_oww is None:
+                    sys.modules.pop("openwakeword", None)
+                else:
+                    sys.modules["openwakeword"] = orig_oww
+                if orig_oww_utils is None:
+                    sys.modules.pop("openwakeword.utils", None)
+                else:
+                    sys.modules["openwakeword.utils"] = orig_oww_utils
+
 
 if __name__ == "__main__":
     unittest.main()

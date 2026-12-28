@@ -1,7 +1,7 @@
 # JARVIS v0.4.0 — Stato di Implementazione (F1–F7)
 
-> Versione pubblica corrente: **`0.4.3`** (bump da **`0.4.1`** con *Advanced Agent Intelligence & Full Computer Autonomy*).  
-> Ultimo aggiornamento: preparazione release **`v0.4.3`**.
+> Versione pubblica corrente: **`0.4.4`** (bump da **`0.4.3`** con *Universal Conversational Computer Control, Direct Execution & Wake Word ONNX Fix*).  
+> Ultimo aggiornamento: preparazione release **`v0.4.4`**.
 
 ## Legenda stati
 - **IMPLEMENTED**: codice sorgente scritto e integrato nel workspace.
@@ -116,6 +116,21 @@
 | **Testato su Windows 11** | **NO** — questo container è Linux. |
 | **Verificato E2E** | **NO** — nessun microfono fisico, desktop Windows 11, Ollama reale o browser Playwright in questo ambiente. |
 | **Non verificato (PENDING)** | Wake Word «Jarvis» su microfono Windows 11, `os.ui_automation` (`UIAutomationClient`), `os.input_control` (`SendInput`), `os.clipboard`, `os.media_control`, ricerca Spotify URI, apertura URL Chrome/Edge, OCR locale, build nativa Tauri/Rust (`cargo`) e packaging PyInstaller. |
+
+## Release `v0.4.4` — Universal Conversational Computer Control, Direct Execution & Wake Word ONNX Fix
+- **Versione coerente `0.4.4`**: aggiornati `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `backend/pyproject.toml`, `backend/app/__init__.py`, `src/components/jarvis/shell.tsx`, `src/components/jarvis/agents.tsx`, `src/components/jarvis/tasks.tsx`, `src/lib/jarvis/store.tsx`, `.github/workflows/windows-release.yml`. Preservati intatti `vite.config.ts`, `bun.lock` e le dipendenze dev di `package.json`.
+- **Documentazione release**: `docs/RELEASE_NOTES_v0.4.4.md`.
+- **Fix Wake Word «Jarvis» (`melspectrogram.onnx` / `embedding_model.onnx`)**: inoltro corretto via `**kwargs` in `wakeword.py`, verifica reale presenza backbone e download/riparazione con fallback HTTPS in `installer.py`, stato `installed=false` in caso di verifica fallita.
+- **Esecuzione diretta e sicura da chat/voce**: `DIRECT_USER_CHAT_ALLOWLIST` in `permissions.py` per richieste umane esplicite e non contaminate (`actor="user_chat_direct"`) su 8 tool `LOW/MEDIUM` con audit `allowed_direct_user_chat`. Operazioni `HIGH`, agenti autonomi, contesti `tainted` e policy `deny` restano invariabilmente bloccati/protetti da conferma GUI monouso.
+- **Universal Computer Control & Dynamic Action Discovery**: `backend/app/services/universal_computer.py`, estensioni `ChatActionBridge`, `WindowsAppLauncher` (`%APPDATA%`/`%LOCALAPPDATA%`/`Program Files`/`WindowsApps`, protocolli URI sicuri, refresh cache su miss, fallback multi-strategia e `focus_or_launch`), `MediaControlTool` (`set_volume` 0–100%), `AppActionTool` (`explorer/open_folder`, `chrome`/`edge` `search`), `ScreenUnderstandingTool` (fallback `Windows.Media.Ocr`), prompt di sistema aggiornato in `chat.py` e cablaggio `tool_registry`/`model_provider` in `main.py`.
+
+### Matrice di verifica onesta (`v0.4.4`)
+| Categoria | Dettaglio |
+|---|---|
+| **Implementato** | Fix Wake Word backbone ONNX, Universal Conversational Computer Control & Direct Execution, bump coerente `0.4.4`, `docs/RELEASE_NOTES_v0.4.4.md`, workflow CI Windows aggiornato. |
+| **Testato automaticamente** | `py_compile`; `test_universal_computer_control.py` (8/8), `test_critical_fixes.py` (6/6), `test_v043_orchestration_autonomy.py` (10/10), `test_chat_actions_and_ddg.py` (4/4), `test_f2_security_and_leases.py` (5/5); `tsc --noEmit`; `vitest run` (10 file, 36 test); `compile_applet` e `lint_applet` (0 errori, 11 warning preesistenti). |
+| **Testato su Windows 11** | **NO** — ambiente Linux senza Win32 API, registro Windows, Core Audio, microfono fisico, Ollama reale o `openWakeWord`. |
+| **Verificato E2E** | **NO** — build nativa Tauri/Rust (`cargo`), packaging PyInstaller e test live su Windows 11 vanno eseguiti tramite GitHub Actions (`windows-release.yml`) e/o su PC Windows 11. |
 
 ## Open Items & Toolchain Limits
 - Nessuna directory `.git` presente nel container: nessuna operazione di commit/push/tag/release GitHub è stata eseguita né simulata.

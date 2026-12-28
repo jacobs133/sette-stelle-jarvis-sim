@@ -129,17 +129,24 @@ class LocalWakeWordEngine:
     def package_installed() -> bool:
         return importlib.util.find_spec("openwakeword") is not None
 
+    @staticmethod
+    def _is_valid_onnx(path: Path) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
     def find_local_model(self) -> Path | None:
         if self._models_dir is None or not self._models_dir.is_dir():
             return None
         # Priorità a un modello personalizzato esattamente chiamato jarvis.onnx se presente.
         for filename in ("jarvis.onnx", f"{self._keyword}.onnx", f"{self._keyword}_v0.1.onnx"):
             preferred = self._models_dir / filename
-            if preferred.is_file():
+            if self._is_valid_onnx(preferred):
                 return preferred
         for candidate in sorted(self._models_dir.glob("*.onnx")):
             name_low = candidate.name.lower()
-            if "jarvis" in name_low:
+            if "jarvis" in name_low and self._is_valid_onnx(candidate):
                 return candidate
         return None
 
@@ -152,18 +159,38 @@ class LocalWakeWordEngine:
             res_dir = Path(spec.origin).resolve().parent / "resources" / "models"
             if res_dir.is_dir():
                 candidates.append(res_dir)
+        elif spec is not None:
+            try:
+                import openwakeword  # type: ignore[import-not-found]
+
+                pkg_file = getattr(openwakeword, "__file__", None)
+                if pkg_file:
+                    res_dir = Path(pkg_file).resolve().parent / "resources" / "models"
+                    if res_dir.is_dir() and res_dir not in candidates:
+                        candidates.append(res_dir)
+            except Exception:
+                pass
 
         out: dict[str, str] = {}
         for base in candidates:
             if "melspec_model_path" not in out:
                 melspec = base / "melspectrogram.onnx"
-                if melspec.is_file():
+                if self._is_valid_onnx(melspec):
                     out["melspec_model_path"] = str(melspec)
             if "embedding_model_path" not in out:
                 embedding = base / "embedding_model.onnx"
-                if embedding.is_file():
+                if self._is_valid_onnx(embedding):
                     out["embedding_model_path"] = str(embedding)
         return out
+
+    def _missing_backbone_files(self, paths: dict[str, str] | None = None) -> list[str]:
+        resolved = paths if paths is not None else self._find_backbone_paths()
+        missing: list[str] = []
+        if "melspec_model_path" not in resolved:
+            missing.append("melspectrogram.onnx")
+        if "embedding_model_path" not in resolved:
+            missing.append("embedding_model.onnx")
+        return missing
 
     def _backbone_status(self) -> dict[str, Any]:
         paths = self._find_backbone_paths()
@@ -172,6 +199,8 @@ class LocalWakeWordEngine:
         return {
             "melspec_present": melspec_ok,
             "embedding_present": embedding_ok,
+            "melspec_path": paths.get("melspec_model_path"),
+            "embedding_path": paths.get("embedding_model_path"),
             "ready": melspec_ok and embedding_ok,
         }
 
@@ -273,16 +302,38 @@ class LocalWakeWordEngine:
                 return False, "Pacchetto 'openwakeword' non installato."
             if model_path is None:
                 return False, "Modello locale Jarvis (jarvis.onnx / hey_jarvis.onnx) assente."
+            backbone_paths = self._find_backbone_paths()
+            missing_backbone = self._missing_backbone_files(backbone_paths)
+            if missing_backbone:
+                target_hint = str(self._models_dir) if self._models_dir else "voice_models/wakeword"
+                self._model = None
+                self._model_loaded_path = None
+                self._model_labels = ()
+                self._model_error = (
+                    f"File backbone ONNX mancanti ({', '.join(missing_backbone)}) in {target_hint}. "
+                    "Premi «Scarica / Ripara ONNX» per completarli."
+                )
+                return False, self._model_error
             try:
                 from openwakeword.model import Model  # type: ignore[import-not-found]
 
+                sig_params = inspect.signature(Model.__init__).parameters
+                has_var_keyword = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig_params.values()
+                )
                 kwargs: dict[str, Any] = {
-                    "wakeword_models": [str(model_path)],
                     "inference_framework": "onnx",
                 }
-                sig_params = inspect.signature(Model.__init__).parameters
-                for k, v in self._find_backbone_paths().items():
-                    if k in sig_params:
+                if "wakeword_models" in sig_params or has_var_keyword:
+                    kwargs["wakeword_models"] = [str(model_path)]
+                elif "wakeword_model_paths" in sig_params:
+                    kwargs["wakeword_model_paths"] = [str(model_path)]
+                for k, v in backbone_paths.items():
+                    # openWakeWord Model.__init__ accetta **kwargs e inoltra melspec_model_path /
+                    # embedding_model_path a AudioFeatures: senza has_var_keyword li scartava
+                    # forzando la ricerca in _internal\openwakeword\resources\models\.
+                    if k in sig_params or has_var_keyword:
                         kwargs[k] = v
                 loaded = Model(**kwargs)
                 self._model = loaded

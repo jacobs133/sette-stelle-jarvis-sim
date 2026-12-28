@@ -143,6 +143,21 @@ OPERATION_RISK_REGISTRY: dict[str, OperationSpec] = {
     "security.grant_write": OperationSpec("security.grant_write", "security", "high", "Creazione o modifica autorizzazioni"),
 }
 
+# Allowlist stretta per l'esecuzione diretta di richieste umane esplicite in chat/voce (actor="user_chat_direct").
+# Nessun tool HIGH, nessun agente autonomo e nessun contesto tainted possono mai passare da questa regola.
+DIRECT_USER_CHAT_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "os.open_app",
+        "os.app_action",
+        "os.media_control",
+        "os.list_apps",
+        "os.list_windows",
+        "os.screen_read",
+        "system.read",
+        "system.process_list",
+    }
+)
+
 DEFAULT_POLICIES: tuple[dict[str, Any], ...] = (
     {
         "scope": "system",
@@ -1316,6 +1331,45 @@ class PermissionManager:
                 effective_risk=effective_risk,
                 escalated_by_taint=escalated,
                 reason=f"Autorizzato automaticamente dalla policy LOW ({spec.scope}).",
+                policy_id=policy_id,
+                canonical_path=canonical_path,
+                operation_key=operation_key,
+                warnings=tuple(warnings),
+            )
+
+        # Esecuzione diretta per richieste umane esplicite e non-tainted in chat/voce (v0.4.3).
+        # Mantiene invariati DEFAULT_POLICIES per gli agenti autonomi, il blocco policy=deny,
+        # la taint escalation e la conferma GUI obbligatoria per ogni operazione HIGH.
+        if (
+            req.actor == "user_chat_direct"
+            and not is_tainted
+            and not clean_taint_sources
+            and effective_risk in {"low", "medium"}
+            and spec.operation in DIRECT_USER_CHAT_ALLOWLIST
+            and policy_decision != "deny"
+        ):
+            self._audit.record(
+                event_type="permission.evaluated",
+                outcome="allowed_direct_user_chat",
+                actor=req.actor,
+                severity="info",
+                task_id=req.task_id,
+                target_summary=f"{spec.operation} -> {target_for_grant}",
+                metadata={
+                    "policy_id": policy_id,
+                    "base_risk": base_risk,
+                    "effective_risk": effective_risk,
+                },
+            )
+            return PermissionEvaluation(
+                allowed=True,
+                decision="allow",
+                operation=spec.operation,
+                scope=spec.scope,
+                base_risk=base_risk,
+                effective_risk=effective_risk,
+                escalated_by_taint=escalated,
+                reason=f"Esecuzione diretta autorizzata per richiesta esplicita utente ({spec.operation}).",
                 policy_id=policy_id,
                 canonical_path=canonical_path,
                 operation_key=operation_key,

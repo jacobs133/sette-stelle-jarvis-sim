@@ -122,6 +122,7 @@ async def install_voice_model_endpoint(
         if ww is not None and hasattr(ww, "verify_load"):
             verified = ww.verify_load()
             if not verified.get("verified"):
+                res.installed = False
                 res.message = (
                     f"{res.message} Attenzione: verifica caricamento ONNX non riuscita — "
                     f"{verified.get('reason') or 'errore sconosciuto'}"

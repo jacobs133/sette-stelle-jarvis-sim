@@ -355,22 +355,45 @@ export function VoiceSettingsPanel() {
                 <div className="mt-2 space-y-2 rounded-md border border-border/60 bg-background/60 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold">Diagnostica reale Wake Word «Jarvis»</span>
-                    <button
-                      type="button"
-                      className="button outlined"
-                      disabled={verifyingWake || saving}
-                      onClick={() => void handleVerifyWakeWord()}
-                    >
-                      {verifyingWake ? (
-                        <>
-                          <Loader2 size={13} className="animate-spin" /> Verifica…
-                        </>
-                      ) : (
-                        <>
-                          <ShieldCheck size={13} /> Verifica modello ONNX
-                        </>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!(
+                        voice.wakeWordStatus?.backbone_present ??
+                        sessionState.wake_word.backbone_present
+                      ) && (
+                        <button
+                          type="button"
+                          className="button outlined"
+                          disabled={installingKey !== null || saving}
+                          onClick={() => void handleInstall("wakeword", "hey_jarvis")}
+                        >
+                          {installingKey === "wakeword:hey_jarvis" ? (
+                            <>
+                              <Loader2 size={13} className="animate-spin" /> Riparazione…
+                            </>
+                          ) : (
+                            <>
+                              <Download size={13} /> Scarica / Ripara ONNX
+                            </>
+                          )}
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        className="button outlined"
+                        disabled={verifyingWake || saving}
+                        onClick={() => void handleVerifyWakeWord()}
+                      >
+                        {verifyingWake ? (
+                          <>
+                            <Loader2 size={13} className="animate-spin" /> Verifica…
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck size={13} /> Verifica modello ONNX
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
                     <div>
@@ -494,9 +517,12 @@ export function VoiceSettingsPanel() {
                   {sessionState.wake_word.custom_model_hint && (
                     <p className="muted text-[11px]">{sessionState.wake_word.custom_model_hint}</p>
                   )}
-                  {!sessionState.wake_word.available && sessionState.wake_word.reason && (
-                    <p className="text-amber-400 text-[11px]">{sessionState.wake_word.reason}</p>
-                  )}
+                  {!(voice.wakeWordStatus?.available ?? sessionState.wake_word.available) &&
+                    (voice.wakeWordStatus?.reason || sessionState.wake_word.reason) && (
+                      <p className="text-amber-400 text-[11px]">
+                        {voice.wakeWordStatus?.reason || sessionState.wake_word.reason}
+                      </p>
+                    )}
                   {(voice.wakeDiagnostics.lastError || voice.voiceError) && (
                     <p className="text-amber-400 text-[11px]" role="alert">
                       Errore audio/inferenza: {voice.wakeDiagnostics.lastError || voice.voiceError}
@@ -749,6 +775,11 @@ export function VoiceSettingsPanel() {
                             </>
                           ) : item.installed ? (
                             "Installato"
+                          ) : item.kind === "wakeword" &&
+                            Boolean(sessionState?.wake_word?.model_path) ? (
+                            <>
+                              <Download size={13} /> Ripara
+                            </>
                           ) : (
                             <>
                               <Download size={13} /> Scarica

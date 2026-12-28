@@ -19,6 +19,18 @@ from pathlib import Path
 from typing import Any
 
 from app.security.permissions import PermissionManager, PermissionRequest
+from app.services.universal_computer import (
+    UniversalComputerPlanner,
+    format_tool_suggestions_hint,
+    looks_like_computer_request,
+    parse_browser_search,
+    parse_clipboard_intent,
+    parse_explorer_folder,
+    parse_extension_search,
+    parse_volume_percent,
+    strip_window_qualifiers,
+    wants_ocr_screen_read,
+)
 
 _WEB_SEARCH_RE = re.compile(
     r"(?:^|\b)(?:cerca(?:\s+mi)?|ricerca|trova|controlla|verifica|dimmi|search|look\s+up|google)\s+"
@@ -27,7 +39,8 @@ _WEB_SEARCH_RE = re.compile(
 )
 _EXPLICIT_WEB_CUE_RE = re.compile(
     r"\b(?:su\s+internet|online|sul\s+web|in\s+rete|su\s+google|ricerca\s+web|cerca\s+online|search\s+online|"
-    r"cerca\s+informazioni\s+su|notizie\s+di\s+oggi|ultime\s+notizie|notizie\s+su|news\s+su|"
+    r"cerca\s+informazioni\s+su(?:lla|llo|lle|l|i|gli)?|cerca\s+su\s+(?:chrome|edge|browser)|"
+    r"notizie\s+di\s+oggi|ultime\s+notizie|notizie\s+su(?:lla|llo|lle|l|i|gli)?|news\s+su|"
     r"che\s+tempo\s+fa|meteo\s+(?:a|di|per|oggi)|prezzo\s+di)\b",
     re.IGNORECASE,
 )
@@ -157,7 +170,8 @@ def _extract_search_query(message: str) -> str | None:
     m = _WEB_SEARCH_RE.search(message)
     candidate = m.group(1).strip() if m else message.strip()
     candidate = re.sub(
-        r"^(?:su\s+internet|online|sul\s+web|in\s+rete|su\s+google|nel\s+web)\s*[:,-]?\s*",
+        r"^(?:su\s+internet|online|sul\s+web|in\s+rete|su\s+google|nel\s+web|"
+        r"su\s+chrome|su\s+edge|su\s+browser|informazioni\s+su(?:lla|llo|lle|l|i|gli)?)\s*[:,-]?\s*",
         "",
         candidate,
         flags=re.IGNORECASE,
@@ -185,7 +199,8 @@ def _extract_close_app(message: str) -> str | None:
     m = _CLOSE_APP_RE.search(message)
     if not m:
         return None
-    candidate = _trim_app_phrase(m.group(1))
+    raw_target = strip_window_qualifiers(m.group(1))
+    candidate = _trim_app_phrase(raw_target)
     low = candidate.lower()
     if not candidate or len(candidate) < 2:
         return None
@@ -236,7 +251,7 @@ def _resolve_friendly_root(alias: str | None, allowed_roots: list[str]) -> str |
 
 
 class ChatActionBridge:
-    """Esegue intenzioni PC/Web reali e sicure su richiesta esplicita in chat."""
+    """Esegue intenzioni PC/Web reali, dirette e sicure su richiesta esplicita in chat/voce."""
 
     def __init__(
         self,
@@ -246,12 +261,18 @@ class ChatActionBridge:
         web_search_provider: Any | None = None,
         web_fetch_client: Any | None = None,
         kill_switch: Any | None = None,
+        tool_registry: Any | None = None,
+        model_provider: Any | None = None,
+        planner: UniversalComputerPlanner | None = None,
     ) -> None:
         self._tool_engine = tool_engine
         self._pm = permission_manager
         self._searcher = web_search_provider
         self._fetcher = web_fetch_client
         self._ks = kill_switch
+        self._registry = tool_registry
+        self._provider = model_provider
+        self._planner = planner or UniversalComputerPlanner()
 
     def _allowed_roots(self) -> list[str]:
         if self._pm is None:
@@ -260,12 +281,25 @@ class ChatActionBridge:
         roots = getattr(pg, "allowed_roots", None)
         return list(roots) if isinstance(roots, (list, tuple)) else []
 
+    def _resolve_registry(self) -> Any | None:
+        if self._registry is not None:
+            return self._registry
+        return getattr(self._tool_engine, "registry", None) if self._tool_engine is not None else None
+
     async def run_for_message(self, message: str, *, conversation_id: str) -> ChatActionContext:
         ctx = ChatActionContext()
         text = message.strip()
         if not text:
             return ctx
         task_tag = f"chat:{conversation_id[:8]}"
+        direct_actor = "user_chat_direct"
+
+        browser_search = parse_browser_search(text)
+        explorer_folder = parse_explorer_folder(text)
+        volume_pct = parse_volume_percent(text)
+        ext_search = parse_extension_search(text)
+        clipboard_intent = parse_clipboard_intent(text)
+        ocr_requested = wants_ocr_screen_read(text)
 
         if self._ks is not None and getattr(self._ks, "is_active", False):
             if (
@@ -288,6 +322,13 @@ class ChatActionBridge:
                 or _SCREEN_READ_RE.search(text)
                 or _FIND_DUPLICATES_RE.search(text)
                 or _ORGANIZE_FILES_RE.search(text)
+                or browser_search is not None
+                or explorer_folder is not None
+                or volume_pct is not None
+                or ext_search is not None
+                or clipboard_intent is not None
+                or ocr_requested
+                or looks_like_computer_request(text)
             ):
                 ctx.blocks.append("Kill Switch globale attivo: nessuna operazione PC o ricerca web eseguita.")
             return ctx
@@ -297,7 +338,7 @@ class ChatActionBridge:
             res = await self._tool_engine.invoke(
                 "system.read",
                 {},
-                actor="chat",
+                actor=direct_actor,
                 agent_id="personal_assistant",
                 task_id=task_tag,
                 reason="Richiesta utente in chat sullo stato hardware del PC.",
@@ -313,7 +354,7 @@ class ChatActionBridge:
             res = await self._tool_engine.invoke(
                 "os.list_windows",
                 {"limit": 30},
-                actor="chat",
+                actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason="Richiesta utente in chat sulle applicazioni e finestre aperte.",
@@ -329,7 +370,7 @@ class ChatActionBridge:
             res = await self._tool_engine.invoke(
                 "os.list_apps",
                 {"limit": 50},
-                actor="chat",
+                actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason="Richiesta utente in chat sulle applicazioni installate.",
@@ -345,7 +386,7 @@ class ChatActionBridge:
             res = await self._tool_engine.invoke(
                 "system.process_list",
                 {"limit": 15},
-                actor="chat",
+                actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason="Richiesta utente in chat sui processi attivi.",
@@ -368,7 +409,7 @@ class ChatActionBridge:
                 res = await self._tool_engine.invoke(
                     "fs.list",
                     {"path": jarvis_root},
-                    actor="chat",
+                    actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason="Richiesta utente di ispezionare il progetto JARVIS.",
@@ -382,13 +423,61 @@ class ChatActionBridge:
                 else:
                     ctx.blocks.append(f"Accesso al progetto JARVIS bloccato ({res.status}): {res.error or res.summary}")
 
-        # 6. Apertura applicazione dinamica (os.open_app — controllata dal PermissionManager)
-        target_app = _extract_open_app(text)
+        # 5b. Apertura cartella utente in Esplora file (os.app_action explorer/open_folder — esecuzione diretta)
+        if explorer_folder is not None and self._tool_engine is not None:
+            res = await self._tool_engine.invoke(
+                "os.app_action",
+                {"app": "explorer", "action": "open_folder", "path": explorer_folder},
+                actor=direct_actor,
+                agent_id="system",
+                task_id=task_tag,
+                reason=f"Richiesta utente di aprire la cartella '{explorer_folder}' in Esplora file.",
+            )
+            ctx.executed_tools.append("os.app_action")
+            if res.ok:
+                ctx.blocks.append(f"Azione PC completata: `os.app_action(explorer, open_folder, {explorer_folder})` -> {res.summary}.")
+            elif res.status == "awaiting_approval":
+                ctx.blocks.append(
+                    f"L'apertura della cartella '{explorer_folder}' richiede approvazione dell'utente "
+                    f"(approval_id={res.approval_id})."
+                )
+            else:
+                ctx.blocks.append(f"Impossibile aprire la cartella '{explorer_folder}' ({res.status}): {res.error or res.summary}")
+
+        # 5c. Richiesta composta Browser + Ricerca (es. 'Apri Chrome e cerca informazioni sulla Ducati Panigale V4')
+        if browser_search is not None and self._tool_engine is not None:
+            browser_app, search_term = browser_search
+            res = await self._tool_engine.invoke(
+                "os.app_action",
+                {"app": browser_app, "action": "search", "query": search_term},
+                actor=direct_actor,
+                agent_id="system",
+                task_id=task_tag,
+                reason=f"Richiesta composta utente: aprire '{browser_app}' e cercare '{search_term}'.",
+            )
+            ctx.executed_tools.append("os.app_action")
+            if res.ok:
+                ctx.blocks.append(
+                    f"Azione PC completata: `os.app_action({browser_app}, search, {search_term})` -> {res.summary}."
+                )
+            elif res.status == "awaiting_approval":
+                ctx.blocks.append(
+                    f"L'apertura della ricerca su {browser_app} richiede approvazione (approval_id={res.approval_id})."
+                )
+            else:
+                hint = format_tool_suggestions_hint(getattr(res, "data", None))
+                extra = f" · {hint}" if hint else ""
+                ctx.blocks.append(
+                    f"Ricerca su {browser_app} per '{search_term}' non eseguita ({res.status}): {res.error or res.summary}{extra}"
+                )
+
+        # 6. Apertura applicazione dinamica (os.open_app — esecuzione diretta per richieste umane non-tainted)
+        target_app = _extract_open_app(text) if (browser_search is None and explorer_folder is None) else None
         if target_app and self._tool_engine is not None:
             res = await self._tool_engine.invoke(
                 "os.open_app",
                 {"app": target_app},
-                actor="chat",
+                actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason=f"Richiesta utente in chat di aprire '{target_app}'.",
@@ -402,7 +491,9 @@ class ChatActionBridge:
                     f"(approval_id={res.approval_id}). Invita l'utente a confermarla nel Centro attività globale o in Sistema -> Governance."
                 )
             else:
-                ctx.blocks.append(f"Impossibile aprire '{target_app}' ({res.status}): {res.error or res.summary}")
+                hint = format_tool_suggestions_hint(getattr(res, "data", None))
+                extra = f" ({hint})" if hint else ""
+                ctx.blocks.append(f"Impossibile aprire '{target_app}' ({res.status}): {res.error or res.summary}{extra}")
 
         # 7. Chiusura applicazione (os.close_app — SEMPRE HIGH, mai eseguita senza GUI approval)
         close_app = _extract_close_app(text)
@@ -474,7 +565,7 @@ class ChatActionBridge:
                 res = await self._tool_engine.invoke(
                     "fs.search",
                     {"path": roots[0], "query": pattern},
-                    actor="chat",
+                    actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Richiesta utente di cercare il file '{pattern}'.",
@@ -483,6 +574,32 @@ class ChatActionBridge:
                 if res.ok:
                     ctx.blocks.append(
                         f"Risultato `fs.search({roots[0]}, {pattern})`:\n"
+                        f"{json.dumps(res.data, ensure_ascii=False)[:3500]}"
+                    )
+                else:
+                    ctx.blocks.append(f"`fs.search` bloccato/fallito ({res.status}): {res.error or res.summary}")
+        elif ext_search is not None and self._tool_engine is not None and not _EXPLICIT_WEB_CUE_RE.search(text):
+            loc_alias, ext_query = ext_search
+            base_dir = _resolve_friendly_root(loc_alias, self._allowed_roots())
+            if not base_dir:
+                loc_label = loc_alias or "predefinita"
+                ctx.blocks.append(
+                    f"Ricerca file '{ext_query}' in '{loc_label}' non eseguita: la cartella non è tra le cartelle autorizzate di PathGuard. "
+                    "Aggiungila in Sistema -> Strumenti, Web & Kill Switch -> Cartelle autorizzate."
+                )
+            else:
+                res = await self._tool_engine.invoke(
+                    "fs.search",
+                    {"path": base_dir, "query": ext_query},
+                    actor=direct_actor,
+                    agent_id="personal_assistant",
+                    task_id=task_tag,
+                    reason=f"Ricerca file con estensione '{ext_query}' in '{base_dir}'.",
+                )
+                ctx.executed_tools.append("fs.search")
+                if res.ok:
+                    ctx.blocks.append(
+                        f"Risultato `fs.search({base_dir}, {ext_query})`:\n"
                         f"{json.dumps(res.data, ensure_ascii=False)[:3500]}"
                     )
                 else:
@@ -591,43 +708,58 @@ class ChatActionBridge:
                 else:
                     ctx.blocks.append(f"Ricerca web per '{query}' non riuscita: {search_res.get('error')}")
 
-        # 13. Controllo multimediale e volume (os.media_control — LOW)
-        media_action: str | None = None
-        if _MEDIA_PAUSE_RE.search(text):
-            media_action = "play_pause"
-        elif _MEDIA_NEXT_RE.search(text):
-            media_action = "next"
-        elif _MEDIA_PREV_RE.search(text):
-            media_action = "prev"
-        elif _VOL_UP_RE.search(text):
-            media_action = "volume_up"
-        elif _VOL_DOWN_RE.search(text):
-            media_action = "volume_down"
-        elif _VOL_MUTE_RE.search(text):
-            media_action = "mute"
-        if media_action and self._tool_engine is not None:
+        # 13. Controllo multimediale e volume esatto % (os.media_control — LOW)
+        if volume_pct is not None and self._tool_engine is not None:
             res = await self._tool_engine.invoke(
                 "os.media_control",
-                {"action": media_action},
-                actor="chat",
+                {"action": "set_volume", "level": volume_pct},
+                actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
-                reason=f"Comando multimediale utente: {media_action}.",
+                reason=f"Impostazione volume utente al {volume_pct}%.",
             )
             ctx.executed_tools.append("os.media_control")
             if res.ok:
-                ctx.blocks.append(f"Controllo media eseguito: {res.summary}.")
+                ctx.blocks.append(f"Controllo volume eseguito: {res.summary}.")
             else:
-                ctx.blocks.append(f"Controllo media non eseguito ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Impostazione volume al {volume_pct}% non eseguita ({res.status}): {res.error or res.summary}")
+        else:
+            media_action: str | None = None
+            if _MEDIA_PAUSE_RE.search(text):
+                media_action = "play_pause"
+            elif _MEDIA_NEXT_RE.search(text):
+                media_action = "next"
+            elif _MEDIA_PREV_RE.search(text):
+                media_action = "prev"
+            elif _VOL_UP_RE.search(text):
+                media_action = "volume_up"
+            elif _VOL_DOWN_RE.search(text):
+                media_action = "volume_down"
+            elif _VOL_MUTE_RE.search(text):
+                media_action = "mute"
+            if media_action and self._tool_engine is not None:
+                res = await self._tool_engine.invoke(
+                    "os.media_control",
+                    {"action": media_action},
+                    actor=direct_actor,
+                    agent_id="system",
+                    task_id=task_tag,
+                    reason=f"Comando multimediale utente: {media_action}.",
+                )
+                ctx.executed_tools.append("os.media_control")
+                if res.ok:
+                    ctx.blocks.append(f"Controllo media eseguito: {res.summary}.")
+                else:
+                    ctx.blocks.append(f"Controllo media non eseguito ({res.status}): {res.error or res.summary}")
 
-        # 14. Ricerca rapida su Spotify (os.app_action — MEDIUM)
+        # 14. Ricerca rapida su Spotify (os.app_action — esecuzione diretta untainted)
         spotify_match = _SPOTIFY_SEARCH_RE.search(text)
         if spotify_match and self._tool_engine is not None:
             sp_query = spotify_match.group(1).strip().rstrip(".,;?!\"'")
             res = await self._tool_engine.invoke(
                 "os.app_action",
                 {"app": "spotify", "action": "search", "query": sp_query},
-                actor="chat",
+                actor=direct_actor,
                 agent_id="personal_assistant",
                 task_id=task_tag,
                 reason=f"Ricerca musicale su Spotify: '{sp_query}'.",
@@ -642,21 +774,42 @@ class ChatActionBridge:
             else:
                 ctx.blocks.append(f"Spotify non eseguito ({res.status}): {res.error or res.summary}")
 
-        # 15. Comprensione schermo / finestra attiva (os.screen_read — LOW)
-        if _SCREEN_READ_RE.search(text) and self._tool_engine is not None:
+        # 15. Comprensione schermo / finestra attiva / OCR locale (os.screen_read — LOW)
+        if (_SCREEN_READ_RE.search(text) or ocr_requested) and self._tool_engine is not None:
             res = await self._tool_engine.invoke(
                 "os.screen_read",
-                {"include_ocr": False},
-                actor="chat",
+                {"include_ocr": ocr_requested},
+                actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
-                reason="Richiesta utente sulla finestra attiva sullo schermo.",
+                reason="Richiesta utente di lettura della finestra attiva/schermo.",
             )
             ctx.executed_tools.append("os.screen_read")
             if res.ok:
                 ctx.blocks.append(f"Schermo rilevato ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
             else:
                 ctx.blocks.append(f"Lettura schermo non disponibile ({res.status}): {res.error or res.summary}")
+
+        # 15b. Appunti di sistema (os.clipboard — SEMPRE HIGH, richiede approvazione GUI)
+        if clipboard_intent is not None and self._tool_engine is not None:
+            res = await self._tool_engine.invoke(
+                "os.clipboard",
+                clipboard_intent,
+                actor=direct_actor,
+                agent_id="system",
+                task_id=task_tag,
+                reason=f"Richiesta utente sugli appunti di sistema ({clipboard_intent.get('action')}).",
+            )
+            ctx.executed_tools.append("os.clipboard")
+            if res.status == "awaiting_approval":
+                ctx.blocks.append(
+                    f"L'accesso agli appunti di sistema è un'operazione HIGH e richiede conferma GUI "
+                    f"(approval_id={res.approval_id})."
+                )
+            elif res.ok:
+                ctx.blocks.append(f"Appunti di sistema ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)[:2000]}")
+            else:
+                ctx.blocks.append(f"Accesso appunti non eseguito ({res.status}): {res.error or res.summary}")
 
         # 16. Ricerca file duplicati (fs.find_duplicates — LOW + PathGuard)
         dup_match = _FIND_DUPLICATES_RE.search(text)
@@ -712,5 +865,50 @@ class ChatActionBridge:
                     )
                 else:
                     ctx.blocks.append(f"`fs.organize` non eseguito ({res.status}): {res.error or res.summary}")
+
+        # 18. Dynamic Action Discovery (LLM locale sul ToolRegistry reale) per richieste non coperte da regex
+        if (
+            not ctx.executed_tools
+            and not ctx.blocks
+            and self._tool_engine is not None
+            and self._provider is not None
+            and looks_like_computer_request(text)
+        ):
+            registry = self._resolve_registry()
+            discovered = await self._planner.discover_actions(
+                text,
+                registry=registry,
+                provider=self._provider,
+            )
+            for action in discovered:
+                res = await self._tool_engine.invoke(
+                    action.tool,
+                    action.args,
+                    actor=direct_actor,
+                    agent_id="system",
+                    task_id=task_tag,
+                    reason=action.reason or f"Azione scoperta dinamicamente: {action.tool}",
+                )
+                ctx.executed_tools.append(action.tool)
+                if getattr(res, "tainted", False):
+                    ctx.tainted = True
+                    for src in getattr(res, "taint_sources", ()) or ("tool_output",):
+                        if src not in ctx.taint_sources:
+                            ctx.taint_sources.append(src)
+                if res.status == "awaiting_approval":
+                    ctx.blocks.append(
+                        f"L'operazione `{action.tool}` richiede approvazione GUI esplicita dell'utente "
+                        f"(approval_id={res.approval_id}). Non è stata eseguita automaticamente."
+                    )
+                elif res.ok:
+                    payload_preview = json.dumps(res.data, ensure_ascii=False)[:2500] if res.data else ""
+                    suffix = f"\n{payload_preview}" if payload_preview else ""
+                    ctx.blocks.append(f"Azione PC completata (`{action.tool}` · {res.summary}){suffix}")
+                else:
+                    hint = format_tool_suggestions_hint(getattr(res, "data", None))
+                    extra = f" ({hint})" if hint else ""
+                    ctx.blocks.append(
+                        f"Tool `{action.tool}` non eseguito ({res.status}): {res.error or res.summary}{extra}"
+                    )
 
         return ctx

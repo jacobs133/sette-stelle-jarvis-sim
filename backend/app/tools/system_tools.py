@@ -330,7 +330,14 @@ class OpenAppTool(ToolAdapter):
             category="os",
             read_only=False,
             idempotent=False,
-            parameters_schema={"type": "object", "required": ["app"], "properties": {"app": {"type": "string"}}},
+            parameters_schema={
+                "type": "object",
+                "required": ["app"],
+                "properties": {
+                    "app": {"type": "string"},
+                    "focus_existing": {"type": "boolean"},
+                },
+            },
         )
 
     @property
@@ -346,7 +353,11 @@ class OpenAppTool(ToolAdapter):
 
     async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         query = str(args["app"]).strip()
-        result = await asyncio.to_thread(self._launcher.launch, query, kill_switch=self._kill_switch)
+        focus_existing = bool(args.get("focus_existing", True))
+        if focus_existing and hasattr(self._launcher, "focus_or_launch"):
+            result = await asyncio.to_thread(self._launcher.focus_or_launch, query, kill_switch=self._kill_switch)
+        else:
+            result = await asyncio.to_thread(self._launcher.launch, query, kill_switch=self._kill_switch)
         if not result.get("ok"):
             return ToolResult(
                 ok=False,
@@ -355,17 +366,33 @@ class OpenAppTool(ToolAdapter):
                 summary=str(result.get("error") or f"Applicazione '{query}' non avviata."),
                 error=str(result.get("error") or "app_launch_failed"),
                 error_code=str(result.get("error_code") or "app_launch_failed"),
-                data={"suggestions": result.get("suggestions") or []},
+                data={
+                    "suggestions": result.get("suggestions") or [],
+                    "attempts": result.get("attempts") or [],
+                },
             )
         app_info = result.get("app") or {}
         label = str(app_info.get("name") or query)
+        focused = bool(result.get("focused_existing"))
         already = bool(result.get("already_running"))
         pid = result.get("pid")
-        verified = bool(result.get("verified"))
-        details = f"Avviata '{label}'"
+        method = str(result.get("method") or app_info.get("source") or "")
+        window_title = str(result.get("window_title") or "")
+        fallback_used = bool(result.get("fallback_used"))
+        verified = bool(result.get("verified", focused))
+        if focused:
+            details = f"Portata in primo piano '{label}'"
+            if window_title:
+                details += f" (finestra: '{window_title}')"
+        else:
+            details = f"Avviata '{label}'"
         if pid:
             details += f" (PID {pid})"
-        if already:
+        if method and not focused:
+            details += f" · metodo {method}"
+        if fallback_used:
+            details += " · fallback automatico usato"
+        if already and not focused:
             details += " · era già in esecuzione"
         if not verified:
             details += " · verifica processo non confermata"

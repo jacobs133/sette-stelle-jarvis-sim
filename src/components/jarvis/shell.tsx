@@ -138,7 +138,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <Settings size={15} />
           </div>
           <div className="sidebar-version">
-            <span>JARVIS v{desktopStatus?.appVersion ?? "0.4.3"}</span>
+            <span>JARVIS v{desktopStatus?.appVersion ?? "0.4.4"}</span>
             <span>{desktopStatus ? "DESKTOP" : "FRONTEND"}</span>
           </div>
         </div>
@@ -247,7 +247,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <span>
             LOCAL-FIRST <span className="tiny-dot">•</span>{" "}
             {desktopStatus ? "DESKTOP WINDOWS" : "FRONTEND WEB"} <span className="tiny-dot">•</span>{" "}
-            v{desktopStatus?.appVersion ?? "0.4.3"}
+            v{desktopStatus?.appVersion ?? "0.4.4"}
           </span>
         </footer>
       </div>

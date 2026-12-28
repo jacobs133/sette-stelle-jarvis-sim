@@ -195,11 +195,13 @@ class ScreenUnderstandingTool(ToolAdapter):
                 },
                 "screen": {"width": screen_w, "height": screen_h},
                 "ocr_available": False,
+                "ocr_engine": "none",
                 "ocr_text": None,
                 "local_only": True,
             }
 
             if include_ocr:
+                ocr_done = False
                 try:
                     import mss  # type: ignore[import-not-found]
                     import pytesseract  # type: ignore[import-not-found]
@@ -211,9 +213,69 @@ class ScreenUnderstandingTool(ToolAdapter):
                         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                     text = str(pytesseract.image_to_string(img, lang="ita+eng") or "").strip()
                     data["ocr_available"] = True
+                    data["ocr_engine"] = "tesseract"
                     data["ocr_text"] = redact_secrets(text)[:4000]
-                except Exception as exc:
-                    data["ocr_reason"] = f"OCR locale non disponibile ({exc.__class__.__name__}). Installa mss, pillow e pytesseract."
+                    ocr_done = True
+                except Exception as tess_exc:
+                    tess_err = tess_exc.__class__.__name__
+                    # Fallback locale nativo Windows 11 (Windows.Media.Ocr, zero upload cloud)
+                    ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+                    if ps:
+                        import tempfile
+
+                        ps_script = (
+                            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+                            "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+                            "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
+                            "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+                            "$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); "
+                            "$bmp.Save($env:JARVIS_OCR_IMG, [System.Drawing.Imaging.ImageFormat]::Png); "
+                            "$g.Dispose(); $bmp.Dispose(); "
+                            "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                            "$null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]; "
+                            "$null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics,ContentType=WindowsRuntime]; "
+                            "$null = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]; "
+                            "function Await($op, $t) { "
+                            "$m = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 } | Select-Object -First 1; "
+                            "$task = $m.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(); return $task.Result }; "
+                            "$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:JARVIS_OCR_IMG)) ([Windows.Storage.StorageFile]); "
+                            "$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); "
+                            "$dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); "
+                            "$sb = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); "
+                            "$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
+                            "if ($null -eq $eng) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language('en-US'))) }; "
+                            "if ($null -ne $eng) { $res = Await ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult]); [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $res.Text }; "
+                            "$stream.Dispose()"
+                        )
+                        try:
+                            with tempfile.TemporaryDirectory(prefix="jarvis_ocr_") as tmpdir:
+                                img_path = os.path.join(tmpdir, "screen.png")
+                                env = {**os.environ, "JARVIS_OCR_IMG": img_path}
+                                res = subprocess.run(
+                                    [ps, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=12,
+                                    env=env,
+                                    check=False,
+                                )
+                                if res.returncode == 0:
+                                    text = (res.stdout or "").strip()
+                                    data["ocr_available"] = True
+                                    data["ocr_engine"] = "windows_ocr"
+                                    data["ocr_text"] = redact_secrets(text)[:4000]
+                                    ocr_done = True
+                                else:
+                                    data["ocr_reason"] = (
+                                        f"OCR locale non disponibile (tesseract: {tess_err}; "
+                                        f"windows_ocr: {(res.stderr or 'errore').strip()[:160]})."
+                                    )
+                        except Exception as win_exc:
+                            data["ocr_reason"] = (
+                                f"OCR locale non disponibile (tesseract: {tess_err}; windows_ocr: {win_exc.__class__.__name__})."
+                            )
+                    if not ocr_done and "ocr_reason" not in data:
+                        data["ocr_reason"] = f"OCR locale non disponibile ({tess_err}). Installa mss, pillow e pytesseract."
             return data
 
         data = await asyncio.to_thread(_run)
@@ -222,7 +284,7 @@ class ScreenUnderstandingTool(ToolAdapter):
             ok=True,
             tool_name=self.spec.name,
             status="succeeded",
-            summary=f"Finestra attiva: {title}",
+            summary=f"Finestra attiva: {title}" + (f" · OCR {data['ocr_engine']}" if data.get("ocr_available") else ""),
             data=data,
         )
 
@@ -514,14 +576,17 @@ class ClipboardTool(ToolAdapter):
         return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=summary, data=data)
 
 
+_MEDIA_ALL_ACTIONS = (*_MEDIA_VIRTUAL_KEYS.keys(), "set_volume")
+
+
 class MediaControlTool(ToolAdapter):
-    """Controllo multimediale Windows tramite tasti virtuali standard (LOW)."""
+    """Controllo multimediale e volume esatto Windows (LOW)."""
 
     def __init__(self) -> None:
         self._spec = ToolSpec(
             name="os.media_control",
             title="Controllo media e volume",
-            description="Gestisce riproduzione multimediale e volume su Windows 11 (play/pausa, successivo, precedente, volume, muto).",
+            description="Gestisce riproduzione multimediale e volume su Windows 11 (play/pausa, successivo, precedente, volume +/-, muto, set_volume 0-100%).",
             category="os",
             read_only=False,
             idempotent=False,
@@ -532,9 +597,10 @@ class MediaControlTool(ToolAdapter):
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": list(_MEDIA_VIRTUAL_KEYS.keys()),
+                        "enum": list(_MEDIA_ALL_ACTIONS),
                     },
                     "steps": {"type": "integer"},
+                    "level": {"type": "integer", "minimum": 0, "maximum": 100},
                 },
             },
         )
@@ -550,12 +616,20 @@ class MediaControlTool(ToolAdapter):
                 reason="Controllo media/volume Windows disponibile solo su Windows 11.",
                 platform="windows",
             )
-        return ToolAvailability(available=True, reason="Disponibile tramite tasti virtuali media Windows.", platform="windows")
+        return ToolAvailability(
+            available=True,
+            reason="Disponibile tramite tasti virtuali media Windows e Core Audio (pycaw/COM non-admin per set_volume).",
+            platform="windows",
+        )
 
     def validate_args(self, args: Mapping[str, Any]) -> None:
         action = str(args.get("action") or "").strip().lower()
-        if action not in _MEDIA_VIRTUAL_KEYS:
+        if action not in _MEDIA_ALL_ACTIONS:
             raise ToolExecutionError(f"Azione media non valida: {action}.", code="invalid_action")
+        if action == "set_volume":
+            level = args.get("level")
+            if isinstance(level, bool) or not isinstance(level, int) or not (0 <= level <= 100):
+                raise ToolExecutionError("Parametro 'level' obbligatorio (intero 0-100) per set_volume.", code="invalid_volume_level")
 
     async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         if sys.platform != "win32":
@@ -569,6 +643,88 @@ class MediaControlTool(ToolAdapter):
             )
 
         action = str(args["action"]).strip().lower()
+
+        if action == "set_volume":
+            level = int(args["level"])
+            scalar = max(0.0, min(1.0, level / 100.0))
+
+            def _set_exact_volume() -> dict[str, Any]:
+                # Strategia 1: pycaw (Core Audio diretto)
+                try:
+                    from ctypes import POINTER, cast  # noqa: F401
+                    from comtypes import CLSCTX_ALL  # type: ignore[import-not-found]
+                    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume  # type: ignore[import-not-found]
+
+                    devices = AudioUtilities.GetSpeakers()
+                    interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                    endpoint = cast(interface, POINTER(IAudioEndpointVolume))
+                    endpoint.SetMasterVolumeLevelScalar(scalar, None)
+                    return {"ok": True, "action": "set_volume", "level": level, "method": "pycaw"}
+                except Exception as pycaw_exc:
+                    pycaw_err = pycaw_exc.__class__.__name__
+
+                # Strategia 2: PowerShell non-admin con COM IAudioEndpointVolume via $env:JARVIS_VOL_LEVEL
+                ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+                if ps:
+                    ps_code = (
+                        "$cs = @'\n"
+                        "using System; using System.Runtime.InteropServices;\n"
+                        "[Guid(\"5CDF2C82-841E-4546-9722-0CF74078229A\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
+                        "interface IAudioEndpointVolume { int _0(); int _1(); int _2(); int _3(); int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext); int _5(); int GetMasterVolumeLevelScalar(out float pfLevel); }\n"
+                        "[Guid(\"D666063F-1587-4E43-81F1-B948E807363F\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
+                        "interface IMMDevice { int Activate(ref Guid id, int clsCtx, IntPtr activationParams, out IAudioEndpointVolume aev); }\n"
+                        "[Guid(\"A95664D2-9614-4F35-A746-DE8DB63617E6\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
+                        "interface IMMDeviceEnumerator { int _0(); int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint); }\n"
+                        "[ComImport, Guid(\"BCDE0395-E52F-467C-8E3D-C4579291692E\")] class MMDeviceEnumeratorComObject {}\n"
+                        "public static class JarvisVol { public static void Set(float level) {\n"
+                        "  var en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());\n"
+                        "  IMMDevice dev; en.GetDefaultAudioEndpoint(0, 1, out dev);\n"
+                        "  var iid = typeof(IAudioEndpointVolume).GUID; IAudioEndpointVolume vol;\n"
+                        "  dev.Activate(ref iid, 23, IntPtr.Zero, out vol); vol.SetMasterVolumeLevelScalar(level, Guid.Empty);\n"
+                        "}}\n"
+                        "'@; Add-Type -TypeDefinition $cs -ErrorAction Stop; "
+                        "$lvl = [double]$env:JARVIS_VOL_LEVEL / 100.0; "
+                        "if ($lvl -lt 0) { $lvl = 0 }; if ($lvl -gt 1) { $lvl = 1 }; "
+                        "[JarvisVol]::Set([float]$lvl)"
+                    )
+                    env = {**os.environ, "JARVIS_VOL_LEVEL": str(level)}
+                    res = subprocess.run(
+                        [ps, "-NoProfile", "-NonInteractive", "-Command", ps_code],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                        env=env,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        return {"ok": True, "action": "set_volume", "level": level, "method": "powershell_core_audio"}
+                    return {
+                        "ok": False,
+                        "error": f"Impossibile impostare volume al {level}% (pycaw: {pycaw_err}; PowerShell COM: {(res.stderr or 'errore').strip()[:160]}).",
+                    }
+                return {
+                    "ok": False,
+                    "error": f"Impossibile impostare volume al {level}%: né pycaw né PowerShell disponibili ({pycaw_err}).",
+                }
+
+            res_vol = await asyncio.to_thread(_set_exact_volume)
+            if not res_vol.get("ok"):
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status="unavailable",
+                    summary=str(res_vol.get("error") or f"Volume al {level}% non impostato."),
+                    error=str(res_vol.get("error") or "volume_set_unavailable"),
+                    error_code="volume_set_unavailable",
+                )
+            return ToolResult(
+                ok=True,
+                tool_name=self.spec.name,
+                status="succeeded",
+                summary=f"Volume di sistema impostato al {level}% ({res_vol['method']})",
+                data=res_vol,
+            )
+
         vk = _MEDIA_VIRTUAL_KEYS[action]
         steps = max(1, min(15, int(args.get("steps") or (3 if action in {"volume_up", "volume_down"} else 1))))
 
@@ -591,8 +747,41 @@ class MediaControlTool(ToolAdapter):
         )
 
 
+_EXPLORER_FOLDER_ALIASES: dict[str, tuple[str, ...]] = {
+    "download": ("Downloads",),
+    "downloads": ("Downloads",),
+    "scaricati": ("Downloads",),
+    "desktop": ("Desktop", os.path.join("OneDrive", "Desktop")),
+    "documenti": ("Documents", "Documenti", os.path.join("OneDrive", "Documents")),
+    "documents": ("Documents", "Documenti", os.path.join("OneDrive", "Documents")),
+    "immagini": ("Pictures", "Immagini", os.path.join("OneDrive", "Pictures")),
+    "pictures": ("Pictures", "Immagini", os.path.join("OneDrive", "Pictures")),
+    "musica": ("Music", "Musica"),
+    "music": ("Music", "Musica"),
+    "video": ("Videos", "Video"),
+    "videos": ("Videos", "Video"),
+}
+
+
+def _resolve_explorer_folder(raw_path: str, path_guard: PathGuard) -> Path:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ToolExecutionError("Parametro 'path' obbligatorio per open_folder.", code="missing_path")
+    alias_key = cleaned.lower()
+    if alias_key in _EXPLORER_FOLDER_ALIASES:
+        home = Path.home()
+        for rel in _EXPLORER_FOLDER_ALIASES[alias_key]:
+            cand = home / rel
+            if cand.is_dir():
+                return cand
+        # Ritorna comunque il percorso standard previsto così l'esito è trasparente.
+        return home / _EXPLORER_FOLDER_ALIASES[alias_key][0]
+    # Qualsiasi percorso esplicito deve superare rigorosamente PathGuard.
+    return _require_allowed_path(path_guard, cleaned, mode="list")
+
+
 class AppActionTool(ToolAdapter):
-    """Azioni contestuali sicure su app comuni (Spotify, Chrome/Edge, Discord, Office)."""
+    """Azioni contestuali sicure su app comuni (Spotify, Chrome/Edge, Discord, Office, Explorer)."""
 
     def __init__(self, path_guard: PathGuard, kill_switch: KillSwitchController, launcher: WindowsAppLauncher | None = None) -> None:
         self._path_guard = path_guard
@@ -601,7 +790,7 @@ class AppActionTool(ToolAdapter):
         self._spec = ToolSpec(
             name="os.app_action",
             title="Azioni rapide su applicazioni",
-            description="Esegue azioni sicure: ricerca Spotify, apertura URL HTTPS su Chrome/Edge, bozza Discord (mai invio automatico), apertura documenti Office autorizzati.",
+            description="Esegue azioni sicure: ricerca Spotify, apertura URL HTTPS o ricerca web su Chrome/Edge, bozza Discord (mai invio automatico), documenti Office autorizzati, apertura cartelle in Esplora file.",
             category="os",
             read_only=False,
             idempotent=False,
@@ -610,10 +799,11 @@ class AppActionTool(ToolAdapter):
                 "type": "object",
                 "required": ["app", "action"],
                 "properties": {
-                    "app": {"type": "string", "enum": ["spotify", "chrome", "edge", "discord", "office"]},
+                    "app": {"type": "string", "enum": ["spotify", "chrome", "edge", "discord", "office", "explorer"]},
                     "action": {"type": "string"},
                     "query": {"type": "string"},
                     "url": {"type": "string"},
+                    "engine": {"type": "string", "enum": ["google", "bing", "duckduckgo"]},
                     "path": {"type": "string"},
                     "draft_text": {"type": "string"},
                 },
@@ -631,24 +821,32 @@ class AppActionTool(ToolAdapter):
                 reason="Azioni app desktop native disponibili su Windows 11.",
                 platform="windows",
             )
-        return ToolAvailability(available=True, reason="Disponibile per Spotify, Chrome/Edge, Discord (solo bozza) e Office (PathGuard).", platform="windows")
+        return ToolAvailability(
+            available=True,
+            reason="Disponibile per Spotify, Chrome/Edge (URL HTTPS e ricerca), Discord (solo bozza), Office (PathGuard) ed Esplora file.",
+            platform="windows",
+        )
 
     def validate_args(self, args: Mapping[str, Any]) -> None:
         app = str(args.get("app") or "").strip().lower()
         action = str(args.get("action") or "").strip().lower()
-        if app not in {"spotify", "chrome", "edge", "discord", "office"}:
+        if app not in {"spotify", "chrome", "edge", "discord", "office", "explorer"}:
             raise ToolExecutionError("Applicazione non supportata per os.app_action.", code="unsupported_app")
         if app == "spotify" and action not in {"open", "search"}:
             raise ToolExecutionError("Azioni Spotify valide: open, search.", code="invalid_action")
-        if app in {"chrome", "edge"} and action not in {"open", "open_url"}:
-            raise ToolExecutionError("Azioni browser valide: open, open_url.", code="invalid_action")
+        if app in {"chrome", "edge"} and action not in {"open", "open_url", "search"}:
+            raise ToolExecutionError("Azioni browser valide: open, open_url, search.", code="invalid_action")
         if app == "discord" and action not in {"open", "draft_message"}:
             raise ToolExecutionError("Azioni Discord valide: open, draft_message (invio automatico bloccato).", code="invalid_action")
         if app == "office" and action != "open_document":
             raise ToolExecutionError("Azione Office valida: open_document.", code="invalid_action")
+        if app == "explorer" and action not in {"open", "open_folder"}:
+            raise ToolExecutionError("Azioni Explorer valide: open, open_folder.", code="invalid_action")
 
         if app in {"chrome", "edge"} and action == "open_url":
             _validate_https_url(str(args.get("url") or ""))
+        if app in {"chrome", "edge"} and action == "search" and not _sanitize_search_term(str(args.get("query") or "")):
+            raise ToolExecutionError("Parametro 'query' obbligatorio per la ricerca nel browser.", code="missing_query")
         if app == "spotify" and action == "search" and not _sanitize_search_term(str(args.get("query") or "")):
             raise ToolExecutionError("Parametro 'query' obbligatorio per la ricerca su Spotify.", code="missing_query")
         if app == "office":
@@ -658,10 +856,49 @@ class AppActionTool(ToolAdapter):
             resolved = _require_allowed_path(self._path_guard, raw_path, mode="read")
             if resolved.suffix.lower() not in _OFFICE_EXTENSIONS:
                 raise ToolExecutionError("Estensione documento non consentita per open_document.", code="unsupported_extension")
+        if app == "explorer" and action == "open_folder":
+            _resolve_explorer_folder(str(args.get("path") or ""), self._path_guard)
 
     async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         app = str(args["app"]).strip().lower()
         action = str(args["action"]).strip().lower()
+
+        if app == "explorer" and action == "open_folder":
+            target = _resolve_explorer_folder(str(args.get("path") or ""), self._path_guard)
+            if sys.platform != "win32":
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status="unavailable",
+                    summary=f"Cartella '{target}' individuata ma apertura in Esplora file disponibile solo su Windows 11.",
+                    error="Eseguire su Windows 11 per aprire Esplora file.",
+                    error_code="windows_only",
+                    data={"path": str(target)},
+                )
+            if not target.is_dir():
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status="failed",
+                    summary=f"Cartella non trovata sul PC: '{target}'.",
+                    error=f"Cartella inesistente: {target}",
+                    error_code="folder_not_found",
+                    data={"path": str(target)},
+                )
+            proc = subprocess.Popen(
+                ["explorer.exe", str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+            self._ks.register_subprocess(proc)
+            return ToolResult(
+                ok=True,
+                tool_name=self.spec.name,
+                status="succeeded",
+                summary=f"Aperta cartella '{target.name or target}' in Esplora file",
+                data={"app": "explorer", "path": str(target), "pid": proc.pid},
+            )
 
         if app == "spotify" and action == "search":
             term = _sanitize_search_term(str(args.get("query") or ""))
@@ -679,25 +916,40 @@ class AppActionTool(ToolAdapter):
             os.startfile(uri)  # type: ignore[attr-defined]
             return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Aperta ricerca Spotify per '{term}'", data={"uri": uri, "query": term})
 
-        if app in {"chrome", "edge"} and action == "open_url":
-            safe_url = _validate_https_url(str(args["url"]))
+        if app in {"chrome", "edge"} and action in {"open_url", "search"}:
+            if action == "search":
+                term = _sanitize_search_term(str(args.get("query") or ""))
+                engine = str(args.get("engine") or "google").strip().lower()
+                encoded = urllib.parse.quote_plus(term)
+                if engine == "bing":
+                    raw_url = f"https://www.bing.com/search?q={encoded}"
+                elif engine == "duckduckgo":
+                    raw_url = f"https://duckduckgo.com/?q={encoded}"
+                else:
+                    raw_url = f"https://www.google.com/search?q={encoded}"
+                safe_url = _validate_https_url(raw_url)
+            else:
+                term = ""
+                safe_url = _validate_https_url(str(args["url"]))
             if sys.platform != "win32":
                 return ToolResult(
                     ok=False,
                     tool_name=self.spec.name,
                     status="unavailable",
-                    summary=f"URL HTTPS validato ma apertura browser desktop disponibile solo su Windows 11.",
+                    summary="URL HTTPS validato ma apertura browser desktop disponibile solo su Windows 11.",
                     error="Eseguire su Windows 11 per aprire il browser.",
                     error_code="windows_only",
-                    data={"url": safe_url, "app": app},
+                    data={"url": safe_url, "app": app, "query": term or None},
                 )
             target_app, _ = await asyncio.to_thread(self._launcher.resolve, app)
             if target_app is not None and target_app.kind == "exe" and os.path.isfile(target_app.target):
                 proc = subprocess.Popen([target_app.target, safe_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
                 self._ks.register_subprocess(proc)
-                return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Aperto URL HTTPS in {target_app.name}", data={"url": safe_url, "pid": proc.pid})
+                label_msg = f"Aperta ricerca '{term}' in {target_app.name}" if term else f"Aperto URL HTTPS in {target_app.name}"
+                return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=label_msg, data={"url": safe_url, "query": term or None, "pid": proc.pid, "app": target_app.name})
             os.startfile(safe_url)  # type: ignore[attr-defined]
-            return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Aperto URL HTTPS nel browser predefinito", data={"url": safe_url})
+            label_msg = f"Aperta ricerca '{term}' nel browser predefinito" if term else "Aperto URL HTTPS nel browser predefinito"
+            return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=label_msg, data={"url": safe_url, "query": term or None})
 
         if app == "discord" and action == "draft_message":
             draft = redact_secrets(str(args.get("draft_text") or "").strip())[:1000]
@@ -730,7 +982,7 @@ class AppActionTool(ToolAdapter):
             os.startfile(str(resolved))  # type: ignore[attr-defined]
             return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Aperto documento '{resolved.name}'", data={"path": str(resolved)})
 
-        # Azione "open" generica su spotify/chrome/edge/discord
+        # Azione "open" generica su spotify/chrome/edge/discord/explorer
         launch_res = await asyncio.to_thread(self._launcher.focus_or_launch, app, kill_switch=self._ks)
         if not launch_res.get("ok"):
             return ToolResult(
@@ -740,6 +992,7 @@ class AppActionTool(ToolAdapter):
                 summary=str(launch_res.get("error") or f"Impossibile aprire '{app}'."),
                 error=str(launch_res.get("error") or "app_launch_failed"),
                 error_code=str(launch_res.get("error_code") or "app_launch_failed"),
+                data={"attempts": launch_res.get("attempts") or [], "suggestions": launch_res.get("suggestions") or []},
             )
         return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"'{app}' pronto/in primo piano", data=launch_res)
 

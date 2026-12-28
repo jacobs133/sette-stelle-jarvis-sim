@@ -50,6 +50,20 @@ VOICE_MODEL_CATALOG: tuple[VoiceModelSpec, ...] = (
         size_label="~12 MB",
         language="multilingua",
         description="Attivazione vocale locale su CPU (zero VRAM). Scarica una tantum hey_jarvis + backbone ONNX.",
+        urls=(
+            (
+                "hey_jarvis_v0.1.onnx",
+                "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx",
+            ),
+            (
+                "melspectrogram.onnx",
+                "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx",
+            ),
+            (
+                "embedding_model.onnx",
+                "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx",
+            ),
+        ),
     ),
     VoiceModelSpec(
         kind="tts",
@@ -130,6 +144,38 @@ def find_model_spec(kind: ModelKind, name: str) -> VoiceModelSpec | None:
     return None
 
 
+def _is_non_empty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _openwakeword_resources_dir() -> Path | None:
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("openwakeword")
+        if spec and spec.origin:
+            res_dir = Path(spec.origin).resolve().parent / "resources" / "models"
+            if res_dir.is_dir():
+                return res_dir
+    except Exception:
+        pass
+    return None
+
+
+def _has_wakeword_backbone(target_dir: Path) -> bool:
+    candidates: list[Path] = [target_dir]
+    res_dir = _openwakeword_resources_dir()
+    if res_dir is not None:
+        candidates.append(res_dir)
+    for required in ("melspectrogram.onnx", "embedding_model.onnx"):
+        if not any(_is_non_empty_file(base / required) for base in candidates):
+            return False
+    return True
+
+
 def is_model_installed(
     spec: VoiceModelSpec,
     *,
@@ -144,7 +190,11 @@ def is_model_installed(
         target_dir = wakeword_dir or (piper_dir.parent / "wakeword" if piper_dir is not None else None)
         if target_dir is None or not target_dir.is_dir():
             return False
-        return any("jarvis" in cand.name.lower() for cand in target_dir.glob("*.onnx"))
+        has_keyword = any(
+            "jarvis" in cand.name.lower() and _is_non_empty_file(cand)
+            for cand in target_dir.glob("*.onnx")
+        )
+        return has_keyword and _has_wakeword_backbone(target_dir)
     if spec.kind == "tts":
         if piper_dir is None:
             return False
@@ -211,8 +261,9 @@ async def install_voice_model(
     if spec.kind == "wakeword":
         target_dir = wakeword_dir or (piper_dir.parent / "wakeword")
         target_dir.mkdir(parents=True, exist_ok=True)
+        fallback_urls = dict(spec.urls)
 
-        def _download_wakeword() -> Path:
+        def _try_openwakeword_download() -> None:
             import openwakeword  # type: ignore[import-not-found]
             from openwakeword.utils import download_models  # type: ignore[import-not-found]
 
@@ -222,9 +273,12 @@ async def install_voice_model(
                 kwargs["model_names"] = [spec.name]
             if "target_directory" in sig.parameters:
                 kwargs["target_directory"] = str(target_dir)
-            download_models(**kwargs)
+            try:
+                download_models(**kwargs)
+            except Exception:
+                # Alcune build PyInstaller non riescono a usare download_models; fallback HTTPS diretto sotto.
+                pass
 
-            # Se la versione installata non supporta target_directory, copia i file ONNX locali.
             resources_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
             if resources_dir.is_dir():
                 for onnx_file in resources_dir.glob("*.onnx"):
@@ -232,42 +286,66 @@ async def install_voice_model(
                     if any(
                         token in name_lower
                         for token in ("jarvis", "melspectrogram", "embedding_model")
-                    ):
+                    ) and _is_non_empty_file(onnx_file):
                         dest = target_dir / onnx_file.name
-                        if not dest.is_file():
+                        if not _is_non_empty_file(dest):
                             shutil.copy2(onnx_file, dest)
 
-            # Alcune versioni di openWakeWord scaricano solo hey_jarvis senza backbone se model_names è valorizzato.
-            for required_backbone in ("melspectrogram.onnx", "embedding_model.onnx"):
-                if not (target_dir / required_backbone).is_file() and not (resources_dir / required_backbone).is_file():
-                    if "target_directory" in sig.parameters:
-                        try:
-                            download_models(model_names=[], target_directory=str(target_dir))
-                        except Exception:
-                            pass
-                    break
-
-            for cand in sorted(target_dir.glob("*.onnx")):
-                if "jarvis" in cand.name.lower():
-                    return cand
-            raise RuntimeError(
-                "Download completato ma nessun modello *jarvis*.onnx trovato in voice_models/wakeword."
-            )
-
         try:
-            return await asyncio.to_thread(_download_wakeword)
+            await asyncio.to_thread(_try_openwakeword_download)
         except ImportError as exc:
             raise JarvisError(
                 "Pacchetto opzionale 'openwakeword' non installato nell'ambiente backend.",
                 code="voice_wakeword_dependency_missing",
                 status_code=503,
             ) from exc
-        except Exception as exc:
+
+        # Garantisce in modo deterministico che backbone ONNX e modello *jarvis*.onnx esistano
+        # nella cartella scrivibile locale voice_models/wakeword/.
+        has_jarvis = any(
+            "jarvis" in cand.name.lower() and _is_non_empty_file(cand)
+            for cand in target_dir.glob("*.onnx")
+        )
+        if not has_jarvis and "hey_jarvis_v0.1.onnx" in fallback_urls:
+            await _download_file(
+                fallback_urls["hey_jarvis_v0.1.onnx"],
+                target_dir / "hey_jarvis_v0.1.onnx",
+            )
+
+        for required_backbone in ("melspectrogram.onnx", "embedding_model.onnx"):
+            dest = target_dir / required_backbone
+            if not _is_non_empty_file(dest):
+                url = fallback_urls.get(required_backbone)
+                if not url:
+                    raise JarvisError(
+                        f"URL di download mancante per il file backbone {required_backbone}.",
+                        code="voice_model_download_failed",
+                        status_code=502,
+                    )
+                await _download_file(url, dest)
+
+        missing = [
+            name
+            for name in ("melspectrogram.onnx", "embedding_model.onnx")
+            if not _is_non_empty_file(target_dir / name)
+        ]
+        jarvis_model = next(
+            (
+                cand
+                for cand in sorted(target_dir.glob("*.onnx"))
+                if "jarvis" in cand.name.lower() and _is_non_empty_file(cand)
+            ),
+            None,
+        )
+        if jarvis_model is None:
+            missing.insert(0, "hey_jarvis_v0.1.onnx")
+        if missing:
             raise JarvisError(
-                f"Impossibile scaricare il modello Wake Word '{spec.name}': {exc}",
+                f"Download Wake Word incompleto: mancano {', '.join(missing)} in {target_dir}.",
                 code="voice_model_download_failed",
                 status_code=502,
-            ) from exc
+            )
+        return jarvis_model
 
     if spec.kind == "tts":
         piper_dir.mkdir(parents=True, exist_ok=True)

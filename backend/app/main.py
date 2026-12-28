@@ -271,6 +271,8 @@ def create_app(
         web_search_provider=active_web_search,
         web_fetch_client=active_web_fetch,
         kill_switch=active_kill_switch,
+        tool_registry=active_tool_registry,
+        model_provider=active_provider,
     )
     chat_service.attach_action_bridge(active_action_bridge)
 

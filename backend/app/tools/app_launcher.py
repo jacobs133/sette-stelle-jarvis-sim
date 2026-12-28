@@ -56,15 +56,25 @@ _ALIAS_MAP: dict[str, str] = {
     "windows settings": "settings",
     "settings": "settings",
     "impostazioni audio": "settings_sound",
+    "impostazioni dell'audio": "settings_sound",
+    "impostazioni del suono": "settings_sound",
     "audio": "settings_sound",
     "suono": "settings_sound",
     "impostazioni schermo": "settings_display",
+    "impostazioni dello schermo": "settings_display",
+    "impostazioni display": "settings_display",
+    "impostazioni del display": "settings_display",
     "schermo": "settings_display",
     "display": "settings_display",
     "impostazioni rete": "settings_network",
+    "impostazioni della rete": "settings_network",
+    "impostazioni di rete": "settings_network",
     "rete": "settings_network",
     "wifi": "settings_network",
     "wi-fi": "settings_network",
+    "impostazioni bluetooth": "settings_bluetooth",
+    "impostazioni del bluetooth": "settings_bluetooth",
+    "bluetooth": "settings_bluetooth",
     "gestione attività": "taskmgr",
     "gestione attivita": "taskmgr",
     "task manager": "taskmgr",
@@ -95,6 +105,7 @@ _WINDOWS_BUILTIN_TARGETS: tuple[tuple[str, str, str, str], ...] = (
     ("settings_sound", "Impostazioni Audio", "uri", "ms-settings:sound"),
     ("settings_display", "Impostazioni Schermo", "uri", "ms-settings:display"),
     ("settings_network", "Impostazioni Rete", "uri", "ms-settings:network"),
+    ("settings_bluetooth", "Impostazioni Bluetooth", "uri", "ms-settings:bluetooth"),
     ("taskmgr", "Gestione attività", "exe", "taskmgr.exe"),
     ("explorer", "Esplora file", "exe", "explorer.exe"),
     ("notepad", "Blocco note", "exe", "notepad.exe"),
@@ -132,7 +143,37 @@ _POSIX_FALLBACK_BINARIES: dict[str, tuple[str, ...]] = {
     "explorer": ("xdg-open",),
 }
 
-_SAFE_URI_RE = re.compile(r"^(?:ms-settings:[a-z0-9\-/]*|shell:AppsFolder\\[A-Za-z0-9._!{}\-]+)$", re.IGNORECASE)
+_SAFE_URI_RE = re.compile(
+    r"^(?:ms-settings:[a-z0-9\-/]*|shell:AppsFolder\\[A-Za-z0-9._!{}\-]+|"
+    r"spotify:|discord:|steam:|tg:|whatsapp:|slack:|obsidian:|notion:|vscode:)$",
+    re.IGNORECASE,
+)
+
+# Schemi URI ufficiali consentiti come fallback se exe/.lnk/UWP non vengono rilevati.
+_KNOWN_SAFE_PROTOCOLS: dict[str, tuple[str, str]] = {
+    "spotify": ("Spotify", "spotify:"),
+    "discord": ("Discord", "discord:"),
+    "steam": ("Steam", "steam:"),
+    "telegram": ("Telegram", "tg:"),
+    "whatsapp": ("WhatsApp", "whatsapp:"),
+    "vscode": ("Visual Studio Code", "vscode:"),
+    "settings": ("Impostazioni di Windows", "ms-settings:"),
+    "settings_sound": ("Impostazioni Audio", "ms-settings:sound"),
+    "settings_display": ("Impostazioni Schermo", "ms-settings:display"),
+    "settings_network": ("Impostazioni Rete", "ms-settings:network"),
+    "settings_bluetooth": ("Impostazioni Bluetooth", "ms-settings:bluetooth"),
+}
+
+_SOURCE_RANK = {
+    "builtin": 0,
+    "app_paths": 1,
+    "path": 2,
+    "known_dir": 3,
+    "start_menu": 4,
+    "uwp": 5,
+    "registry_uninstall": 6,
+    "protocol": 7,
+}
 
 
 def normalize_app_name(raw: str) -> str:
@@ -239,9 +280,11 @@ class WindowsAppLauncher:
         if sys.platform == "win32":
             self._discover_windows_builtins(_add)
             self._discover_windows_app_paths(_add)
+            self._discover_windows_common_dirs(_add)
             self._discover_windows_start_menu(_add)
             self._discover_windows_uninstall_registry(_add)
             self._discover_windows_uwp_start_apps(_add)
+            self._discover_windows_protocols(_add)
         else:
             for app_id, binaries in _POSIX_FALLBACK_BINARIES.items():
                 for binary in binaries:
@@ -439,65 +482,172 @@ class WindowsAppLauncher:
         except Exception:
             return
 
-    def resolve(self, query: str) -> tuple[DiscoveredApp | None, list[str]]:
+    def _discover_windows_common_dirs(self, add_fn: Any) -> None:
+        """Cerca app installate per singolo utente (es. %APPDATA%\\Spotify, Discord, WindowsApps)."""
+        appdata = os.environ.get("APPDATA", "")
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        progfiles = os.environ.get("PROGRAMFILES", "")
+        progfiles86 = os.environ.get("PROGRAMFILES(X86)", "")
+
+        explicit_candidates: list[tuple[str, str, str]] = []
+        if appdata:
+            explicit_candidates.append(("spotify", "Spotify", os.path.join(appdata, "Spotify", "Spotify.exe")))
+            explicit_candidates.append(("telegram", "Telegram", os.path.join(appdata, "Telegram Desktop", "Telegram.exe")))
+        if localappdata:
+            explicit_candidates.append(("spotify", "Spotify", os.path.join(localappdata, "Microsoft", "WindowsApps", "Spotify.exe")))
+            explicit_candidates.append(("vscode", "Visual Studio Code", os.path.join(localappdata, "Programs", "Microsoft VS Code", "Code.exe")))
+            explicit_candidates.append(("discord", "Discord", os.path.join(localappdata, "Discord", "Update.exe")))
+            discord_dir = Path(localappdata) / "Discord"
+            if discord_dir.is_dir():
+                app_dirs = sorted(
+                    (p for p in discord_dir.glob("app-*") if p.is_dir()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+                for ad in app_dirs:
+                    cand = ad / "Discord.exe"
+                    if cand.is_file():
+                        explicit_candidates.append(("discord", "Discord", str(cand)))
+                        break
+        for base in (progfiles, progfiles86):
+            if not base:
+                continue
+            explicit_candidates.extend(
+                [
+                    ("chrome", "Google Chrome", os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")),
+                    ("edge", "Microsoft Edge", os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")),
+                    ("firefox", "Mozilla Firefox", os.path.join(base, "Mozilla Firefox", "firefox.exe")),
+                    ("steam", "Steam", os.path.join(base, "Steam", "steam.exe")),
+                    ("vlc", "VLC", os.path.join(base, "VideoLAN", "VLC", "vlc.exe")),
+                    ("obs", "OBS Studio", os.path.join(base, "obs-studio", "bin", "64bit", "obs64.exe")),
+                ]
+            )
+
+        for app_id, label, exe_path in explicit_candidates:
+            if exe_path and os.path.isfile(exe_path):
+                add_fn(
+                    DiscoveredApp(
+                        id=app_id,
+                        name=label,
+                        source="known_dir",
+                        kind="exe",
+                        target=exe_path,
+                        process_hint=Path(exe_path).stem,
+                    )
+                )
+
+    def _discover_windows_protocols(self, add_fn: Any) -> None:
+        """Verifica nel registro se uno schema URI sicuro (es. spotify:) è realmente registrato."""
+        try:
+            import winreg  # type: ignore[import-not-found]
+        except Exception:
+            return
+        for app_id, (label, uri) in _KNOWN_SAFE_PROTOCOLS.items():
+            scheme = uri.split(":", 1)[0]
+            if not scheme or scheme == "ms-settings":
+                continue
+            registered = False
+            for hive, subkey in (
+                (winreg.HKEY_CURRENT_USER, rf"Software\Classes\{scheme}"),
+                (winreg.HKEY_CLASSES_ROOT, scheme),
+            ):
+                try:
+                    with winreg.OpenKey(hive, subkey) as key:
+                        try:
+                            winreg.QueryValueEx(key, "URL Protocol")
+                            registered = True
+                            break
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+            if registered and _SAFE_URI_RE.match(uri):
+                add_fn(
+                    DiscoveredApp(
+                        id=app_id,
+                        name=label,
+                        source="protocol",
+                        kind="uri",
+                        target=uri,
+                        process_hint=app_id,
+                    )
+                )
+
+    def resolve_candidates(self, query: str, *, _retried: bool = False) -> tuple[list[DiscoveredApp], list[str]]:
+        """Restituisce TUTTI i candidati ordinati per affidabilità (per fallback multi-strategia)."""
         raw = query.strip()
         if not raw:
-            return None, []
+            return [], []
         norm = normalize_app_name(raw)
         raw_low = raw.lower()
-        apps = self.discover_apps()
+        apps = self.discover_apps(force_refresh=_retried)
 
-        # 1. Match esatto per ID normalizzato o nome
+        exact: list[DiscoveredApp] = []
         for app in apps:
             if app.id == norm or app.name.lower() == norm or app.name.lower() == raw_low:
-                return app, []
+                exact.append(app)
 
-        # 2. Match su nomi eseguibili noti (es. chrome -> chrome.exe)
         if sys.platform == "win32" and norm in _WINDOWS_KNOWN_EXE_NAMES:
             for exe_name in _WINDOWS_KNOWN_EXE_NAMES[norm]:
                 resolved = shutil.which(exe_name)
                 if resolved:
-                    return (
-                        DiscoveredApp(norm, norm.title(), "path", "exe", resolved, Path(resolved).stem),
-                        [],
+                    exact.append(
+                        DiscoveredApp(norm, norm.title(), "path", "exe", resolved, Path(resolved).stem)
                     )
                 for app in apps:
                     if Path(app.target).name.lower() == exe_name:
-                        return app, []
+                        exact.append(app)
 
-        # 3. Match per prefisso o sottostringa (es. "chrome" -> "Google Chrome")
         partials = [
             app
             for app in apps
             if norm in app.name.lower() or norm in app.id or (len(app.id) >= 3 and app.id in norm)
         ]
-        if partials:
-            # Preferisci eseguibili diretti o shortcut esatti rispetto a uninstall hints
-            source_rank = {"builtin": 0, "app_paths": 1, "path": 2, "start_menu": 3, "uwp": 4, "registry_uninstall": 5}
-            partials.sort(key=lambda a: (source_rank.get(a.source, 9), len(a.name)))
-            return partials[0], [p.name for p in partials[1:5]]
 
-        # 4. Suggerimenti simili onesti
+        dedup: dict[tuple[str, str], DiscoveredApp] = {}
+        for item in (*exact, *partials):
+            dedup[(item.kind, item.target.lower())] = item
+        ordered = sorted(
+            dedup.values(),
+            key=lambda a: (0 if (a.id == norm or a.name.lower() == norm) else 1, _SOURCE_RANK.get(a.source, 9), len(a.name)),
+        )
+        if ordered:
+            return ordered, [p.name for p in ordered[1:5]]
+
+        # Cache miss: ritenta una volta con refresh completo (app appena installata o Get-StartApps lento).
+        if not _retried:
+            return self.resolve_candidates(query, _retried=True)
+
         suggestions = [
             app.name for app in apps if any(tok in app.name.lower() for tok in norm.split() if len(tok) >= 3)
         ][:5]
-        return None, suggestions
+        return [], suggestions
 
-    def launch(self, query: str, *, kill_switch: KillSwitchController | None = None) -> dict[str, Any]:
-        app, suggestions = self.resolve(query)
-        if app is None:
-            return {
-                "ok": False,
-                "status": "unavailable",
-                "error_code": "app_not_found",
-                "error": (
-                    f"Applicazione '{query}' non trovata tra le app installate sul computer."
-                    + (f" Simili rilevate: {', '.join(suggestions)}." if suggestions else "")
-                ),
-                "suggestions": suggestions,
-            }
+    def resolve(self, query: str) -> tuple[DiscoveredApp | None, list[str]]:
+        candidates, suggestions = self.resolve_candidates(query)
+        if not candidates:
+            return None, suggestions
+        return candidates[0], suggestions
 
-        existing_pids = _find_running_pids(app.process_hint or app.id)
+    @staticmethod
+    def _wait_for_process_verification(hint: str, *, max_wait_s: float = 2.4, step_s: float = 0.25) -> list[int]:
+        """Attende in modo limitato che il processo dell'app avviata risulti realmente attivo."""
+        deadline = time.monotonic() + max(0.0, max_wait_s)
+        while True:
+            pids = _find_running_pids(hint)
+            if pids or time.monotonic() >= deadline:
+                return pids
+            time.sleep(step_s)
+
+    def _try_launch_candidate(
+        self,
+        app: DiscoveredApp,
+        *,
+        kill_switch: KillSwitchController | None = None,
+        verify_wait_s: float = 2.4,
+    ) -> dict[str, Any]:
+        hint = app.process_hint or app.id
+        existing_pids = _find_running_pids(hint)
         try:
             if app.kind == "exe":
                 if not os.path.isfile(app.target):
@@ -506,6 +656,7 @@ class WindowsAppLauncher:
                         "status": "unavailable",
                         "error_code": "app_missing",
                         "error": f"Eseguibile non trovato sul disco: {app.target}",
+                        "app": app.to_dict(),
                     }
                 proc = subprocess.Popen(
                     [app.target],
@@ -525,14 +676,16 @@ class WindowsAppLauncher:
                         "error": f"'{app.name}' è terminata subito con codice di errore {exit_code}.",
                         "app": app.to_dict(),
                     }
+                running_after = [proc.pid] if exit_code is None else self._wait_for_process_verification(hint, max_wait_s=verify_wait_s)
                 return {
                     "ok": True,
                     "status": "succeeded",
                     "app": app.to_dict(),
-                    "pid": proc.pid,
+                    "method": f"{app.source}:{app.kind}",
+                    "pid": proc.pid if exit_code is None else (running_after[0] if running_after else None),
                     "already_running": bool(existing_pids),
                     "existing_pids": existing_pids,
-                    "verified": exit_code is None or bool(_find_running_pids(app.process_hint or app.id)),
+                    "verified": exit_code is None or bool(running_after),
                 }
 
             if sys.platform == "win32" and app.kind in ("lnk", "uri", "uwp"):
@@ -542,6 +695,7 @@ class WindowsAppLauncher:
                         "status": "unavailable",
                         "error_code": "shortcut_missing",
                         "error": f"Collegamento non trovato: {app.target}",
+                        "app": app.to_dict(),
                     }
                 if app.kind in ("uri", "uwp") and not _SAFE_URI_RE.match(app.target):
                     return {
@@ -549,17 +703,18 @@ class WindowsAppLauncher:
                         "status": "denied",
                         "error_code": "unsafe_app_target",
                         "error": "Target URI/UWP non consentito dalle regole di sicurezza.",
+                        "app": app.to_dict(),
                     }
                 os.startfile(app.target)  # type: ignore[attr-defined]
-                time.sleep(0.35)
-                running_after = _find_running_pids(app.process_hint or app.id)
+                running_after = self._wait_for_process_verification(hint, max_wait_s=verify_wait_s) if hint else []
                 return {
                     "ok": True,
                     "status": "succeeded",
                     "app": app.to_dict(),
+                    "method": f"{app.source}:{app.kind}",
                     "pid": running_after[0] if running_after else None,
                     "already_running": bool(existing_pids),
-                    "verified": bool(running_after) or app.kind in ("uri", "uwp"),
+                    "verified": bool(running_after) or app.kind == "uri" and app.target.lower().startswith("ms-settings:"),
                 }
 
             return {
@@ -567,6 +722,7 @@ class WindowsAppLauncher:
                 "status": "unavailable",
                 "error_code": "unsupported_platform",
                 "error": f"Lancio '{app.kind}' supportato solo su Windows 11.",
+                "app": app.to_dict(),
             }
         except OSError as exc:
             return {
@@ -577,6 +733,48 @@ class WindowsAppLauncher:
                 "app": app.to_dict(),
             }
 
+    def launch(self, query: str, *, kill_switch: KillSwitchController | None = None) -> dict[str, Any]:
+        candidates, suggestions = self.resolve_candidates(query)
+        if not candidates:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error_code": "app_not_found",
+                "error": (
+                    f"Applicazione '{query}' non trovata tra le app installate sul computer."
+                    + (f" Simili rilevate: {', '.join(suggestions)}." if suggestions else "")
+                ),
+                "suggestions": suggestions,
+            }
+
+        attempts: list[dict[str, Any]] = []
+        last_error: dict[str, Any] | None = None
+        for idx, cand in enumerate(candidates[:4]):
+            res = self._try_launch_candidate(
+                cand,
+                kill_switch=kill_switch,
+                verify_wait_s=2.4 if idx == 0 else 1.8,
+            )
+            attempts.append(
+                {
+                    "method": f"{cand.source}:{cand.kind}",
+                    "target": cand.target,
+                    "ok": bool(res.get("ok")),
+                    "error_code": res.get("error_code"),
+                }
+            )
+            if res.get("ok"):
+                res["method"] = f"{cand.source}:{cand.kind}"
+                res["attempts"] = attempts
+                res["fallback_used"] = idx > 0
+                return res
+            last_error = res
+
+        assert last_error is not None
+        last_error["attempts"] = attempts
+        last_error["suggestions"] = suggestions
+        return last_error
+
     def focus_or_launch(self, query: str, *, kill_switch: KillSwitchController | None = None) -> dict[str, Any]:
         """Se l'app è già aperta su Windows 11 porta la finestra in primo piano; altrimenti la avvia."""
         if sys.platform == "win32":
@@ -584,6 +782,7 @@ class WindowsAppLauncher:
             app, _ = self.resolve(query)
             needle = (app.name if app else query).strip().lower()
             hint = (app.process_hint if app else norm).strip().lower()
+            target_pids = set(_find_running_pids(hint or norm))
             try:
                 import ctypes
                 from ctypes import wintypes
@@ -604,7 +803,13 @@ class WindowsAppLauncher:
                             user32.GetWindowTextW(hwnd, buf, length + 1)
                             title = buf.value.strip()
                             low = title.lower()
-                            if (needle and needle in low) or (hint and len(hint) >= 3 and hint in low):
+                            pid_val = wintypes.DWORD(0)
+                            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+                            pid_match = bool(target_pids and int(pid_val.value) in target_pids)
+                            title_match = bool(
+                                (needle and needle in low) or (hint and len(hint) >= 3 and hint in low)
+                            )
+                            if pid_match or title_match:
                                 matched_hwnd = int(hwnd)
                                 matched_title = title
                                 return False
@@ -620,6 +825,7 @@ class WindowsAppLauncher:
                         "status": "succeeded",
                         "focused_existing": True,
                         "already_running": True,
+                        "method": "win32:focus_existing",
                         "hwnd": matched_hwnd,
                         "window_title": matched_title,
                         "app": app.to_dict() if app else {"id": norm, "name": query},
