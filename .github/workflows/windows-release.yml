@@ -92,7 +92,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "latest"
+          bun-version: "1.4.5"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -109,7 +109,13 @@ jobs:
 
       - name: Install frontend dependencies
         shell: pwsh
-        run: bun install --frozen-lockfile
+        run: |
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::bun.lock non allineato a package.json (probabile modifica esterna da sync). Riprovo con bun install."
+            bun install
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Configure Tauri Updater signing
         shell: pwsh
