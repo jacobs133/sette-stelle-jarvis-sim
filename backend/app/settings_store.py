@@ -38,6 +38,7 @@ _ALLOWED_VOICE_MODES = frozenset({"push_to_talk", "wake_word", "continuous"})
 _ALLOWED_LOG_LEVELS = frozenset({"off", "errors", "metadata"})
 _ALLOWED_ROUTER_MODES = frozenset({"auto", "speed", "quality", "manual"})
 _ALLOWED_VOICE_DEVICES = frozenset({"cpu", "cuda", "auto"})
+_ALLOWED_AUTONOMY_MODES = frozenset({"conservative", "balanced", "autonomous"})
 
 DEFAULT_ROUTER_SETTINGS: dict[str, Any] = {
     "enabled": True,
@@ -112,6 +113,9 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "microphone_device_id": "",
     "voice_max_audio_seconds": 30,
     "vad_threshold": 0.5,
+    "wake_word_threshold": 0.35,
+    "follow_up_window_s": 18.0,
+    "autonomy_mode": "balanced",
     "chat_show_memory_hint": True,
     "chat_history_window": 0,  # 0 = invia tutta la cronologia disponibile (con budgeting backend)
     "router": dict(DEFAULT_ROUTER_SETTINGS),
@@ -321,6 +325,8 @@ def validate_app_settings(raw: dict[str, Any], *, base: dict[str, Any] | None = 
         merged["voice_mode"] = str(raw["voice_mode"])
     if "logging" in raw and str(raw["logging"]) in _ALLOWED_LOG_LEVELS:
         merged["logging"] = str(raw["logging"])
+    if "autonomy_mode" in raw and str(raw["autonomy_mode"]).strip().lower() in _ALLOWED_AUTONOMY_MODES:
+        merged["autonomy_mode"] = str(raw["autonomy_mode"]).strip().lower()
 
     # Campi stringa liberi con trim e lunghezza sensata.
     str_limits = {
@@ -367,6 +373,14 @@ def validate_app_settings(raw: dict[str, Any], *, base: dict[str, Any] | None = 
         merged["tts_volume"] = round(_clamp_float(raw["tts_volume"], 0.0, 1.0, float(merged["tts_volume"])), 2)
     if "vad_threshold" in raw:
         merged["vad_threshold"] = round(_clamp_float(raw["vad_threshold"], 0.05, 0.95, float(merged["vad_threshold"])), 2)
+    if "wake_word_threshold" in raw:
+        merged["wake_word_threshold"] = round(
+            _clamp_float(raw["wake_word_threshold"], 0.15, 0.95, float(merged["wake_word_threshold"])), 2
+        )
+    if "follow_up_window_s" in raw:
+        merged["follow_up_window_s"] = round(
+            _clamp_float(raw["follow_up_window_s"], 5.0, 120.0, float(merged["follow_up_window_s"])), 1
+        )
     if "voice_max_audio_seconds" in raw:
         merged["voice_max_audio_seconds"] = _clamp_int(
             raw["voice_max_audio_seconds"], 5, 300, int(merged["voice_max_audio_seconds"])

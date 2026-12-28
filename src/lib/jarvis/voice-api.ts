@@ -48,6 +48,8 @@ export interface WakeWordDetectDto {
   threshold?: number | undefined;
   provider?: string | undefined;
   reason?: string | undefined;
+  blocked_by?: string[] | undefined;
+  detail?: string | undefined;
   frames_processed?: number | undefined;
   model_labels?: string[] | undefined;
   session?: VoiceSessionStateDto | null | undefined;

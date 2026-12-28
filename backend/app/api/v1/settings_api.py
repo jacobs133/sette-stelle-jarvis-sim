@@ -75,6 +75,7 @@ def _apply_live_settings(request: Request, saved: dict[str, Any], patch: dict[st
             approval_ttl_seconds=int(sec.get("approval_ttl_seconds", 300)),
             allowed_roots=list(sec.get("allowed_roots") or []),
             default_confirmations=bool(saved.get("confirmations", True)),
+            autonomy_mode=str(saved.get("autonomy_mode", "balanced")) if "autonomy_mode" in patch else None,
         )
 
     coord = getattr(request.app.state, "gpu_lease_coordinator", None)
@@ -85,6 +86,35 @@ def _apply_live_settings(request: Request, saved: dict[str, Any], patch: dict[st
             default_ttl_seconds=res.get("default_lease_ttl_seconds"),
             default_wait_timeout_seconds=res.get("default_wait_timeout_seconds"),
             priorities=res.get("priorities") if isinstance(res.get("priorities"), dict) else None,
+        )
+
+    ww = getattr(request.app.state, "wake_word_engine", None)
+    if ww is not None and "wake_word_threshold" in patch:
+        try:
+            ww.configure(threshold=float(saved.get("wake_word_threshold", 0.35)))
+        except (TypeError, ValueError):
+            pass
+
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    if tm is not None and any(k in patch for k in ("voice", "microphone", "voice_mode", "wake_word", "follow_up_window_s")):
+        next_mode = saved.get("voice_mode") if "voice_mode" in patch else None
+        next_wake: bool | None = None
+        if "wake_word" in patch and isinstance(saved.get("wake_word"), bool):
+            next_wake = saved["wake_word"]
+        elif next_mode in {"push_to_talk", "wake_word", "continuous"}:
+            next_wake = next_mode == "wake_word"
+        follow_s: float | None = None
+        if "follow_up_window_s" in patch:
+            try:
+                follow_s = float(saved.get("follow_up_window_s", 18.0))
+            except (TypeError, ValueError):
+                follow_s = None
+        tm.configure(
+            mode=next_mode if next_mode in {"push_to_talk", "wake_word", "continuous"} else None,
+            voice_enabled=bool(saved["voice"]) if "voice" in patch and isinstance(saved.get("voice"), bool) else None,
+            mic_enabled=bool(saved["microphone"]) if "microphone" in patch and isinstance(saved.get("microphone"), bool) else None,
+            wake_word_enabled=next_wake,
+            follow_up_window_s=follow_s,
         )
 
     audit = getattr(request.app.state, "audit_service", None)

@@ -38,6 +38,7 @@ class GrantCreatePayload(BaseModel):
     risk_level: Literal["low", "medium", "high"] = "low"
     agent_id: str | None = Field(default=None, max_length=80)
     expires_in_seconds: int | None = Field(default=None, ge=1, le=30 * 86400)
+    persistent: bool = False
     max_uses: int | None = Field(default=None, ge=1, le=10000)
     note: str | None = Field(default=None, max_length=300)
 
@@ -117,6 +118,7 @@ async def create_grant(payload: GrantCreatePayload, request: Request) -> dict[st
             risk_level=payload.risk_level,
             agent_id=payload.agent_id,
             expires_in_seconds=payload.expires_in_seconds,
+            persistent=payload.persistent,
             max_uses=payload.max_uses,
             note=payload.note,
             granted_by="user_ui",

@@ -138,7 +138,7 @@ export function TasksPage() {
   return (
     <div className="page">
       <PageHeading
-        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.4.4"
+        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.4.5"
         title="Attività"
         description="Task reali salvati in operations.db con avanzamento percentuale, modelli utilizzati, verifiche e collaborazione tra specialisti."
       />

@@ -108,6 +108,47 @@ def create_app(
 
     app_settings_store = AppSettingsStore(active_settings.resolve_app_settings_path())
     consolidated_values = app_settings_store.load()
+    voice_cfg_path = active_settings.resolve_voice_config_path()
+    voice_json_invalid = False
+    if voice_cfg_path is not None and voice_cfg_path.is_file():
+        try:
+            voice_json_invalid = voice_cfg_path.stat().st_size == 0
+        except OSError:
+            voice_json_invalid = True
+    if settings is None and (voice_cfg_path is None or not voice_cfg_path.is_file() or voice_json_invalid):
+        fallback_voice_updates: dict[str, object] = {}
+        if isinstance(consolidated_values.get("voice"), bool):
+            fallback_voice_updates["voice_enabled"] = consolidated_values["voice"]
+        vm = consolidated_values.get("voice_mode")
+        if vm in {"push_to_talk", "wake_word", "continuous"}:
+            fallback_voice_updates["voice_mode"] = vm
+        for flat_src, settings_dst in (
+            ("voice_language", "voice_language"),
+            ("tts_voice", "voice_tts_voice"),
+            ("tts_speed", "voice_tts_speed"),
+            ("tts_volume", "voice_tts_volume"),
+            ("microphone_device_id", "voice_microphone_device_id"),
+            ("voice_max_audio_seconds", "voice_max_audio_seconds"),
+            ("vad_threshold", "voice_vad_threshold"),
+        ):
+            if flat_src in consolidated_values and consolidated_values[flat_src] is not None:
+                fallback_voice_updates[settings_dst] = consolidated_values[flat_src]
+        ve = consolidated_values.get("voice_engine")
+        if isinstance(ve, dict):
+            for src_k, dst_k in (
+                ("stt_provider", "voice_stt_provider"),
+                ("tts_provider", "voice_tts_provider"),
+                ("vad_provider", "voice_vad_provider"),
+                ("stt_model", "voice_stt_model"),
+                ("device", "voice_device"),
+            ):
+                if ve.get(src_k):
+                    fallback_voice_updates[dst_k] = ve[src_k]
+        if fallback_voice_updates:
+            try:
+                active_settings = active_settings.model_copy(update=fallback_voice_updates)
+            except Exception:
+                pass
     res_cfg = consolidated_values.get("resources") if isinstance(consolidated_values.get("resources"), dict) else {}
     sec_cfg = consolidated_values.get("security") if isinstance(consolidated_values.get("security"), dict) else {}
 
@@ -148,6 +189,7 @@ def create_app(
         internet_enabled=bool(sec_cfg.get("internet_enabled", False)),
         approval_ttl_seconds=int(sec_cfg.get("approval_ttl_seconds", 300)),
         default_confirmations=bool(consolidated_values.get("confirmations", True)),
+        autonomy_mode=str(consolidated_values.get("autonomy_mode", "balanced")),
     )
 
     if model_router is not None:
@@ -289,12 +331,18 @@ def create_app(
 
     # F6: Wake Word locale CPU («Jarvis»), Turn Manager (3 modalità) & Proactivity
     wake_models_dir = (resolved_data_dir / "voice_models" / "wakeword") if resolved_data_dir is not None else None
-    active_wake_word = LocalWakeWordEngine(models_dir=wake_models_dir)
+    persisted_ww_threshold = float(consolidated_values.get("wake_word_threshold", 0.35))
+    persisted_follow_up_s = float(consolidated_values.get("follow_up_window_s", 18.0))
+    active_wake_word = LocalWakeWordEngine(
+        models_dir=wake_models_dir,
+        threshold=persisted_ww_threshold,
+    )
     active_turn_manager = VoiceTurnManager(
         mode=active_settings.voice_mode,
         voice_enabled=active_settings.voice_enabled,
         mic_enabled=bool(consolidated_values.get("microphone", True)),
         wake_word_enabled=active_settings.voice_mode == "wake_word",
+        follow_up_window_s=persisted_follow_up_s,
     )
     active_kill_switch.register_hook("voice_turn_manager", lambda reason: active_turn_manager.mute_emergency(reason))
     active_proactive = ProactiveEngine(

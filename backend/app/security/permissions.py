@@ -155,8 +155,17 @@ DIRECT_USER_CHAT_ALLOWLIST: frozenset[str] = frozenset(
         "os.screen_read",
         "system.read",
         "system.process_list",
+        "fs.list",
+        "fs.read",
+        "fs.search",
+        "fs.find_duplicates",
+        "dev.inspect",
+        "dev.git_status",
+        "dev.git_diff",
     }
 )
+
+_VALID_AUTONOMY_MODES = frozenset({"conservative", "balanced", "autonomous"})
 
 DEFAULT_POLICIES: tuple[dict[str, Any], ...] = (
     {
@@ -356,6 +365,7 @@ class PermissionManager:
         internet_enabled: bool = False,
         approval_ttl_seconds: int = 300,
         default_confirmations: bool = True,
+        autonomy_mode: str = "balanced",
     ) -> None:
         self._ops = ops_store
         self._audit = audit
@@ -364,6 +374,8 @@ class PermissionManager:
         self._internet_enabled = internet_enabled
         self._approval_ttl_seconds = max(30, min(3600, approval_ttl_seconds))
         self._default_confirmations = default_confirmations
+        clean_mode = str(autonomy_mode or "balanced").strip().lower()
+        self._autonomy_mode = clean_mode if clean_mode in _VALID_AUTONOMY_MODES else "balanced"
         self._lock = threading.RLock()
         self._rate_windows: dict[str, deque[float]] = {}
 
@@ -386,6 +398,10 @@ class PermissionManager:
     def approval_ttl_seconds(self) -> int:
         return self._approval_ttl_seconds
 
+    @property
+    def autonomy_mode(self) -> str:
+        return self._autonomy_mode
+
     def configure(
         self,
         *,
@@ -393,6 +409,7 @@ class PermissionManager:
         approval_ttl_seconds: int | None = None,
         allowed_roots: list[str] | None = None,
         default_confirmations: bool | None = None,
+        autonomy_mode: str | None = None,
     ) -> None:
         with self._lock:
             if internet_enabled is not None:
@@ -401,6 +418,10 @@ class PermissionManager:
                 self._approval_ttl_seconds = max(30, min(3600, int(approval_ttl_seconds)))
             if default_confirmations is not None:
                 self._default_confirmations = bool(default_confirmations)
+            if autonomy_mode is not None:
+                clean_mode = str(autonomy_mode).strip().lower()
+                if clean_mode in _VALID_AUTONOMY_MODES:
+                    self._autonomy_mode = clean_mode
             if allowed_roots is not None:
                 self._path_guard.update_allowed_roots(allowed_roots)
 
@@ -556,6 +577,7 @@ class PermissionManager:
         agent_id: str | None = None,
         session_id: str | None = None,
         expires_in_seconds: int | None = None,
+        persistent: bool = False,
         max_uses: int | None = None,
         note: str | None = None,
         granted_by: str = "user_ui",
@@ -615,8 +637,8 @@ class PermissionManager:
             if expires_in_seconds <= 0:
                 raise PermissionError("expires_in_seconds deve essere positivo.")
             expires_at = (_utc_now() + timedelta(seconds=min(expires_in_seconds, 30 * 86400))).isoformat()
-        elif clean_risk == "medium":
-            # Default prudenziale: i grant MEDIUM scadono automaticamente dopo 24 ore.
+        elif clean_risk == "medium" and not persistent:
+            # Default prudenziale se non richiesto esplicitamente come grant persistente.
             expires_at = (_utc_now() + timedelta(hours=24)).isoformat()
 
         if max_uses is not None and max_uses <= 0:
@@ -949,7 +971,7 @@ class PermissionManager:
         if updated is None:
             raise PermissionError("Impossibile aggiornare la richiesta di approvazione.")
 
-        # Se l'utente ha scelto allow_always su una richiesta NON-HIGH e NON-tainted, crea un grant limitato.
+        # Se l'utente ha scelto allow_always su una richiesta NON-HIGH e NON-tainted, crea un grant persistente.
         if approve and allow_always and risk in {"low", "medium"} and not approval.get("tainted"):
             if approval["scope"] not in {"shell", "security"}:
                 self.create_grant(
@@ -957,6 +979,7 @@ class PermissionManager:
                     target_pattern=approval["target_summary"],
                     risk_level=risk,
                     agent_id=approval["agent_id"],
+                    persistent=(self._autonomy_mode in {"balanced", "autonomous"}),
                     granted_by=decided_by,
                     note=note or f"Grant da approvazione {approval_id}",
                 )
@@ -1458,6 +1481,7 @@ class PermissionManager:
             "internet_enabled": self._internet_enabled,
             "approval_ttl_seconds": self._approval_ttl_seconds,
             "default_confirmations": self._default_confirmations,
+            "autonomy_mode": self._autonomy_mode,
             "allowed_roots": self._path_guard.allowed_roots,
             "denied_paths": self._path_guard.denied_paths,
             "policy_count": len(policies),

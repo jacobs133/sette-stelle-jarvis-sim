@@ -657,9 +657,11 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
                 return;
               }
               if (res.reason === "privacy_or_mic_disabled") {
-                setVoiceError(
-                  "Wake Word bloccata dalle impostazioni di privacy/microfono. Verifica che 'Attiva assistente vocale' e la modalità 'Wake Word' siano abilitati.",
-                );
+                const detail =
+                  res.detail ||
+                  "Wake Word bloccata dalle impostazioni di privacy/microfono. Verifica che 'Attiva assistente vocale locale', 'Consenti microfono locale' e la modalità 'Wake Word' siano abilitati.";
+                setVoiceError(detail);
+                setWakeDiagnostics((prev) => ({ ...prev, lastError: detail }));
                 void stopWakeWordListener();
                 return;
               }
@@ -786,6 +788,9 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     refreshVoiceHealth,
     refreshWakeWordStatus,
     verifyWakeWord,
-    clearVoiceError: () => setVoiceError(""),
+    clearVoiceError: () => {
+      setVoiceError("");
+      setWakeDiagnostics((prev) => (prev.lastError ? { ...prev, lastError: "" } : prev));
+    },
   };
 }

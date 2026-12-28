@@ -141,17 +141,81 @@ _COMPUTER_ACTION_CUE_RE = re.compile(
 )
 
 _DISCOVERY_SYSTEM_PROMPT = (
-    "Sei il pianificatore locale di azioni PC per JARVIS su Windows 11. "
-    "Ricevi la richiesta dell'utente e il catalogo REALE degli strumenti disponibili. "
-    "Restituisci ESCLUSIVAMENTE un array JSON (nessun testo extra) di 0..3 azioni da eseguire:\n"
-    '[{"tool": "<nome_esatto_nel_catalogo>", "args": {<parametri>}, "reason": "<motivo breve>"}]\n'
+    "Sei il motore di ragionamento operativo locale di JARVIS su Windows 11. "
+    "Comprendi l'obiettivo reale dell'utente considerando significato semantico, richieste indirette, "
+    "espressioni colloquiali, riferimenti contestuali (es. 'aprilo', 'quello di prima', 'più basso') "
+    "e il catalogo REALE degli strumenti disponibili.\n"
+    "Restituisci ESCLUSIVAMENTE un array JSON (nessun testo extra) di 0..4 azioni ordinate:\n"
+    '[{"tool": "<nome_esatto_nel_catalogo>", "args": {<parametri>}, "reason": "<obiettivo breve>"}]\n'
     "Regole obbligatorie:\n"
+    "- Ragiona sull'obiettivo finale, non su singole parole chiave.\n"
     "- Usa SOLO nomi di tool presenti esattamente nel catalogo.\n"
-    "- Preferisci sempre tool specifici LOW/MEDIUM (es. os.open_app, os.app_action, os.media_control, "
-    "os.screen_read, fs.search, fs.list) prima di tool HIGH (os.powershell, os.ui_automation, os.input_control, os.close_app).\n"
-    "- Se la richiesta è puramente conversazionale e non richiede azioni sul PC, restituisci [].\n"
+    "- Preferisci sempre tool specifici LOW/MEDIUM (os.open_app, os.app_action, os.media_control, "
+    "os.screen_read, os.list_windows, os.list_apps, fs.search, fs.list, fs.read, system.read) "
+    "prima di tool HIGH (os.powershell, os.ui_automation, os.input_control, os.close_app, os.clipboard).\n"
+    "- Se la richiesta è puramente conversazionale, creativa o informativa senza necessità di agire sul PC, restituisci [].\n"
+    "- Se l'utente fa riferimento a un'app, file o azione citata nei turni precedenti, risolvi il riferimento usando il contesto.\n"
     "- Non inventare parametri non previsti dallo schema."
 )
+
+_RECOVERY_SYSTEM_PROMPT = (
+    "Sei il modulo di adattamento errori di JARVIS su Windows 11. "
+    "Un tentativo precedente sul computer è fallito. Analizza la causa probabile, i suggerimenti/tentativi restituiti "
+    "e il catalogo REALE degli strumenti disponibili.\n"
+    "Proponi al massimo 1 azione alternativa sicura per raggiungere comunque l'obiettivo dell'utente, "
+    "oppure restituisci [] se non esiste un metodo sicuro alternativo.\n"
+    "Restituisci ESCLUSIVAMENTE un array JSON:\n"
+    '[{"tool": "<nome_esatto_nel_catalogo>", "args": {<parametri>}, "reason": "<perché questa alternativa risolve il problema>"}]\n'
+    "Regole obbligatorie:\n"
+    "- Non ripetere lo stesso identico tentativo fallito.\n"
+    "- Se sono presenti 'suggestions' simili (es. nome reale dell'app installata), usale per correggere i parametri.\n"
+    "- Usa SOLO nomi presenti esattamente nel catalogo.\n"
+    "- Se serve prima osservare lo stato (es. os.list_apps, os.list_windows, os.screen_read), fallo come passo sicuro LOW."
+)
+
+_TRIVIAL_CHAT_RE = re.compile(
+    r"^\s*(?:ciao|salve|buongiorno|buonasera|buonanotte|hey|ehi|hi|hello|grazie|grazie\s+mille|"
+    r"prego|ok|okay|va\s+bene|perfetto|capito|d['’]accordo|arrivederci|a\s+presto|no|s[ìi]|bene|tutto\s+bene)"
+    r"[!.?\s]*$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(slots=True)
+class ReasoningContext:
+    """Contesto semantico completo fornito al motore di ragionamento universale."""
+
+    history: list[dict[str, str]] = field(default_factory=list)
+    memory_summary: str = ""
+    allowed_roots: list[str] = field(default_factory=list)
+    recent_tools: list[str] = field(default_factory=list)
+    system_hints: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ExecutionOutcome:
+    """Esito verificabile di un singolo passaggio operativo."""
+
+    tool: str
+    args: dict[str, Any]
+    status: str  # "succeeded" | "partial" | "failed" | "awaiting_approval" | "impossible"
+    summary: str = ""
+    error: str = ""
+    attempt: int = 1
+    adapted_from: str | None = None
+    data: Any = None
+    approval_id: str | None = None
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        return {
+            "tool": self.tool,
+            "args": self.args,
+            "status": self.status,
+            "summary": self.summary[:240],
+            "error": self.error[:240],
+            "attempt": self.attempt,
+            "adapted_from": self.adapted_from,
+        }
 
 
 @dataclass(slots=True)
@@ -269,10 +333,64 @@ def strip_window_qualifiers(raw: str) -> str:
 
 
 def looks_like_computer_request(text: str) -> bool:
-    """Heuristica veloce per evitare chiamate LLM extra su pura conversazione."""
+    """Heuristica rapida di compatibilità per cue espliciti sul PC."""
     if not text or len(text.strip()) < 4:
         return False
     return bool(_COMPUTER_ACTION_CUE_RE.search(text))
+
+
+def should_consult_planner(text: str, history: Sequence[Any] | None = None) -> bool:
+    """Determina se consultare il motore di ragionamento semantico (senza dipendere da sole keyword).
+
+    Esclude soltanto saluti banali/conferme monosillabiche prive di intento operativo così da non
+    rallentare scambi triviali, lasciando passare espressioni colloquiali, indirette, nuove o
+    riferimenti contestuali al turno precedente.
+    """
+    cleaned = (text or "").strip()
+    if len(cleaned) < 3:
+        return False
+    if _TRIVIAL_CHAT_RE.match(cleaned):
+        return False
+    if looks_like_computer_request(cleaned):
+        return True
+    # Domande enciclopediche/creative pure senza contesto operativo recente restano al modello conversazionale,
+    # mentre verbi d'azione, imperativi, richieste indirette ("ho bisogno di...", "vorrei...", "mi serve...")
+    # o riferimenti pronominali ("aprilo", "chiudilo", "fallo") passano sempre al ragionamento semantico.
+    has_prior_context = bool(history)
+    if has_prior_context and len(cleaned) <= 120:
+        return True
+    low = cleaned.lower()
+    low_no_greet = re.sub(
+        r"^(?:(?:ciao|salve|buongiorno|buonasera|hey|ehi|hi|hello|jarvis)[,!\s]+)+",
+        "",
+        low,
+    ).strip()
+    pure_theory_prefix = (
+        "spiegami ",
+        "cosa significa ",
+        "cos'è ",
+        "cos'e ",
+        "chi era ",
+        "chi è ",
+        "chi e ",
+        "definisci ",
+        "scrivi una poesia",
+        "scrivi un racconto",
+        "scrivi una storia",
+        "raccontami una storia",
+        "raccontami un racconto",
+        "raccontami una barzelletta",
+        "dimmi una barzelletta",
+        "traduci ",
+        "riassumi questa frase",
+        "tell me a story",
+        "tell me a joke",
+    )
+    if (low.startswith(pure_theory_prefix) or low_no_greet.startswith(pure_theory_prefix)) and not any(
+        tok in low for tok in ("pc", "schermo", "file", "cartella", "app", "finestra", "sistema", "disco", "memoria")
+    ):
+        return False
+    return True
 
 
 def extract_json_array(raw_text: str) -> list[dict[str, Any]]:
@@ -330,47 +448,24 @@ def build_tool_catalog(registry: Any, *, max_tools: int = 32) -> list[dict[str, 
 
 
 class UniversalComputerPlanner:
-    """Dynamic Action Discovery guidata dal modello AI locale sui tool reali registrati."""
+    """Motore locale di ragionamento semantico, pianificazione e adattamento su tool reali."""
 
-    def __init__(self, *, max_actions: int = 3) -> None:
-        self._max_actions = max(1, min(5, max_actions))
+    def __init__(self, *, max_actions: int = 4) -> None:
+        self._max_actions = max(1, min(6, max_actions))
 
-    async def discover_actions(
+    def _validate_actions(
         self,
-        text: str,
+        raw_reply: str,
         *,
-        registry: Any | None,
-        provider: Any | None,
-        max_actions: int | None = None,
+        registry: Any,
+        valid_names: set[str],
+        limit: int,
+        source: str,
+        exclude_keys: set[tuple[str, str]] | None = None,
     ) -> list[PlannedAction]:
-        """Interroga il modello locale per scoprire azioni compatibili col ToolRegistry reale."""
-        if registry is None or provider is None or not hasattr(provider, "generate"):
-            return []
-        if not looks_like_computer_request(text):
-            return []
-
-        catalog = build_tool_catalog(registry)
-        if not catalog:
-            return []
-
-        # Solo i nomi realmente esistenti nel registro possono essere accettati
-        valid_names = {entry["name"] for entry in catalog}
-        limit = max(1, min(5, max_actions or self._max_actions))
-
-        user_prompt = (
-            f"Richiesta utente:\n{text.strip()[:500]}\n\n"
-            f"Catalogo tool reali:\n{json.dumps(catalog, ensure_ascii=False)}"
-        )
-        req = _build_generation_request(_DISCOVERY_SYSTEM_PROMPT, user_prompt)
-        try:
-            gen_result = await provider.generate(req)
-        except Exception:
-            return []
-
-        raw_reply = str(getattr(gen_result, "text", "") or "")
         items = extract_json_array(raw_reply)
         planned: list[PlannedAction] = []
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, str]] = set(exclude_keys or ())
         for entry in items:
             if len(planned) >= limit:
                 break
@@ -388,16 +483,145 @@ class UniversalComputerPlanner:
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
-            reason = str(entry.get("reason") or f"Azione scoperta dinamicamente per '{tool_name}'.").strip()[:200]
+            reason = str(entry.get("reason") or f"Azione pianificata per '{tool_name}'.").strip()[:220]
             planned.append(
                 PlannedAction(
                     tool=tool_name,
                     args=dict(args),
                     reason=reason,
-                    source="llm_discovery",
+                    source=source,
                 )
             )
         return planned
+
+    async def plan_goal(
+        self,
+        text: str,
+        *,
+        registry: Any | None,
+        provider: Any | None,
+        context: ReasoningContext | None = None,
+        max_actions: int | None = None,
+        force: bool = False,
+    ) -> list[PlannedAction]:
+        """Interpreta semanticamente l'obiettivo considerando contesto, memoria e stato reale."""
+        if registry is None or provider is None or not hasattr(provider, "generate"):
+            return []
+        history = context.history if context is not None else []
+        if not force and not should_consult_planner(text, history):
+            return []
+
+        catalog = build_tool_catalog(registry)
+        if not catalog:
+            return []
+
+        valid_names = {entry["name"] for entry in catalog}
+        limit = max(1, min(6, max_actions or self._max_actions))
+
+        prompt_parts: list[str] = [f"Obiettivo / richiesta attuale dell'utente:\n{text.strip()[:700]}"]
+        if context is not None:
+            if context.history:
+                recent = [
+                    f"{m.get('role', 'user')}: {str(m.get('content', ''))[:260]}"
+                    for m in context.history[-6:]
+                    if str(m.get("content", "")).strip()
+                ]
+                if recent:
+                    prompt_parts.append("Contesto conversazionale recente:\n" + "\n".join(recent))
+            if context.memory_summary.strip():
+                prompt_parts.append(f"Preferenze/ricordi rilevanti:\n{context.memory_summary.strip()[:500]}")
+            if context.allowed_roots:
+                prompt_parts.append(
+                    "Cartelle autorizzate in PathGuard:\n" + ", ".join(context.allowed_roots[:8])
+                )
+            if context.system_hints:
+                prompt_parts.append(
+                    "Contesto di sistema attuale:\n" + json.dumps(context.system_hints, ensure_ascii=False)[:600]
+                )
+        prompt_parts.append(f"Catalogo tool reali:\n{json.dumps(catalog, ensure_ascii=False)}")
+
+        req = _build_generation_request(_DISCOVERY_SYSTEM_PROMPT, "\n\n".join(prompt_parts))
+        try:
+            gen_result = await provider.generate(req)
+        except Exception:
+            return []
+
+        raw_reply = str(getattr(gen_result, "text", "") or "")
+        return self._validate_actions(
+            raw_reply,
+            registry=registry,
+            valid_names=valid_names,
+            limit=limit,
+            source="semantic_reasoning",
+        )
+
+    async def discover_actions(
+        self,
+        text: str,
+        *,
+        registry: Any | None,
+        provider: Any | None,
+        max_actions: int | None = None,
+    ) -> list[PlannedAction]:
+        """Wrapper compatibile con la firma precedente."""
+        return await self.plan_goal(
+            text,
+            registry=registry,
+            provider=provider,
+            max_actions=max_actions,
+            force=looks_like_computer_request(text),
+        )
+
+    async def replan_after_failure(
+        self,
+        goal_text: str,
+        *,
+        failed_action: PlannedAction,
+        error_summary: str,
+        tool_data: Any = None,
+        registry: Any | None,
+        provider: Any | None,
+        tried_keys: set[tuple[str, str]] | None = None,
+    ) -> list[PlannedAction]:
+        """Ragionamento adattivo: analizza un fallimento reale e propone al massimo 1 strategia alternativa."""
+        if registry is None or provider is None or not hasattr(provider, "generate"):
+            return []
+        catalog = build_tool_catalog(registry)
+        if not catalog:
+            return []
+        valid_names = {entry["name"] for entry in catalog}
+        failed_key = (
+            failed_action.tool.strip().lower(),
+            json.dumps(failed_action.args, sort_keys=True, ensure_ascii=False),
+        )
+        excluded = set(tried_keys or ())
+        excluded.add(failed_key)
+
+        payload_hint = ""
+        if isinstance(tool_data, dict) and tool_data:
+            safe_preview = json.dumps(tool_data, ensure_ascii=False)[:900]
+            payload_hint = f"\nDati/suggerimenti restituiti dal tool:\n{safe_preview}"
+
+        user_prompt = (
+            f"Obiettivo utente:\n{goal_text.strip()[:500]}\n\n"
+            f"Tentativo fallito:\n{json.dumps({'tool': failed_action.tool, 'args': failed_action.args, 'error': error_summary[:300]}, ensure_ascii=False)}"
+            f"{payload_hint}\n\n"
+            f"Catalogo tool reali:\n{json.dumps(catalog, ensure_ascii=False)}"
+        )
+        req = _build_generation_request(_RECOVERY_SYSTEM_PROMPT, user_prompt)
+        try:
+            gen_result = await provider.generate(req)
+        except Exception:
+            return []
+        raw_reply = str(getattr(gen_result, "text", "") or "")
+        return self._validate_actions(
+            raw_reply,
+            registry=registry,
+            valid_names=valid_names,
+            limit=1,
+            source="adaptive_recovery",
+            exclude_keys=excluded,
+        )
 
 
 def _build_generation_request(system_prompt: str, user_prompt: str) -> Any:

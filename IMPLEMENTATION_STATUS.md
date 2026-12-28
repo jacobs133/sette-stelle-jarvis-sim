@@ -1,7 +1,7 @@
 # JARVIS v0.4.0 — Stato di Implementazione (F1–F7)
 
-> Versione pubblica corrente: **`0.4.4`** (bump da **`0.4.3`** con *Universal Conversational Computer Control, Direct Execution & Wake Word ONNX Fix*).  
-> Ultimo aggiornamento: preparazione release **`v0.4.4`**.
+> Versione pubblica corrente: **`0.4.5`** (bump da **`0.4.4`** con *Universal Reasoning, Adaptive Computer Autonomy, Persistent Intelligence & Voice Sync Fix*).  
+> Ultimo aggiornamento: preparazione release **`v0.4.5`**.
 
 ## Legenda stati
 - **IMPLEMENTED**: codice sorgente scritto e integrato nel workspace.
@@ -131,6 +131,15 @@
 | **Testato automaticamente** | `py_compile`; `test_universal_computer_control.py` (8/8), `test_critical_fixes.py` (6/6), `test_v043_orchestration_autonomy.py` (10/10), `test_chat_actions_and_ddg.py` (4/4), `test_f2_security_and_leases.py` (5/5); `tsc --noEmit`; `vitest run` (10 file, 36 test); `compile_applet` e `lint_applet` (0 errori, 11 warning preesistenti). |
 | **Testato su Windows 11** | **NO** — ambiente Linux senza Win32 API, registro Windows, Core Audio, microfono fisico, Ollama reale o `openWakeWord`. |
 | **Verificato E2E** | **NO** — build nativa Tauri/Rust (`cargo`), packaging PyInstaller e test live su Windows 11 vanno eseguiti tramite GitHub Actions (`windows-release.yml`) e/o su PC Windows 11. |
+
+## Release `v0.4.5` — Universal Reasoning, Adaptive Computer Autonomy, Persistent Intelligence & Voice Sync Fix
+- **Versione coerente `0.4.5`**: aggiornati `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `backend/pyproject.toml`, `backend/app/__init__.py`, `src/components/jarvis/shell.tsx`, `src/components/jarvis/agents.tsx`, `src/components/jarvis/tasks.tsx`, `src/lib/jarvis/store.tsx`, `.github/workflows/windows-release.yml`. Preservati intatti `vite.config.ts`, `bun.lock`, devDependencies `@lovable.dev/*`, migrazione DB v4 e release notes storiche.
+- **Documentazione release**: `docs/RELEASE_NOTES_v0.4.5.md`.
+- **Fix sincronizzazione live Wake Word (`privacy_or_mic_disabled`)**: `POST /voice/config`, `POST /voice/mode` e `_apply_live_settings` sincronizzano subito `VoiceTurnManager` (`voice_enabled`, `wake_word_enabled`, `microphone`); `POST /voice/wakeword/detect` espone `blocked_by` e `detail`; aggiunti switch **Consenti microfono locale** e riga flag live backend in `voice-settings-panel.tsx`.
+- **Universal Reasoning & Adaptive Execution**: `UniversalComputerPlanner` (`ReasoningContext`, `ExecutionOutcome`, `should_consult_planner()`, `plan_goal()`, `_validate_actions()`, `replan_after_failure()`), `ChatActionBridge` (`outcomes`, `overall_status`, `_normalize_history()`, `_is_recoverable_status()`, `_try_adaptive_recovery()` con blocco rigoroso su stati non recuperabili) e `ChatService` (`history` e `memory_summary` + `DEFAULT_SYSTEM_PROMPT` aggiornato).
+- **Permessi persistenti & persistenza atomica impostazioni/voce**: `DIRECT_USER_CHAT_ALLOWLIST` estesa ai read-only sicuri con `PathGuard` (`fs.list`, `fs.read`, `fs.search`, `fs.find_duplicates`, `dev.inspect`, `dev.git_status`, `dev.git_diff`); `autonomy_mode` (`conservative`/`balanced`/`autonomous`) e `persistent` grant solo `LOW`/`MEDIUM`/`user_ui` (mai `HIGH`, `shell`, `security`, `tainted`); validatori `wake_word_threshold` e `follow_up_window_s` in `settings_store.py`; `fsync` in `save_persisted_voice_config()`; fallback da `app_settings.json` se `voice.json` è assente o vuoto; preservazione microfono temporaneamente scollegato e campo `follow_up_window_s` in `voice-settings-panel.tsx`.
+- **Nuovi test**: `backend/tests/test_v045_reasoning_and_persistence.py`.
+- **Limiti noti**: nessun selettore UI ancora dedicato per `autonomy_mode` in `autonomy-panel.tsx`; qualità semantica con Ollama reale e test E2E su Windows 11 restano PENDING dopo push/tag `v0.4.5`.
 
 ## Open Items & Toolchain Limits
 - Nessuna directory `.git` presente nel container: nessuna operazione di commit/push/tag/release GitHub è stata eseguita né simulata.

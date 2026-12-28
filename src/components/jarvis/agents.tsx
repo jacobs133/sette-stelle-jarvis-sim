@@ -136,7 +136,7 @@ export function AgentsPage() {
   return (
     <div className="page">
       <PageHeading
-        eyebrow="INTELLIGENZA MODULARE · v0.4.4"
+        eyebrow="INTELLIGENZA MODULARE · v0.4.5"
         title="Agent Center"
         description="Sette specialisti locali coordinati automaticamente da JARVIS con allowlist tool rigide, Model Router dinamico e collaborazione tracciata."
         action={

@@ -100,7 +100,20 @@ async def update_voice_config(
     payload: VoiceConfigUpdateRequest,
 ) -> VoiceConfigResponse:
     """Aggiorna e persiste la configurazione vocale locale ricaricando i provider."""
-    return await _get_voice_service(request).update_config(payload)
+    res = await _get_voice_service(request).update_config(payload)
+    tm = getattr(request.app.state, "voice_turn_manager", None)
+    if tm is not None:
+        state = tm.configure(
+            mode=res.mode if payload.mode in {"push_to_talk", "wake_word", "continuous"} else None,
+            voice_enabled=bool(res.enabled),
+            wake_word_enabled=(res.mode == "wake_word")
+            if (payload.mode is not None or (payload.enabled is True and res.mode == "wake_word"))
+            else None,
+        )
+        bus = getattr(request.app.state, "event_bus", None)
+        if bus is not None:
+            bus.publish("voice.mode_changed", state)
+    return res
 
 
 @router.get("/voice/models", response_model=VoiceCatalogResponse)
@@ -167,8 +180,29 @@ async def detect_wakeword_chunk(
         return {"detected": False, "keyword": "Jarvis", "score": 0.0, "reason": "kill_switch_active"}
     if tm is not None:
         snap = tm.snapshot()
-        if not snap["voice_enabled"] or not snap["mic_enabled"] or not snap["wake_word_enabled"]:
-            return {"detected": False, "keyword": "Jarvis", "score": 0.0, "reason": "privacy_or_mic_disabled", "session": snap}
+        blocked_by: list[str] = []
+        if not snap["voice_enabled"]:
+            blocked_by.append("voice_disabled")
+        if not snap["mic_enabled"]:
+            blocked_by.append("mic_disabled")
+        if not snap["wake_word_enabled"]:
+            blocked_by.append("wake_word_disabled")
+        if blocked_by:
+            labels = {
+                "voice_disabled": "assistente vocale locale disattivo",
+                "mic_disabled": "microfono disattivo nelle impostazioni privacy",
+                "wake_word_disabled": "modalità Wake Word non attiva",
+            }
+            detail = "Wake Word bloccata: " + ", ".join(labels[k] for k in blocked_by) + "."
+            return {
+                "detected": False,
+                "keyword": "Jarvis",
+                "score": 0.0,
+                "reason": "privacy_or_mic_disabled",
+                "blocked_by": blocked_by,
+                "detail": detail,
+                "session": snap,
+            }
     if ww is None:
         return {"detected": False, "keyword": "Jarvis", "score": 0.0, "reason": "wakeword_unavailable"}
     pcm = await request.body()
@@ -207,12 +241,43 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
     if mode in {"push_to_talk", "wake_word", "continuous"}:
         await vs.update_config(VoiceConfigUpdateRequest(mode=mode))
 
+    settings_patch: dict[str, object] = {}
+    if mic_enabled is not None:
+        settings_patch["microphone"] = bool(mic_enabled)
+    if threshold is not None:
+        settings_patch["wake_word_threshold"] = max(0.15, min(0.95, float(threshold)))
+    if follow_up_window_s is not None:
+        settings_patch["follow_up_window_s"] = max(5.0, min(120.0, float(follow_up_window_s)))
+    if settings_patch:
+        store = getattr(request.app.state, "app_settings_store", None)
+        if store is not None and hasattr(store, "save"):
+            try:
+                store.save(settings_patch)
+            except RuntimeError:
+                pass
+
+    resolved_voice_enabled: bool | None
+    if voice_enabled is not None:
+        resolved_voice_enabled = bool(voice_enabled)
+    elif mode in {"push_to_talk", "wake_word", "continuous"} or wake_word_enabled is not None:
+        resolved_voice_enabled = bool(getattr(vs, "_settings", None) and vs._settings.voice_enabled)
+    else:
+        resolved_voice_enabled = None
+
+    resolved_wake_word_enabled: bool | None
+    if wake_word_enabled is not None:
+        resolved_wake_word_enabled = bool(wake_word_enabled)
+    elif mode in {"push_to_talk", "wake_word", "continuous"}:
+        resolved_wake_word_enabled = mode == "wake_word"
+    else:
+        resolved_wake_word_enabled = None
+
     if tm is not None:
         state = tm.configure(
             mode=mode if mode in {"push_to_talk", "wake_word", "continuous"} else None,
-            voice_enabled=bool(voice_enabled) if voice_enabled is not None else None,
+            voice_enabled=resolved_voice_enabled,
             mic_enabled=bool(mic_enabled) if mic_enabled is not None else None,
-            wake_word_enabled=bool(wake_word_enabled) if wake_word_enabled is not None else None,
+            wake_word_enabled=resolved_wake_word_enabled,
             follow_up_window_s=float(follow_up_window_s) if follow_up_window_s is not None else None,
         )
     else:

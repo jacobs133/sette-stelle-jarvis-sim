@@ -90,6 +90,7 @@ export function VoiceSettingsPanel() {
       setHealth(hlth);
       setCatalog(cat);
       setSessionState(sess);
+      setThresholdDraft(null);
       // Allinea le preferenze vocali nel contesto senza riscrivere su disco o ricreare loadAll.
       setSettings((prev) => ({
         ...prev,
@@ -147,8 +148,16 @@ export function VoiceSettingsPanel() {
       if (Object.keys(appPatch).length > 0) {
         void updateSettings(appPatch);
       }
-      const hlth = await fetchVoiceHealth(settings.endpoint);
+      const [hlth, sess] = await Promise.all([
+        fetchVoiceHealth(settings.endpoint),
+        fetchVoiceSessionState(settings.endpoint).catch(() => null),
+      ]);
       setHealth(hlth);
+      if (sess) setSessionState(sess);
+      await voice.refreshVoiceHealth();
+      if (patch.enabled === true) {
+        voice.clearVoiceError();
+      }
       toast.success("Configurazione vocale locale salvata.");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Errore durante il salvataggio vocale.");
@@ -270,6 +279,41 @@ export function VoiceSettingsPanel() {
               />
             </div>
 
+            <div className="setting-row">
+              <div>
+                <strong>Consenti microfono locale</strong>
+                <p>
+                  Autorizza l’acquisizione locale dal microfono per Push-to-Talk, Wake Word «Jarvis»
+                  e modalità continua. Se disattivo, l’ascolto viene bloccato immediatamente.
+                </p>
+              </div>
+              <Switch
+                aria-label="Consenti microfono locale"
+                checked={sessionState?.mic_enabled ?? true}
+                disabled={saving || loading}
+                onCheckedChange={(micEnabled) => {
+                  setSaving(true);
+                  void updateVoiceMode(settings.endpoint, { mic_enabled: micEnabled })
+                    .then(async (updated) => {
+                      setSessionState(updated);
+                      if (micEnabled) voice.clearVoiceError();
+                      await voice.refreshVoiceHealth();
+                      toast.success(
+                        micEnabled
+                          ? "Microfono locale abilitato."
+                          : "Microfono locale disabilitato.",
+                      );
+                    })
+                    .catch((err) => {
+                      toast.error(
+                        err instanceof Error ? err.message : "Errore aggiornamento microfono.",
+                      );
+                    })
+                    .finally(() => setSaving(false));
+                }}
+              />
+            </div>
+
             {health && (
               <div className="space-y-2 rounded-md border border-border/60 bg-background/40 p-3 text-xs">
                 <div className="flex items-center justify-between gap-2">
@@ -327,12 +371,15 @@ export function VoiceSettingsPanel() {
                       setSaving(true);
                       void updateVoiceMode(settings.endpoint, {
                         mode: nextMode,
+                        voice_enabled: config?.enabled,
                         wake_word_enabled: nextMode === "wake_word",
                       })
-                        .then((updated) => {
+                        .then(async (updated) => {
                           setSessionState(updated);
                           setConfig((prev) => (prev ? { ...prev, mode: nextMode } : prev));
                           void updateSettings({ voiceMode: nextMode });
+                          if (nextMode === "wake_word") voice.clearVoiceError();
+                          await voice.refreshVoiceHealth();
                           toast.success(`Modalità vocale: ${item.label}`);
                         })
                         .catch((err) => {
@@ -476,6 +523,14 @@ export function VoiceSettingsPanel() {
                       <span className="muted">Stato sessione vocale: </span>
                       <strong>{voice.voiceLabel}</strong>
                     </div>
+                    <div className="sm:col-span-2">
+                      <span className="muted">Flag sessione backend: </span>
+                      <strong>
+                        voce {sessionState.voice_enabled ? "ON" : "OFF"} · mic{" "}
+                        {sessionState.mic_enabled ? "ON" : "OFF"} · wake word{" "}
+                        {sessionState.wake_word_enabled ? "ON" : "OFF"}
+                      </strong>
+                    </div>
                   </div>
                   {(sessionState.wake_word.model_labels?.length ?? 0) > 0 && (
                     <p className="muted break-all text-[11px]">
@@ -517,6 +572,32 @@ export function VoiceSettingsPanel() {
                   {sessionState.wake_word.custom_model_hint && (
                     <p className="muted text-[11px]">{sessionState.wake_word.custom_model_hint}</p>
                   )}
+                  <label className="setting-field pt-1">
+                    Finestra conversazionale continua dopo «Jarvis» (secondi) ·{" "}
+                    {Math.round(sessionState.follow_up_window_s ?? 18)}s
+                    <input
+                      className="input"
+                      type="number"
+                      aria-label="Finestra conversazionale dopo wake word"
+                      min="5"
+                      max="120"
+                      defaultValue={Math.round(sessionState.follow_up_window_s ?? 18)}
+                      key={`followup-${Math.round(sessionState.follow_up_window_s ?? 18)}`}
+                      onBlur={(e) => {
+                        const sec = Math.max(5, Math.min(120, Number(e.target.value) || 18));
+                        void updateVoiceMode(settings.endpoint, { follow_up_window_s: sec })
+                          .then((updated) => {
+                            setSessionState(updated);
+                            toast.success(`Finestra continua salvata: ${Math.round(sec)}s`);
+                          })
+                          .catch((err) => {
+                            toast.error(
+                              err instanceof Error ? err.message : "Errore salvataggio finestra.",
+                            );
+                          });
+                      }}
+                    />
+                  </label>
                   {!(voice.wakeWordStatus?.available ?? sessionState.wake_word.available) &&
                     (voice.wakeWordStatus?.reason || sessionState.wake_word.reason) && (
                       <p className="text-amber-400 text-[11px]">
@@ -702,6 +783,11 @@ export function VoiceSettingsPanel() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__default__">Predefinito di sistema</SelectItem>
+                  {currentMicId && !microphones.some((m) => m.deviceId === currentMicId) && (
+                    <SelectItem value={currentMicId}>
+                      Microfono salvato (temporaneamente non collegato)
+                    </SelectItem>
+                  )}
                   {microphones.map((mic, idx) => (
                     <SelectItem
                       key={mic.deviceId || `mic-${idx}`}
