@@ -11,7 +11,12 @@ export default defineConfig(({ command }) => ({
     tsconfigPaths(),
     tanstackStart({ server: { entry: "server" } }),
     ...(command === "build"
-      ? [nitro({ preset: "node-server", output: { dir: "dist", serverDir: "dist/server", publicDir: "dist/client" } })]
+      ? [
+          nitro({
+            preset: "node-server",
+            output: { dir: "dist", serverDir: "dist/server", publicDir: "dist/client" },
+          }),
+        ]
       : []),
     react(),
   ],

@@ -1064,6 +1064,10 @@ class OperationsStore:
             "args_json": json.dumps(safe_args, ensure_ascii=False),
             "approval_id": step.get("approval_id"),
             "error": redact_secrets(str(step["error"]))[:800] if step.get("error") else None,
+            "model_used": str(step["model_used"])[:120] if step.get("model_used") else None,
+            "reasoning_note": redact_secrets(str(step["reasoning_note"]))[:500] if step.get("reasoning_note") else None,
+            "verification_status": str(step["verification_status"])[:40] if step.get("verification_status") else None,
+            "correction_cycle": int(step.get("correction_cycle") or 0),
             "started_at": step.get("started_at"),
             "finished_at": step.get("finished_at"),
         }
@@ -1074,8 +1078,9 @@ class OperationsStore:
                     (id, task_id, seq, agent_id, description, status, input_ref,
                      output_summary, depends_on_json, attempts, max_retries,
                      tainted, idempotent, tool_name, args_json, approval_id,
-                     error, started_at, finished_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     error, model_used, reasoning_note, verification_status,
+                     correction_cycle, started_at, finished_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"],
@@ -1095,6 +1100,10 @@ class OperationsStore:
                     row["args_json"],
                     row["approval_id"],
                     row["error"],
+                    row["model_used"],
+                    row["reasoning_note"],
+                    row["verification_status"],
+                    row["correction_cycle"],
                     row["started_at"],
                     row["finished_at"],
                 ),
@@ -1112,6 +1121,7 @@ class OperationsStore:
             except (TypeError, json.JSONDecodeError):
                 return fallback
 
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         return {
             "id": row["id"],
             "task_id": row["task_id"],
@@ -1130,6 +1140,10 @@ class OperationsStore:
             "args": _safe_json(row["args_json"], {}),
             "approval_id": row["approval_id"],
             "error": row["error"],
+            "model_used": row["model_used"] if "model_used" in keys else None,
+            "reasoning_note": row["reasoning_note"] if "reasoning_note" in keys else None,
+            "verification_status": row["verification_status"] if "verification_status" in keys else None,
+            "correction_cycle": int(row["correction_cycle"] or 0) if "correction_cycle" in keys else 0,
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],
         }
@@ -1142,6 +1156,10 @@ class OperationsStore:
             "tainted",
             "approval_id",
             "error",
+            "model_used",
+            "reasoning_note",
+            "verification_status",
+            "correction_cycle",
             "started_at",
             "finished_at",
         }
@@ -1153,7 +1171,7 @@ class OperationsStore:
             if key == "tainted":
                 sets.append("tainted = ?")
                 params.append(1 if value else 0)
-            elif key in {"output_summary", "error"} and isinstance(value, str):
+            elif key in {"output_summary", "error", "reasoning_note"} and isinstance(value, str):
                 sets.append(f"{key} = ?")
                 params.append(redact_secrets(value)[:2000])
             else:
@@ -1180,6 +1198,115 @@ class OperationsStore:
                 (task_id,),
             ).fetchall()
         return [self._format_task_step_row(r) for r in rows]
+
+    def list_agent_step_history(self, *, agent_id: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(300, limit))
+        with self._lock:
+            if agent_id and agent_id.strip():
+                rows = self._conn.execute(
+                    """
+                    SELECT s.*, t.title AS task_title, t.status AS task_status
+                    FROM task_steps s
+                    JOIN tasks t ON t.id = s.task_id
+                    WHERE s.agent_id = ?
+                    ORDER BY COALESCE(s.finished_at, s.started_at, t.updated_at) DESC
+                    LIMIT ?
+                    """,
+                    (agent_id.strip(), safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT s.*, t.title AS task_title, t.status AS task_status
+                    FROM task_steps s
+                    JOIN tasks t ON t.id = s.task_id
+                    ORDER BY COALESCE(s.finished_at, s.started_at, t.updated_at) DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = self._format_task_step_row(r)
+            item["task_title"] = r["task_title"]
+            item["task_status"] = r["task_status"]
+            out.append(item)
+        return out
+
+    def insert_agent_message(self, msg: Mapping[str, Any]) -> dict[str, Any]:
+        msg_id = str(msg.get("id") or uuid.uuid4())
+        now = str(msg.get("created_at") or utc_now_iso())
+        safe_payload = _redact_metadata(dict(msg.get("payload") or {}))
+        row = {
+            "id": msg_id,
+            "task_id": str(msg["task_id"]),
+            "step_id": msg.get("step_id"),
+            "from_agent": str(msg["from_agent"]).strip(),
+            "to_agent": str(msg["to_agent"]).strip(),
+            "message_type": str(msg.get("message_type") or "handoff").strip().lower(),
+            "summary": redact_secrets(str(msg["summary"]))[:800],
+            "payload_json": json.dumps(safe_payload, ensure_ascii=False),
+            "tainted": 1 if msg.get("tainted") else 0,
+            "created_at": now,
+        }
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_messages
+                    (id, task_id, step_id, from_agent, to_agent, message_type,
+                     summary, payload_json, tainted, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["id"],
+                    row["task_id"],
+                    row["step_id"],
+                    row["from_agent"],
+                    row["to_agent"],
+                    row["message_type"],
+                    row["summary"],
+                    row["payload_json"],
+                    row["tainted"],
+                    row["created_at"],
+                ),
+            )
+            self._conn.commit()
+        return self._format_agent_message(row)
+
+    @staticmethod
+    def _format_agent_message(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
+        raw = row["payload_json"]
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else {}
+        except (TypeError, json.JSONDecodeError):
+            payload = {}
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "step_id": row["step_id"],
+            "from_agent": row["from_agent"],
+            "to_agent": row["to_agent"],
+            "message_type": row["message_type"],
+            "summary": row["summary"],
+            "payload": payload if isinstance(payload, dict) else {},
+            "tainted": bool(row["tainted"]),
+            "created_at": row["created_at"],
+        }
+
+    def list_agent_messages(self, *, task_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(300, limit))
+        with self._lock:
+            if task_id and task_id.strip():
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_messages WHERE task_id = ? ORDER BY created_at ASC LIMIT ?",
+                    (task_id.strip(), safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_messages ORDER BY created_at DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+        return [self._format_agent_message(r) for r in rows]
 
     # --- Proactive Events (F6) ---
 
@@ -1314,6 +1441,7 @@ class OperationsStore:
                 "approvals": _count("approvals"),
                 "routing_history": _count("routing_history"),
                 "proactive_events": _count("proactive_events"),
+                "agent_messages": _count("agent_messages"),
                 "backup_count": len(backups),
             }
 
@@ -1401,6 +1529,15 @@ class NoOpOperationsStore:
         return None
 
     def list_task_steps(self, task_id: str) -> list[dict[str, Any]]:
+        return []
+
+    def list_agent_step_history(self, *, agent_id: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        return []
+
+    def insert_agent_message(self, msg: Mapping[str, Any]) -> dict[str, Any]:
+        return dict(msg)
+
+    def list_agent_messages(self, *, task_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         return []
 
     def insert_proactive_event(self, event: Mapping[str, Any]) -> dict[str, Any]:

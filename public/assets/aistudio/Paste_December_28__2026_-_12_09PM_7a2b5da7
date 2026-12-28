@@ -1,0 +1,1196 @@
+# JARVIS v0.4.3 — ADVANCED AGENT INTELLIGENCE & FULL COMPUTER AUTONOMY
+
+## 0. OBIETTIVO E DIRETTIVE GENERALI
+
+Questa versione deve rappresentare un'evoluzione sostanziale di JARVIS: trasformarlo da assistente AI conversazionale in un vero assistente personale intelligente, autonomo e operativo, capace di utilizzare concretamente il computer Windows 11 per raggiungere gli obiettivi assegnati dall'utente.
+
+La versione 0.4.3 deve integrare in un'unica architettura:
+
+1. Un sistema completo di sette agenti AI specialistici.
+2. Un Intelligent Agent Orchestrator capace di decidere autonomamente quali agenti utilizzare.
+3. Collaborazione, parallelizzazione e coordinamento tra agenti.
+4. Un sistema completo di Computer Autonomy per utilizzare Windows.
+5. Automazione delle applicazioni desktop.
+6. Browser Automation e Web Intelligence.
+7. Esecuzione autonoma di attività multi-step.
+8. Background Runtime indipendente dall'interfaccia.
+9. Verifica automatica dei risultati.
+10. Sicurezza e gestione centralizzata delle autorizzazioni.
+
+**Visione finale:** voglio poter parlare normalmente con JARVIS, assegnargli un obiettivo e lasciare che sia lui a capire come raggiungerlo, quali agenti coinvolgere, quali strumenti utilizzare e quali operazioni eseguire sul computer.
+
+Non deve limitarsi a suggerire cosa fare. Deve poterlo fare concretamente.
+
+### Direttive fondamentali
+
+- Versione target: 0.4.3.
+- Non creare una versione 0.4.4.
+- Non creare una seconda applicazione.
+- Non ricostruire da zero l'architettura.
+- Non eliminare funzionalità esistenti.
+- Non introdurre servizi cloud obbligatori.
+- Preferire elaborazione e modelli locali.
+- Preservare tutte le funzionalità già implementate nelle versioni precedenti.
+- Riutilizzare i componenti esistenti, estendendoli quando necessario.
+- Non creare interfacce decorative con funzionalità simulate.
+- Non dichiarare implementato ciò che è soltanto progettato.
+- Non modificare o cancellare dati dell'utente.
+- Non pubblicare release GitHub automaticamente.
+
+Prima di iniziare, esamina l'intero workspace e il codice realmente disponibile. Identifica cosa è già implementato, cosa è parzialmente implementato e cosa manca.
+
+Il risultato deve essere un'integrazione coerente, non una raccolta di sistemi indipendenti.
+
+---
+
+# PARTE 1 — INTELLIGENT SPECIALIST AGENT SYSTEM
+
+## 1.1 I sette agenti specialistici
+
+Implementare e rendere pienamente operativi i seguenti sette agenti.
+
+### 1. Personal Assistant Agent
+
+È il principale interlocutore e coordinatore con l'utente.
+
+Responsabilità:
+- Comprendere richieste espresse in linguaggio naturale.
+- Recuperare il contesto personale.
+- Comprendere preferenze, obiettivi e progetti.
+- Decidere quando rispondere direttamente e quando avviare un task.
+- Coordinare gli altri agenti.
+- Comunicare avanzamento e risultati.
+- Gestire richieste ambigue.
+- Mantenere continuità tra conversazioni e attività.
+
+Deve essere il principale punto di accesso a JARVIS.
+
+### 2. Research Agent
+
+Specializzato nella ricerca e nell'analisi delle informazioni.
+
+Responsabilità:
+- Effettuare ricerche web.
+- Utilizzare Google e altri motori di ricerca.
+- Consultare siti e documentazione.
+- Analizzare PDF e documenti.
+- Confrontare prodotti, servizi, aziende e informazioni.
+- Verificare fonti.
+- Individuare informazioni contraddittorie.
+- Produrre report strutturati.
+- Citare le fonti utilizzate.
+
+Deve poter utilizzare concretamente il browser e gli strumenti di ricerca.
+
+### 3. Coding Agent
+
+Specializzato nello sviluppo software.
+
+Responsabilità:
+- Leggere repository e codice.
+- Comprendere architetture.
+- Scrivere e modificare file.
+- Creare progetti.
+- Eseguire test.
+- Analizzare errori.
+- Debugging.
+- Utilizzare terminale ed editor autorizzati.
+- Gestire dipendenze.
+- Verificare modifiche.
+
+Deve poter utilizzare gli strumenti locali di sviluppo, rispettando le autorizzazioni.
+
+### 4. System Agent
+
+Specializzato nell'utilizzo di Windows.
+
+Responsabilità:
+- Individuare applicazioni installate.
+- Avviare e chiudere applicazioni.
+- Gestire processi e finestre.
+- Interagire con interfacce grafiche.
+- Utilizzare mouse e tastiera.
+- Gestire file e cartelle.
+- Consultare informazioni di sistema.
+- Eseguire operazioni diagnostiche.
+- Utilizzare PowerShell non amministrativo.
+- Interagire con le impostazioni di Windows.
+
+Deve essere il principale agente operativo per il controllo del computer.
+
+### 5. Planning Agent
+
+Specializzato nella pianificazione e nel coordinamento.
+
+Responsabilità:
+- Suddividere obiettivi complessi in sottoattività.
+- Creare piani eseguibili.
+- Individuare dipendenze.
+- Determinare quali attività possono essere parallele.
+- Assegnare incarichi agli specialisti.
+- Gestire priorità.
+- Monitorare avanzamento.
+- Ricalcolare il piano quando emergono problemi.
+
+Deve trasformare richieste generiche in procedure operative.
+
+### 6. Memory Agent
+
+Specializzato nella memoria personale.
+
+Responsabilità:
+- Recuperare informazioni pertinenti.
+- Identificare preferenze e vincoli.
+- Aggiornare la memoria quando autorizzato dalle policy.
+- Individuare ricordi contraddittori.
+- Recuperare informazioni sui progetti.
+- Distinguere fatti, preferenze, ipotesi e inferenze.
+- Fornire agli altri agenti soltanto il contesto necessario.
+
+Deve utilizzare l'infrastruttura di memoria locale già implementata.
+
+### 7. Verification Agent
+
+Specializzato nella verifica.
+
+Responsabilità:
+- Controllare che gli incarichi siano stati completati.
+- Verificare file creati o modificati.
+- Controllare risultati delle ricerche.
+- Verificare operazioni sulle applicazioni.
+- Analizzare errori.
+- Individuare risultati incompleti.
+- Richiedere correzioni.
+- Convalidare il completamento finale.
+
+Non deve limitarsi a fidarsi delle dichiarazioni degli altri agenti: deve controllare le evidenze disponibili.
+
+## 1.2 Identità e specializzazione reale
+
+Ogni agente deve avere:
+
+- System prompt dedicato.
+- Obiettivo e responsabilità ben definiti.
+- Strumenti autorizzati.
+- Allowlist individuale.
+- Livello massimo di rischio.
+- Contesto specifico.
+- Modello preferenziale configurabile.
+- Formato di input e output strutturato.
+- Regole di collaborazione.
+- Gestione degli errori.
+
+Non voglio sette copie dello stesso assistente con nomi differenti.
+
+Ogni specialista deve avere un comportamento realmente distinto.
+
+---
+
+# PARTE 2 — INTELLIGENT AGENT ORCHESTRATOR
+
+## 2.1 Selezione automatica degli agenti
+
+JARVIS deve decidere autonomamente quali specialisti coinvolgere in base alla richiesta.
+
+L'utente non deve selezionare manualmente gli agenti.
+
+Esempi:
+
+- Domanda semplice: Personal Assistant Agent.
+- Ricerca complessa: Research Agent + Verification Agent.
+- Modifica software: Coding Agent + Verification Agent.
+- Operazione su Windows: System Agent.
+- Progetto articolato: Planning Agent + specialisti pertinenti.
+- Richiesta personale: Memory Agent + Personal Assistant Agent.
+- Ricerca e creazione documento: Research Agent + Planning Agent + Coding Agent o strumenti documentali + Verification Agent.
+
+Non attivare tutti gli agenti per ogni richiesta.
+
+L'orchestratore deve scegliere il numero minimo di agenti necessario per ottenere un buon risultato.
+
+## 2.2 Collaborazione tra agenti
+
+Implementare un sistema di comunicazione strutturata.
+
+Gli agenti devono poter:
+- Ricevere incarichi specifici.
+- Restituire risultati strutturati.
+- Condividere informazioni pertinenti.
+- Segnalare problemi.
+- Richiedere verifiche.
+- Passare incarichi ad altri specialisti.
+- Collaborare senza duplicare attività.
+- Segnalare dipendenze e blocchi.
+
+Ogni agente deve avere accesso soltanto alle informazioni necessarie per il proprio incarico.
+
+Prevedere gestione di timeout, errori, task falliti e risultati parziali.
+
+## 2.3 Parallelizzazione
+
+Quando più incarichi sono indipendenti, l'orchestratore deve poterli eseguire in parallelo.
+
+Esempio:
+
+«Analizza tre aziende e confrontale».
+
+Possibile esecuzione:
+- Research Agent A: prima azienda.
+- Research Agent B: seconda azienda.
+- Research Agent C: terza azienda.
+- Verification Agent: controllo dei risultati.
+- Planning Agent: sintesi finale.
+
+La parallelizzazione deve rispettare limiti hardware e Resource Lease Manager.
+
+## 2.4 Ciclo di esecuzione
+
+Implementare un ciclo intelligente:
+
+1. Comprensione della richiesta.
+2. Recupero della memoria.
+3. Pianificazione.
+4. Selezione agenti.
+5. Assegnazione incarichi.
+6. Selezione strumenti e modelli.
+7. Controllo autorizzazioni.
+8. Esecuzione.
+9. Verifica intermedia.
+10. Correzione degli errori.
+11. Verifica finale.
+12. Risposta all'utente.
+
+Il sistema deve poter rivedere il piano quando un'operazione fallisce.
+
+Non deve entrare in cicli infiniti: introdurre limiti configurabili di iterazioni, tempo, risorse e tentativi.
+
+## 2.5 Intelligent Model Router
+
+Integrare completamente gli agenti con l'Intelligent Model Router.
+
+Ogni incarico deve poter utilizzare il modello locale più appropriato.
+
+La selezione deve considerare:
+- Complessità.
+- Qualità richiesta.
+- Velocità.
+- VRAM disponibile.
+- RAM disponibile.
+- CPU.
+- Modelli installati.
+- Modelli già caricati.
+- Tempo stimato.
+- Priorità.
+- Disponibilità del provider.
+
+Non caricare sette modelli contemporaneamente per il solo fatto che esistono sette agenti.
+
+Utilizzare Resource Lease Manager per evitare conflitti e sovraccarichi.
+
+La selezione deve essere dinamica, trasparente e configurabile.
+
+---
+
+# PARTE 3 — FULL WINDOWS COMPUTER AUTONOMY
+
+## 3.1 Obiettivo generale
+
+JARVIS deve essere in grado di utilizzare il computer Windows 11 in modo operativo.
+
+Non deve limitarsi a un launcher di applicazioni o a una raccolta di API.
+
+Deve poter interagire con il computer come un utente umano, attraverso strumenti software, interfacce grafiche, mouse e tastiera.
+
+Deve poter:
+- Aprire applicazioni.
+- Chiudere applicazioni.
+- Gestire finestre.
+- Utilizzare programmi.
+- Leggere lo schermo.
+- Cliccare pulsanti.
+- Compilare campi.
+- Digitare testo.
+- Navigare menu.
+- Utilizzare scorciatoie.
+- Gestire file.
+- Eseguire operazioni di sistema.
+- Completare procedure multi-step.
+
+## 3.2 Universal Application Discovery
+
+Estendere il launcher dinamico esistente.
+
+Individuare applicazioni attraverso:
+- Registro Windows.
+- App Paths.
+- Start Menu.
+- Collegamenti `.lnk`.
+- PATH.
+- Applicazioni Win32.
+- Applicazioni UWP.
+- Applicazioni Microsoft Store.
+- URI schemes.
+- Applicazioni portabili accessibili.
+
+Non utilizzare elenchi statici.
+
+JARVIS deve poter riconoscere alias e nomi colloquiali.
+
+Esempi:
+- «Apri Spotify».
+- «Avvia Chrome».
+- «Apri Discord».
+- «Avvia Steam».
+- «Apri Visual Studio Code».
+- «Apri le impostazioni audio».
+
+Deve anche poter:
+- Riconoscere se l'applicazione è già aperta.
+- Portarla in primo piano.
+- Gestire più finestre della stessa applicazione.
+- Individuare errori di avvio.
+- Restituire lo stato reale dell'operazione.
+
+## 3.3 Universal UI Automation
+
+Implementare un sistema di interazione con applicazioni Windows.
+
+Utilizzare prioritariamente:
+- Windows UI Automation.
+- Accessibility APIs.
+- Alberi degli elementi UI.
+- Identificazione semantica dei controlli.
+- Window handles.
+- Gestione focus.
+- Identificazione dei pulsanti.
+- Campi di testo.
+- Menu.
+- Finestre modali.
+- Controlli interattivi.
+
+Quando UI Automation non è sufficiente, utilizzare:
+- Screenshot.
+- OCR locale.
+- Analisi visiva.
+- Mouse.
+- Tastiera.
+
+JARVIS deve essere in grado di individuare la finestra corretta prima di eseguire un'azione.
+
+Non utilizzare coordinate fisse come unico sistema di automazione.
+
+Prevedere controlli per:
+- Finestre minimizzate.
+- Finestre sovrapposte.
+- Dialoghi.
+- Cambi di risoluzione.
+- Cambi di posizione.
+- Applicazioni bloccate.
+- Elementi non disponibili.
+- Focus errato.
+
+## 3.4 Mouse e tastiera
+
+Implementare strumenti controllati per:
+
+Mouse:
+- Click.
+- Double click.
+- Right click.
+- Scroll.
+- Drag and drop.
+- Selezione di elementi.
+
+Tastiera:
+- Digitazione.
+- Scorciatoie.
+- Combinazioni di tasti.
+- Navigazione.
+- Selezione testo.
+- Copia e incolla.
+
+Clipboard:
+- Lettura e scrittura soltanto attraverso strumenti autorizzati.
+- Protezione da esposizione accidentale di password e dati sensibili.
+- Nessuna acquisizione indiscriminata del contenuto degli appunti.
+
+Tutte le operazioni devono essere cancellabili, tracciabili e soggette al Permission Manager.
+
+## 3.5 Screen Understanding
+
+Implementare capacità locali per comprendere ciò che appare sullo schermo.
+
+Funzionalità:
+- Screenshot.
+- Cattura di finestre specifiche.
+- Identificazione della finestra attiva.
+- OCR.
+- Lettura del testo accessibile.
+- Riconoscimento di pulsanti e controlli.
+- Individuazione di errori.
+- Analisi di notifiche.
+- Interpretazione delle finestre di dialogo.
+
+Utilizzare prima strumenti leggeri, come UI Automation e OCR.
+
+Ricorrere a modelli multimodali locali quando necessario.
+
+Non inviare screenshot a servizi esterni senza autorizzazione esplicita.
+
+## 3.6 File System Autonomy
+
+Estendere gli strumenti esistenti.
+
+JARVIS deve poter:
+- Cercare file.
+- Leggere documenti.
+- Creare file.
+- Creare cartelle.
+- Rinominare.
+- Copiare.
+- Spostare.
+- Organizzare.
+- Analizzare PDF.
+- Gestire formati supportati.
+- Aprire documenti.
+- Individuare duplicati.
+- Preparare report.
+- Creare documenti e fogli di calcolo.
+
+Esempi:
+- «Trova il documento relativo ad Autopia».
+- «Organizza i file sul desktop per categoria».
+- «Crea una cartella per il progetto JARVIS».
+- «Apri l'ultimo PDF scaricato».
+- «Analizza questi documenti e prepara un riepilogo».
+
+Preservare PathGuard e le protezioni contro path traversal, symlink, junction e accessi non autorizzati.
+
+Le operazioni distruttive devono richiedere le autorizzazioni previste.
+
+## 3.7 System Control
+
+JARVIS deve poter:
+- Elencare processi.
+- Monitorare CPU.
+- Monitorare RAM.
+- Monitorare GPU.
+- Individuare applicazioni bloccate.
+- Avviare processi.
+- Terminare processi autorizzati.
+- Consultare diagnostica Windows.
+- Aprire strumenti di sistema.
+- Gestire impostazioni accessibili.
+- Eseguire PowerShell non amministrativo.
+
+Ogni comando deve avere validazione, timeout, output controllato, cancellazione e audit.
+
+Non consentire elevazione amministrativa automatica.
+
+Non aggirare UAC.
+
+---
+
+# PARTE 4 — UTILIZZO DELLE APPLICAZIONI REALI
+
+JARVIS deve poter interagire con applicazioni reali, non soltanto avviarle.
+
+## 4.1 Spotify
+
+Implementare, quando tecnicamente possibile:
+- Avvio.
+- Chiusura.
+- Gestione finestra.
+- Riproduzione.
+- Pausa.
+- Ripresa.
+- Brano successivo.
+- Brano precedente.
+- Regolazione volume.
+- Ricerca di brani.
+- Interazione con l'interfaccia.
+
+Esempi:
+- «Apri Spotify».
+- «Metti della musica».
+- «Metti in pausa».
+- «Passa alla canzone successiva».
+- «Cerca questo artista».
+
+Preferire API o interfacce ufficialmente supportate quando disponibili; usare UI Automation come alternativa.
+
+## 4.2 Chrome ed Edge
+
+- Apertura.
+- Navigazione.
+- Ricerca.
+- Gestione schede.
+- Click.
+- Scrittura.
+- Scroll.
+- Lettura pagine.
+- Download.
+- Compilazione moduli.
+- Screenshot.
+- Interazione con siti.
+
+## 4.3 Discord
+
+- Avvio.
+- Gestione finestre.
+- Navigazione.
+- Identificazione di controlli.
+- Preparazione di messaggi.
+- Interazione autorizzata.
+
+Non inviare messaggi senza conferma HIGH.
+
+## 4.4 Microsoft Office e documenti
+
+Supportare, quando installati:
+- Word.
+- Excel.
+- PowerPoint.
+- Applicazioni documentali compatibili.
+
+Consentire:
+- Creazione documenti.
+- Modifica contenuti.
+- Analisi fogli di calcolo.
+- Preparazione presentazioni.
+- Salvataggio.
+- Apertura.
+- Organizzazione documenti.
+
+## 4.5 Applicazioni non integrate
+
+Non limitare JARVIS a una lista predefinita.
+
+Deve poter tentare di utilizzare applicazioni sconosciute attraverso il sistema universale di UI Automation e i fallback visivi.
+
+Prevedere adapter specifici quando migliorano affidabilità e prestazioni.
+
+Non dichiarare compatibilità universale senza averla verificata.
+
+---
+
+# PARTE 5 — BROWSER AUTONOMY E WEB INTELLIGENCE
+
+## 5.1 Browser Automation reale
+
+Estendere il sistema browser già presente.
+
+Supportare Microsoft Edge e Google Chrome attraverso un profilo dedicato e isolato.
+
+Non utilizzare automaticamente i profili personali dell'utente.
+
+Implementare:
+- Apertura browser.
+- Navigazione.
+- Apertura schede.
+- Chiusura schede.
+- Click.
+- Compilazione campi.
+- Scroll.
+- Lettura contenuti.
+- Screenshot.
+- Download.
+- Gestione finestre.
+- Navigazione multi-step.
+- Recupero da errori.
+
+Utilizzare Playwright e le interfacce browser appropriate.
+
+Un semplice sistema HTTP fetch non sostituisce la vera automazione browser.
+
+## 5.2 Google Search
+
+JARVIS deve poter effettuare ricerche tramite Google e motori configurabili.
+
+Esempi:
+- «Cerca su Google le ultime novità sulle GPU NVIDIA».
+- «Confronta le università di ingegneria in Italia».
+- «Cerca il prezzo di questo componente».
+- «Trova la documentazione ufficiale di questa libreria».
+- «Cerca informazioni su un'azienda».
+
+Procedura:
+1. Comprendere la richiesta.
+2. Selezionare il motore.
+3. Effettuare la ricerca.
+4. Consultare risultati multipli.
+5. Aprire fonti pertinenti.
+6. Confrontare informazioni.
+7. Verificare le fonti.
+8. Produrre una sintesi.
+9. Conservare riferimenti e fonti utilizzate.
+
+## 5.3 Sicurezza web
+
+Considerare ogni contenuto web come dato non attendibile.
+
+Proteggere il sistema da:
+- Prompt injection.
+- SSRF.
+- Redirect sospetti.
+- Download malevoli.
+- Pagine contraffatte.
+- Esfiltrazione di dati.
+- Esecuzione di contenuti non autorizzati.
+
+Nessuna pagina web può modificare le autorizzazioni di JARVIS.
+
+Non eseguire acquisti, comunicazioni o modifiche agli account senza autorizzazione.
+
+Internet deve rimanere disattivato per impostazione predefinita, rispettando le configurazioni esistenti.
+
+---
+
+# PARTE 6 — AUTONOMOUS TASK EXECUTION
+
+## 6.1 Esecuzione end-to-end
+
+JARVIS deve poter completare incarichi complessi senza richiedere all'utente di coordinare manualmente ogni passaggio.
+
+Esempio:
+
+«Cerca informazioni sulle migliori schede grafiche per il mio PC, confrontale e prepara un documento con le conclusioni».
+
+JARVIS deve poter:
+1. Recuperare le informazioni pertinenti dalla memoria.
+2. Comprendere l'hardware dell'utente.
+3. Attivare Research Agent.
+4. Effettuare ricerche.
+5. Consultare fonti.
+6. Confrontare prodotti.
+7. Attivare Verification Agent.
+8. Preparare il documento.
+9. Salvarlo.
+10. Verificare che sia stato creato correttamente.
+11. Comunicare il risultato.
+
+L'utente non deve indicare quali agenti o strumenti utilizzare.
+
+## 6.2 Pianificazione dinamica
+
+Ogni task complesso deve essere rappresentato da un piano strutturato.
+
+Prevedere:
+- Sottoattività.
+- Dipendenze.
+- Priorità.
+- Agente assegnato.
+- Strumenti richiesti.
+- Permessi richiesti.
+- Stato.
+- Risultati.
+- Errori.
+- Tentativi.
+- Verifica.
+
+Il sistema deve poter aggiornare il piano in base ai risultati.
+
+## 6.3 Gestione degli errori
+
+Quando un'operazione fallisce:
+- Comprendere l'errore.
+- Individuare possibili cause.
+- Tentare una soluzione sicura.
+- Aggiornare il piano.
+- Coinvolgere un altro agente quando utile.
+- Informare l'utente quando non è possibile procedere.
+
+Non ripetere indiscriminatamente operazioni non idempotenti.
+
+---
+
+# PARTE 7 — GLOBAL BACKGROUND RUNTIME
+
+JARVIS deve continuare a lavorare indipendentemente dalla pagina visualizzata.
+
+Il backend deve mantenere lo stato di:
+- Conversazioni.
+- Agenti.
+- Task.
+- Operazioni.
+- Automazioni.
+- Browser.
+- Sessioni vocali.
+- Notifiche.
+
+Cambiare pagina non deve interrompere un task.
+
+La finestra può essere minimizzata senza perdere il lavoro in corso.
+
+Implementare:
+- Stato aggiornato.
+- Avanzamento reale.
+- Log.
+- Notifiche.
+- Pausa.
+- Ripresa.
+- Cancellazione.
+- Gestione degli errori.
+- Persistenza.
+- Recovery.
+
+Dopo crash o riavvio:
+- Identificare task interrotti.
+- Ricostruire lo stato.
+- Non ripetere automaticamente azioni non idempotenti dall'esito incerto.
+- Richiedere verifica o intervento quando necessario.
+
+Il Kill Switch deve fermare realmente agenti, task, processi figli, browser, registrazione, richieste AI e operazioni in background.
+
+---
+
+# PARTE 8 — VOICE INTEGRATION
+
+Integrare tutte le capacità con il sistema vocale esistente.
+
+L'utente deve poter impartire comandi naturali attraverso:
+- Push-to-Talk.
+- Wake Word.
+- Continuous Voice.
+
+Esempi:
+- «Jarvis, apri Spotify».
+- «Jarvis, cerca su Google le ultime notizie su NVIDIA».
+- «Jarvis, crea una cartella sul desktop».
+- «Jarvis, apri Chrome e cerca informazioni su questo argomento».
+- «Jarvis, organizza questi documenti».
+- «Jarvis, prepara un report».
+
+JARVIS deve:
+1. Riconoscere il comando.
+2. Comprenderne l'obiettivo.
+3. Pianificare.
+4. Selezionare agenti e strumenti.
+5. Eseguire.
+6. Comunicare l'avanzamento.
+7. Restituire il risultato.
+
+La navigazione tra pagine dell'applicazione non deve interrompere le sessioni vocali.
+
+Preservare barge-in, interrupt, cancellazione e gestione delle sessioni già implementati.
+
+Le conferme HIGH devono essere effettuate tramite GUI, mai soltanto tramite voce.
+
+---
+
+# PARTE 9 — PERMISSION MANAGER E SICUREZZA
+
+Questa parte è obbligatoria.
+
+L'autonomia deve essere elevata, ma le autorizzazioni devono essere applicate dal backend in modo deterministico.
+
+## LOW
+
+Operazioni ordinarie e generalmente reversibili:
+- Apertura applicazioni.
+- Ricerche web autorizzate.
+- Lettura file autorizzati.
+- Navigazione.
+- Consultazione informazioni.
+- Interazioni ordinarie.
+- Controlli multimediali.
+
+## MEDIUM
+
+Operazioni con modifiche circoscritte e generalmente reversibili:
+- Creazione file.
+- Organizzazione cartelle.
+- Modifiche a documenti.
+- Modifiche reversibili.
+- Operazioni di sistema circoscritte.
+
+## HIGH
+
+Operazioni critiche:
+- Eliminazioni importanti o irreversibili.
+- Invio di messaggi.
+- Invio di email.
+- Pubblicazioni.
+- Acquisti.
+- Transazioni.
+- Operazioni finanziarie.
+- Modifiche agli account.
+- Modifiche di sicurezza.
+- Interventi critici sul sistema.
+- Esposizione o trasferimento di dati personali.
+
+HIGH deve sempre richiedere conferma esplicita tramite GUI per la singola operazione.
+
+Non permettere:
+- Autorizzazioni permanenti implicite.
+- Conferme esclusivamente vocali.
+- Auto-elevazione degli agenti.
+- Modifiche delle policy da parte del modello.
+- Bypass di UAC.
+- Esecuzione automatica come amministratore.
+
+Preservare:
+- Permission Manager.
+- PathGuard.
+- Audit Log append-only.
+- Resource Lease Manager.
+- Kill Switch.
+- Browser isolato.
+- Protezioni anti-prompt-injection.
+- Controlli sulle operazioni non idempotenti.
+
+Gli agenti non possono concedersi permessi.
+
+Il livello massimo di rischio di ogni agente deve essere applicato dal backend, non dal prompt.
+
+---
+
+# PARTE 10 — INTERFACCIA UTENTE
+
+Riprogettare e integrare le interfacce necessarie senza compromettere l'esperienza principale.
+
+## Agent Center
+
+Deve mostrare:
+- I sette agenti.
+- Stato di ogni agente.
+- Incarico corrente.
+- Modello utilizzato.
+- Strumenti utilizzati.
+- Risultati.
+- Errori.
+- Cronologia.
+- Collaborazioni.
+- Task assegnati.
+
+L'utente deve poter capire cosa sta facendo JARVIS senza dover leggere log tecnici complessi.
+
+## Task Center
+
+Mostrare:
+- Task attivi.
+- Task completati.
+- Task in attesa.
+- Task falliti.
+- Avanzamento.
+- Dipendenze.
+- Agenti coinvolti.
+- Cronologia.
+- Possibilità di cancellare o mettere in pausa.
+
+## Computer Activity
+
+Mostrare:
+- Applicazioni individuate.
+- Applicazione attiva.
+- Finestre riconosciute.
+- Browser attivo.
+- Operazioni in corso.
+- Strumenti utilizzati.
+- Stato delle automazioni.
+- Errori.
+- Autorizzazioni richieste.
+
+## Global Activity Center
+
+Integrare gli stati globali già previsti:
+- Chat in elaborazione.
+- Agenti attivi.
+- Task.
+- Percentuali di avanzamento reali.
+- Notifiche.
+- Approvazioni.
+- Operazioni in background.
+
+## Design
+
+Mantenere l'identità visiva di JARVIS:
+- Moderna.
+- Tecnologica.
+- Pulita.
+- Elegante.
+- Con una gerarchia visiva chiara.
+
+Non riempire l'interfaccia di informazioni tecniche inutili.
+
+Tutti i dati visualizzati devono provenire dallo stato reale del backend.
+
+---
+
+# PARTE 11 — ARCHITETTURA E REQUISITI TECNICI
+
+Stack da preservare:
+- Windows 11.
+- Tauri 2.
+- React.
+- TypeScript.
+- Python.
+- FastAPI.
+- Ollama.
+- SQLite.
+- EventBus.
+- SSE.
+- Intelligent Model Router.
+- Resource Lease Manager.
+- Task Orchestrator.
+- Permission Manager.
+
+Hardware di riferimento:
+- NVIDIA RTX 4090.
+- Intel i9-14900KS.
+- 128 GB RAM.
+- Windows 11.
+
+Requisiti:
+
+1. Le automazioni devono essere gestite dal backend.
+2. Il frontend non deve poter eseguire codice arbitrario sul sistema.
+3. Ogni tool deve avere input/output strutturati.
+4. Ogni tool deve avere autorizzazioni definite.
+5. Ogni tool deve avere timeout e cancellazione.
+6. Ogni tool deve produrre log.
+7. Ogni operazione deve poter essere verificata.
+8. Evitare dipendenze duplicate.
+9. Evitare caricamenti inutili di modelli in VRAM.
+10. Gestire correttamente risorse e concorrenza.
+11. Preservare compatibilità con Tauri Updater.
+12. Mantenere funzionamento locale.
+
+Per ogni nuova dipendenza valutare:
+- Compatibilità Windows 11.
+- Compatibilità Python.
+- Compatibilità Tauri.
+- Licenza.
+- Dimensioni.
+- Prestazioni.
+- Manutenzione.
+- Possibilità di distribuzione.
+
+---
+
+# PARTE 12 — DATABASE, MEMORIA E PERSISTENZA
+
+Preservare tutti i database esistenti.
+
+Mantenere separazione tra:
+- Conversazioni.
+- Memoria personale.
+- Operazioni e task.
+
+Integrare la persistenza dei task e degli agenti con l'Operations Store.
+
+Le migrazioni devono:
+- Essere non distruttive.
+- Avere versionamento.
+- Prevedere backup.
+- Essere compatibili con le versioni precedenti.
+- Essere verificabili.
+- Gestire errori e rollback quando possibile.
+
+Non cancellare o sovrascrivere ricordi, conversazioni o configurazioni personali.
+
+Gli agenti devono poter recuperare memoria pertinente senza ricevere indiscriminatamente tutti i dati personali.
+
+---
+
+# PARTE 13 — TEST E VERIFICA INTEGRATA
+
+Non fermarsi alla creazione di interfacce o placeholder.
+
+Implementare realmente le funzionalità.
+
+Predisporre una campagna di test integrata che comprenda:
+
+## Agent System
+- Specializzazione dei sette agenti.
+- Selezione automatica.
+- Collaborazione.
+- Parallelizzazione.
+- Assegnazione task.
+- Model Router.
+- Resource Lease Manager.
+- Persistenza.
+- Recovery.
+
+## Computer Autonomy
+- Discovery applicazioni.
+- Apertura Spotify.
+- Apertura Chrome.
+- Apertura Discord.
+- Gestione finestre.
+- UI Automation.
+- Mouse.
+- Tastiera.
+- OCR.
+- Screenshot.
+- Gestione processi.
+- File System.
+
+## Browser
+- Avvio browser.
+- Ricerca Google.
+- Navigazione.
+- Click.
+- Scrittura.
+- Scroll.
+- Lettura pagine.
+- Download autorizzati.
+- Gestione errori.
+- Sicurezza web.
+
+## Autonomous Tasks
+- Richieste semplici.
+- Richieste multi-step.
+- Task paralleli.
+- Task con più agenti.
+- Errori intermedi.
+- Correzione automatica.
+- Verifica risultati.
+- Background execution.
+- Cancellazione.
+
+## Security
+- LOW.
+- MEDIUM.
+- HIGH.
+- Approvazione GUI.
+- Kill Switch.
+- PathGuard.
+- Audit.
+- Prompt injection.
+- SSRF.
+- Operazioni non idempotenti.
+
+## Voice
+- Push-to-Talk.
+- Wake Word.
+- Continuous Voice.
+- Comandi applicativi.
+- Comandi multi-step.
+- Interruzione.
+- Cambio pagina durante un incarico.
+
+### Distinzione obbligatoria dei risultati
+
+Nel report finale separare:
+1. Implementato.
+2. Testato automaticamente.
+3. Testato in ambiente Linux.
+4. Testato realmente su Windows 11.
+5. Verificato end-to-end.
+6. Non verificato.
+
+Non dichiarare che Spotify, Google Search, UI Automation o altre funzionalità sono operative se non sono state effettivamente verificate.
+
+I test simulati non costituiscono prova del funzionamento reale di Windows.
+
+Evitare campagne manuali ripetitive durante ogni singola fase: completare prima l'integrazione complessiva e poi effettuare una campagna unificata.
+
+---
+
+# PARTE 14 — PRESERVAZIONE DELLE FUNZIONALITÀ ESISTENTI
+
+Preservare integralmente tutto ciò che è già implementato:
+
+- Chat.
+- Streaming.
+- Ollama.
+- Intelligent Model Router.
+- Memoria personale avanzata.
+- Cronologia conversazioni.
+- Voice V2/V3.
+- Push-to-Talk.
+- Wake Word.
+- Continuous Voice.
+- Tauri Desktop.
+- Tauri Updater.
+- EventBus.
+- Autenticazione.
+- Operations Store.
+- Crash Recovery.
+- Watchdog.
+- Permission Manager.
+- PathGuard.
+- Audit Log.
+- Resource Lease Manager.
+- Tool Registry.
+- Tool Execution Engine.
+- Browser Automation.
+- Task Orchestrator.
+- Kill Switch.
+- Global Runtime.
+- Notifiche.
+- Agent System già presente.
+
+Non sostituire funzionalità funzionanti con nuove implementazioni incomplete.
+
+Non introdurre migrazioni distruttive.
+
+Non sovrascrivere `.env`, chiavi private, credenziali o configurazioni personali.
+
+Non inserire segreti nel repository.
+
+---
+
+# PARTE 15 — CONSEGNA FINALE
+
+Al termine dell'implementazione:
+
+1. Aggiornare la versione a 0.4.3 in tutti i punti pertinenti.
+2. Aggiornare IMPLEMENTATION_STATUS.md.
+3. Aggiornare la documentazione tecnica.
+4. Documentare i sette agenti e le loro responsabilità.
+5. Documentare Intelligent Agent Orchestrator.
+6. Documentare il sistema di Computer Autonomy.
+7. Documentare i nuovi tool e le relative autorizzazioni.
+8. Documentare eventuali dipendenze.
+9. Eseguire la campagna integrata di test.
+10. Verificare le migrazioni.
+11. Verificare la compatibilità dell'updater.
+12. Preparare la build Windows quando possibile.
+13. Fornire un report tecnico completo.
+14. Indicare chiaramente ciò che richiede ancora verifica sul computer reale.
+
+Non creare tag o release GitHub senza autorizzazione.
+
+Se il workspace non dispone di Git, non dichiarare di aver sincronizzato o pubblicato il progetto.
+
+Se il lavoro è troppo ampio per una singola sessione di Google AI Studio, suddividere internamente l'implementazione in fasi ordinate, mantenendo un checkpoint aggiornato e senza perdere i requisiti.
+
+Non interrompere il lavoro dopo aver creato soltanto le fondamenta: completare l'integrazione di tutte le parti previste prima di dichiarare conclusa la versione.
+
+---
+
+# CRITERIO FINALE DI SUCCESSO
+
+La versione 0.4.3 sarà considerata completa quando JARVIS sarà concretamente capace di:
+
+- Comprendere richieste naturali.
+- Recuperare il contesto personale.
+- Selezionare autonomamente gli agenti.
+- Coordinare specialisti.
+- Selezionare dinamicamente i modelli.
+- Pianificare incarichi.
+- Aprire applicazioni Windows.
+- Utilizzare interfacce grafiche.
+- Controllare mouse e tastiera.
+- Leggere lo schermo.
+- Utilizzare browser e Google.
+- Cercare e analizzare informazioni.
+- Gestire file e documenti.
+- Interagire con applicazioni reali.
+- Completare attività articolate.
+- Lavorare in background.
+- Verificare i risultati.
+- Recuperare dagli errori.
+- Rispettare sempre le autorizzazioni.
+
+Non voglio un semplice chatbot con alcune automazioni.
+
+Non voglio sette agenti che si limitano a rispondere separatamente.
+
+Non voglio un launcher che si limita ad aprire programmi.
+
+**Voglio un unico JARVIS intelligente, con specialisti che collaborano, capace di ragionare, pianificare, utilizzare concretamente il computer e portare a termine gli obiettivi che gli assegno.**
+
+La massima autonomia operativa possibile, mantenendo sicurezza, controllo locale e verificabilità, deve essere il principio guida dell'intera versione 0.4.3.

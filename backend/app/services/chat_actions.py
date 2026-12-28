@@ -102,6 +102,16 @@ _POSIX_PATH_RE = re.compile(r"(/(?:home|Users|tmp|var|workspace)[^\s\"'<>|,;]*)"
 _FS_READ_CUE_RE = re.compile(r"\b(?:leggi|mostra|contenuto\s+di|apri\s+il?\s*file|read)\b", re.IGNORECASE)
 _FS_LIST_CUE_RE = re.compile(r"\b(?:elenca|lista|mostra\s+i?\s*file|contenuto\s+della?\s*cartella|ls|dir|list)\b", re.IGNORECASE)
 _OPEN_JARVIS_PROJECT_RE = re.compile(r"\b(?:apri|mostra)\s+(?:il\s+)?progetto\s+jarvis\b", re.IGNORECASE)
+_MEDIA_PAUSE_RE = re.compile(r"\b(?:metti\s+in\s+pausa|pausa\s+(?:la\s+)?musica|riprendi\s+(?:la\s+)?musica|play\s*/?\s*pause)\b", re.IGNORECASE)
+_MEDIA_NEXT_RE = re.compile(r"\b(?:prossima\s+canzone|brano\s+successivo|canzone\s+successiva|skip\s+track)\b", re.IGNORECASE)
+_MEDIA_PREV_RE = re.compile(r"\b(?:canzone\s+precedente|brano\s+precedente|torna\s+alla\s+canzone\s+prima)\b", re.IGNORECASE)
+_VOL_UP_RE = re.compile(r"\balza\s+(?:il\s+)?volume\b", re.IGNORECASE)
+_VOL_DOWN_RE = re.compile(r"\babbassa\s+(?:il\s+)?volume\b", re.IGNORECASE)
+_VOL_MUTE_RE = re.compile(r"\b(?:muto|togli\s+(?:il\s+)?muto|disattiva\s+(?:l')?audio|silenzia\s+(?:il\s+)?pc)\b", re.IGNORECASE)
+_SPOTIFY_SEARCH_RE = re.compile(r"\bcerca\s+su\s+spotify\s+(.{2,100})", re.IGNORECASE)
+_SCREEN_READ_RE = re.compile(r"\b(?:cosa\s+c['’]è\s+sullo\s+schermo|cosa\s+ce\s+sullo\s+schermo|quale\s+finestra\s+è\s+attiva|finestra\s+attiva|leggi\s+lo\s+schermo)\b", re.IGNORECASE)
+_FIND_DUPLICATES_RE = re.compile(r"\btrova\s+(?:i\s+)?file\s+duplicati(?:\s+(?:su|sul|in|nel|nella)\s+(desktop|documenti|download|progetto\s+jarvis))?", re.IGNORECASE)
+_ORGANIZE_FILES_RE = re.compile(r"\borganizza\s+(?:i\s+)?file(?:\s+(?:su|sul|sulla|in|nel|nella)\s+(desktop|documenti|download|progetto\s+jarvis))?", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -268,6 +278,16 @@ class ChatActionBridge:
                 or _extract_close_app(text)
                 or _MKDIR_RE.search(text)
                 or _FS_SEARCH_RE.search(text)
+                or _MEDIA_PAUSE_RE.search(text)
+                or _MEDIA_NEXT_RE.search(text)
+                or _MEDIA_PREV_RE.search(text)
+                or _VOL_UP_RE.search(text)
+                or _VOL_DOWN_RE.search(text)
+                or _VOL_MUTE_RE.search(text)
+                or _SPOTIFY_SEARCH_RE.search(text)
+                or _SCREEN_READ_RE.search(text)
+                or _FIND_DUPLICATES_RE.search(text)
+                or _ORGANIZE_FILES_RE.search(text)
             ):
                 ctx.blocks.append("Kill Switch globale attivo: nessuna operazione PC o ricerca web eseguita.")
             return ctx
@@ -570,5 +590,127 @@ class ChatActionBridge:
                         ctx.blocks.append(f"La ricerca web per '{query}' non ha restituito risultati.")
                 else:
                     ctx.blocks.append(f"Ricerca web per '{query}' non riuscita: {search_res.get('error')}")
+
+        # 13. Controllo multimediale e volume (os.media_control — LOW)
+        media_action: str | None = None
+        if _MEDIA_PAUSE_RE.search(text):
+            media_action = "play_pause"
+        elif _MEDIA_NEXT_RE.search(text):
+            media_action = "next"
+        elif _MEDIA_PREV_RE.search(text):
+            media_action = "prev"
+        elif _VOL_UP_RE.search(text):
+            media_action = "volume_up"
+        elif _VOL_DOWN_RE.search(text):
+            media_action = "volume_down"
+        elif _VOL_MUTE_RE.search(text):
+            media_action = "mute"
+        if media_action and self._tool_engine is not None:
+            res = await self._tool_engine.invoke(
+                "os.media_control",
+                {"action": media_action},
+                actor="chat",
+                agent_id="system",
+                task_id=task_tag,
+                reason=f"Comando multimediale utente: {media_action}.",
+            )
+            ctx.executed_tools.append("os.media_control")
+            if res.ok:
+                ctx.blocks.append(f"Controllo media eseguito: {res.summary}.")
+            else:
+                ctx.blocks.append(f"Controllo media non eseguito ({res.status}): {res.error or res.summary}")
+
+        # 14. Ricerca rapida su Spotify (os.app_action — MEDIUM)
+        spotify_match = _SPOTIFY_SEARCH_RE.search(text)
+        if spotify_match and self._tool_engine is not None:
+            sp_query = spotify_match.group(1).strip().rstrip(".,;?!\"'")
+            res = await self._tool_engine.invoke(
+                "os.app_action",
+                {"app": "spotify", "action": "search", "query": sp_query},
+                actor="chat",
+                agent_id="personal_assistant",
+                task_id=task_tag,
+                reason=f"Ricerca musicale su Spotify: '{sp_query}'.",
+            )
+            ctx.executed_tools.append("os.app_action")
+            if res.ok:
+                ctx.blocks.append(f"Spotify: {res.summary}.")
+            elif res.status == "awaiting_approval":
+                ctx.blocks.append(
+                    f"La ricerca su Spotify richiede approvazione (approval_id={res.approval_id})."
+                )
+            else:
+                ctx.blocks.append(f"Spotify non eseguito ({res.status}): {res.error or res.summary}")
+
+        # 15. Comprensione schermo / finestra attiva (os.screen_read — LOW)
+        if _SCREEN_READ_RE.search(text) and self._tool_engine is not None:
+            res = await self._tool_engine.invoke(
+                "os.screen_read",
+                {"include_ocr": False},
+                actor="chat",
+                agent_id="system",
+                task_id=task_tag,
+                reason="Richiesta utente sulla finestra attiva sullo schermo.",
+            )
+            ctx.executed_tools.append("os.screen_read")
+            if res.ok:
+                ctx.blocks.append(f"Schermo rilevato ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
+            else:
+                ctx.blocks.append(f"Lettura schermo non disponibile ({res.status}): {res.error or res.summary}")
+
+        # 16. Ricerca file duplicati (fs.find_duplicates — LOW + PathGuard)
+        dup_match = _FIND_DUPLICATES_RE.search(text)
+        if dup_match and self._tool_engine is not None:
+            alias = dup_match.group(1)
+            base_dir = _resolve_friendly_root(alias, self._allowed_roots())
+            if not base_dir:
+                ctx.blocks.append(
+                    "Ricerca file duplicati non eseguita: nessuna cartella autorizzata corrispondente in PathGuard."
+                )
+            else:
+                res = await self._tool_engine.invoke(
+                    "fs.find_duplicates",
+                    {"path": base_dir},
+                    actor="chat",
+                    agent_id="personal_assistant",
+                    task_id=task_tag,
+                    reason=f"Ricerca duplicati SHA-256 in '{base_dir}'.",
+                )
+                ctx.executed_tools.append("fs.find_duplicates")
+                if res.ok:
+                    ctx.blocks.append(f"Duplicati in `{base_dir}` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)[:3500]}")
+                else:
+                    ctx.blocks.append(f"`fs.find_duplicates` non eseguito ({res.status}): {res.error or res.summary}")
+
+        # 17. Organizzazione file per categoria — SOLO ANTEPRIMA dry_run=True da chat
+        org_match = _ORGANIZE_FILES_RE.search(text)
+        if org_match and self._tool_engine is not None:
+            alias = org_match.group(1)
+            base_dir = _resolve_friendly_root(alias, self._allowed_roots())
+            if not base_dir:
+                ctx.blocks.append(
+                    "Anteprima organizzazione file non eseguita: la cartella non è tra le cartelle autorizzate di PathGuard."
+                )
+            else:
+                res = await self._tool_engine.invoke(
+                    "fs.organize",
+                    {"path": base_dir, "dry_run": True},
+                    actor="chat",
+                    agent_id="personal_assistant",
+                    task_id=task_tag,
+                    reason=f"Anteprima organizzazione file in '{base_dir}'.",
+                )
+                ctx.executed_tools.append("fs.organize")
+                if res.ok:
+                    ctx.blocks.append(
+                        f"Anteprima organizzazione file in `{base_dir}` (NESSUNA modifica effettuata):\n"
+                        f"{json.dumps(res.data, ensure_ascii=False)[:3500]}"
+                    )
+                elif res.status == "awaiting_approval":
+                    ctx.blocks.append(
+                        f"L'organizzazione file richiede approvazione (approval_id={res.approval_id})."
+                    )
+                else:
+                    ctx.blocks.append(f"`fs.organize` non eseguito ({res.status}): {res.error or res.summary}")
 
         return ctx

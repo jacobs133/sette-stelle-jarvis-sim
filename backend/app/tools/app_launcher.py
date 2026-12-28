@@ -55,6 +55,20 @@ _ALIAS_MAP: dict[str, str] = {
     "impostazioni windows": "settings",
     "windows settings": "settings",
     "settings": "settings",
+    "impostazioni audio": "settings_sound",
+    "audio": "settings_sound",
+    "suono": "settings_sound",
+    "impostazioni schermo": "settings_display",
+    "schermo": "settings_display",
+    "display": "settings_display",
+    "impostazioni rete": "settings_network",
+    "rete": "settings_network",
+    "wifi": "settings_network",
+    "wi-fi": "settings_network",
+    "gestione attività": "taskmgr",
+    "gestione attivita": "taskmgr",
+    "task manager": "taskmgr",
+    "taskmgr": "taskmgr",
     "visual studio code": "vscode",
     "vs code": "vscode",
     "vscode": "vscode",
@@ -78,6 +92,10 @@ _ALIAS_MAP: dict[str, str] = {
 # URI/eseguibili built-in sicuri e ufficiali di Windows 11.
 _WINDOWS_BUILTIN_TARGETS: tuple[tuple[str, str, str, str], ...] = (
     ("settings", "Impostazioni di Windows", "uri", "ms-settings:"),
+    ("settings_sound", "Impostazioni Audio", "uri", "ms-settings:sound"),
+    ("settings_display", "Impostazioni Schermo", "uri", "ms-settings:display"),
+    ("settings_network", "Impostazioni Rete", "uri", "ms-settings:network"),
+    ("taskmgr", "Gestione attività", "exe", "taskmgr.exe"),
     ("explorer", "Esplora file", "exe", "explorer.exe"),
     ("notepad", "Blocco note", "exe", "notepad.exe"),
     ("calculator", "Calcolatrice", "exe", "calc.exe"),
@@ -558,3 +576,55 @@ class WindowsAppLauncher:
                 "error": f"Impossibile avviare '{app.name}': {exc}",
                 "app": app.to_dict(),
             }
+
+    def focus_or_launch(self, query: str, *, kill_switch: KillSwitchController | None = None) -> dict[str, Any]:
+        """Se l'app è già aperta su Windows 11 porta la finestra in primo piano; altrimenti la avvia."""
+        if sys.platform == "win32":
+            norm = normalize_app_name(query)
+            app, _ = self.resolve(query)
+            needle = (app.name if app else query).strip().lower()
+            hint = (app.process_hint if app else norm).strip().lower()
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                matched_hwnd: int | None = None
+                matched_title = ""
+
+                @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)  # type: ignore[attr-defined]
+                def _enum(hwnd: int, _lparam: int) -> bool:
+                    nonlocal matched_hwnd, matched_title
+                    if matched_hwnd is not None:
+                        return False
+                    if user32.IsWindowVisible(hwnd):
+                        length = user32.GetWindowTextLengthW(hwnd)
+                        if length > 0:
+                            buf = ctypes.create_unicode_buffer(length + 1)
+                            user32.GetWindowTextW(hwnd, buf, length + 1)
+                            title = buf.value.strip()
+                            low = title.lower()
+                            if (needle and needle in low) or (hint and len(hint) >= 3 and hint in low):
+                                matched_hwnd = int(hwnd)
+                                matched_title = title
+                                return False
+                    return True
+
+                user32.EnumWindows(_enum, 0)
+                if matched_hwnd is not None:
+                    SW_RESTORE = 9
+                    user32.ShowWindow(matched_hwnd, SW_RESTORE)
+                    user32.SetForegroundWindow(matched_hwnd)
+                    return {
+                        "ok": True,
+                        "status": "succeeded",
+                        "focused_existing": True,
+                        "already_running": True,
+                        "hwnd": matched_hwnd,
+                        "window_title": matched_title,
+                        "app": app.to_dict() if app else {"id": norm, "name": query},
+                        "verified": True,
+                    }
+            except Exception:
+                pass
+        return self.launch(query, kill_switch=kill_switch)

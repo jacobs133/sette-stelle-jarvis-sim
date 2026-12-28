@@ -1,7 +1,7 @@
 # JARVIS v0.4.0 — Stato di Implementazione (F1–F7)
 
-> Versione pubblica corrente: **`0.4.1`** (bump da **`0.4.0`** con interazione PC/Web reale in chat, Wake Word «Jarvis» end-to-end e fix CI smoke test `401`).  
-> Ultimo aggiornamento: preparazione release **`v0.4.1`**.
+> Versione pubblica corrente: **`0.4.3`** (bump da **`0.4.1`** con *Advanced Agent Intelligence & Full Computer Autonomy*).  
+> Ultimo aggiornamento: preparazione release **`v0.4.3`**.
 
 ## Legenda stati
 - **IMPLEMENTED**: codice sorgente scritto e integrato nel workspace.
@@ -98,6 +98,24 @@
   - Pronuncia reale «Jarvis» con microfono Windows 11 e modello `openWakeWord` ONNX caricato.
   - Apertura reale app Win32/UWP (Chrome, Discord, Steam, Impostazioni di Windows) e lettura `os.list_windows` tramite PowerShell non-admin.
   - Navigazione tra pagine Windows desktop durante streaming Ollama, risposta vocale TTS e task multi-agente reali.
+
+## Release `v0.4.3` — Advanced Agent Intelligence & Full Computer Autonomy
+- **Versione coerente `0.4.3`**: aggiornati `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `backend/pyproject.toml`, `backend/app/__init__.py`, `src/components/jarvis/shell.tsx`, `src/lib/jarvis/store.tsx`, `.github/workflows/windows-release.yml`. Preservari intatti `vite.config.ts` e le dipendenze dev aggiunte dall'utente in `package.json`.
+- **Documentazione release**: `docs/RELEASE_NOTES_v0.4.3.md`.
+- **7 specialisti & Intelligent Orchestrator**: `backend/app/agents/{base,specialists,intelligent_orchestrator,orchestrator}.py` con prompt operativi, obiettivi, regole di collaborazione, allowlist/risk ceiling backend, selezione automatica del team minimo, esecuzione parallela read-only controllata, handoff `agent_messages`, verifica evidenze con ciclo di correzione limitato e integrazione dinamica con `ModelRouterService.route_request()`.
+- **Database operativo v4**: `backend/app/ops_store/{schema,repository}.py` con migrazione non distruttiva e backup automatico `pre_ops_v4`, tabella `agent_messages`, colonne `model_used`, `reasoning_note`, `verification_status`, `correction_cycle` su `task_steps`.
+- **Windows Computer Autonomy**: `backend/app/tools/computer_autonomy.py`, `ui_automation_tool.py` esteso (`restore`/`minimize`/`maximize`/`list_ui_elements`/`click_element`), `app_launcher.py` (`focus_or_launch` + impostazioni audio/schermo/rete/taskmgr), permessi canonici aggiornati in `permissions.py`, nuovi trigger italiani in `chat_actions.py`, cablaggio completo in `main.py` e `agents_api.py`.
+- **Control Center UI**: nuovo **Agent Center** (`src/components/jarvis/agents.tsx`), **Attività** potenziata (`src/components/jarvis/tasks.tsx` con `%`, `model_used`, `verification_status`, dipendenze, scambi tra agenti e **Riprendi**), nuovo pannello **Computer Activity** (`src/components/jarvis/computer-activity-panel.tsx`) integrato in `src/components/jarvis/system.tsx`.
+
+### Matrice di verifica onesta (`v0.4.3`)
+| Categoria | Dettaglio |
+|---|---|
+| **Implementato** | Tutti i moduli backend, DB `operations.db` v4, tool `computer_autonomy`, API `/agents/*` e `/computer/status`, UI Agent Center / Attività / Computer Activity, bump `0.4.3`, `docs/RELEASE_NOTES_v0.4.3.md`. |
+| **Testato automaticamente** | `py_compile` su tutti i file Python toccati; `test_v043_orchestration_autonomy.py`, `test_critical_fixes.py`, `test_chat_actions_and_ddg.py`; `tsc --noEmit`; `vitest run` (incluso `v043-agent-center.test.ts`); `compile_applet` e `lint_applet`. |
+| **Testato in Linux** | Logica orchestratore, selezione team minimo, parallelizzazione step read-only, `agent_messages`, migrazione `operations.db` v4, `PathGuard`, `FindDuplicatesTool`, `FileOrganizeTool` dry-run, validazione HTTPS, sicurezza Discord solo bozza e stato `unavailable` onesto dei tool Windows. |
+| **Testato su Windows 11** | **NO** — questo container è Linux. |
+| **Verificato E2E** | **NO** — nessun microfono fisico, desktop Windows 11, Ollama reale o browser Playwright in questo ambiente. |
+| **Non verificato (PENDING)** | Wake Word «Jarvis» su microfono Windows 11, `os.ui_automation` (`UIAutomationClient`), `os.input_control` (`SendInput`), `os.clipboard`, `os.media_control`, ricerca Spotify URI, apertura URL Chrome/Edge, OCR locale, build nativa Tauri/Rust (`cargo`) e packaging PyInstaller. |
 
 ## Open Items & Toolchain Limits
 - Nessuna directory `.git` presente nel container: nessuna operazione di commit/push/tag/release GitHub è stata eseguita né simulata.

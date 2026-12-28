@@ -242,11 +242,27 @@ export function closeIsolatedBrowser(endpoint: string) {
 
 // --- F5: Multi-Agent & Persistent Tasks ---
 
+export interface AgentRecentStepDto {
+  task_id: string;
+  task_title?: string | null;
+  description: string;
+  status: string;
+  tool_name: string | null;
+  model_used?: string | null;
+  verification_status?: string | null;
+  finished_at?: string | null;
+}
+
 export interface SpecialistAgentDto {
   id: string;
   name: string;
   role: string;
   description: string;
+  system_prompt?: string;
+  objectives?: string[];
+  collaboration_rules?: string[];
+  output_format?: string;
+  timeout_seconds?: number;
   allowed_tools: string[];
   routing_hint: string;
   max_risk_ceiling: "low" | "medium" | "high";
@@ -254,6 +270,13 @@ export interface SpecialistAgentDto {
   capabilities: string[];
   active_tasks: number;
   status: string;
+  current_task?: string | null;
+  current_model?: string | null;
+  last_activity_at?: string | null;
+  last_result?: string | null;
+  completed_count?: number;
+  failed_count?: number;
+  recent_history?: AgentRecentStepDto[];
 }
 
 export interface TaskStepDto {
@@ -263,12 +286,17 @@ export interface TaskStepDto {
   agent_id: string;
   description: string;
   status: string;
+  depends_on?: string[];
   output_summary: string | null;
   error: string | null;
   tool_name: string | null;
   approval_id: string | null;
   tainted: boolean;
   attempts: number;
+  model_used?: string | null;
+  reasoning_note?: string | null;
+  verification_status?: string | null;
+  correction_cycle?: number;
 }
 
 export interface PersistentTaskDto {
@@ -287,13 +315,156 @@ export interface PersistentTaskDto {
   steps?: TaskStepDto[];
 }
 
+export interface AgentMessageDto {
+  id: string;
+  task_id: string;
+  step_id: string | null;
+  from_agent: string;
+  to_agent: string;
+  message_type: string;
+  summary: string;
+  payload?: Record<string, unknown>;
+  tainted: boolean;
+  created_at: string;
+}
+
+export interface AgentHistoryItemDto {
+  id: string;
+  task_id: string;
+  task_title?: string | null;
+  seq: number;
+  agent_id: string;
+  description: string;
+  status: string;
+  tool_name: string | null;
+  model_used?: string | null;
+  verification_status?: string | null;
+  output_summary?: string | null;
+  error?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface StrategyDecisionDto {
+  mode: "direct" | "single_specialist" | "multi_specialist" | "full_plan";
+  selected_agents: string[];
+  reason: string;
+  parallel_groups: string[][];
+  steps?: Array<Record<string, unknown>>;
+}
+
+export interface OrchestrateResponseDto {
+  task: PersistentTaskDto;
+  steps: TaskStepDto[];
+  strategy: StrategyDecisionDto;
+}
+
+export interface TaskDetailResponseDto {
+  task: PersistentTaskDto;
+  steps: TaskStepDto[];
+  invocations: ToolInvocationDto[];
+  messages: AgentMessageDto[];
+}
+
+export interface ComputerStatusDto {
+  platform: string;
+  kill_switch_active: boolean;
+  discovered_apps_count: number;
+  discovered_apps_sample: Array<{
+    id: string;
+    name: string;
+    source: string;
+    kind: string;
+    target: string;
+  }>;
+  browser: {
+    available?: boolean;
+    reason?: string;
+    playwright_installed?: boolean;
+    session_open?: boolean;
+    current_url?: string | null;
+  };
+  tools: Array<{
+    name: string;
+    title: string;
+    category: string;
+    read_only: boolean;
+    platform: string;
+    available: boolean;
+    reason: string;
+  }>;
+  pending_approvals: number;
+}
+
+export function computeTaskProgress(task: Pick<PersistentTaskDto, "status" | "steps">): number {
+  const steps = task.steps ?? [];
+  if (steps.length === 0) {
+    return task.status === "completed" ? 100 : 0;
+  }
+  const done = steps.filter((s) => s.status === "completed" || s.status === "skipped").length;
+  return Math.round((done / steps.length) * 100);
+}
+
 export function fetchSpecialistAgents(endpoint: string) {
   return authedJson<{ agents: SpecialistAgentDto[]; count: number }>(endpoint, "/api/v1/agents");
+}
+
+export function previewAgentStrategy(endpoint: string, goal: string) {
+  return authedJson<{ strategy: StrategyDecisionDto }>(
+    endpoint,
+    "/api/v1/agents/preview-strategy",
+    {
+      method: "POST",
+      body: JSON.stringify({ goal }),
+    },
+  );
+}
+
+export function orchestrateGoal(
+  endpoint: string,
+  payload: {
+    goal: string;
+    title?: string;
+    priority?: "low" | "medium" | "high";
+    auto_run?: boolean;
+  },
+) {
+  return authedJson<OrchestrateResponseDto>(endpoint, "/api/v1/agents/orchestrate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    timeoutMs: 45000,
+  });
+}
+
+export function fetchAgentHistory(endpoint: string, agentId?: string, limit = 60) {
+  const qs = agentId
+    ? `?agent_id=${encodeURIComponent(agentId)}&limit=${limit}`
+    : `?limit=${limit}`;
+  return authedJson<{ history: AgentHistoryItemDto[]; count: number }>(
+    endpoint,
+    `/api/v1/agents/history${qs}`,
+  );
+}
+
+export function fetchAgentMessages(endpoint: string, taskId?: string, limit = 80) {
+  const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}&limit=${limit}` : `?limit=${limit}`;
+  return authedJson<{ messages: AgentMessageDto[]; count: number }>(
+    endpoint,
+    `/api/v1/agents/messages${qs}`,
+  );
+}
+
+export function fetchComputerStatus(endpoint: string) {
+  return authedJson<ComputerStatusDto>(endpoint, "/api/v1/computer/status");
 }
 
 export function fetchPersistentTasks(endpoint: string, status?: string) {
   const qs = status && status !== "all" ? `?status=${encodeURIComponent(status)}` : "";
   return authedJson<{ tasks: PersistentTaskDto[]; count: number }>(endpoint, `/api/v1/tasks${qs}`);
+}
+
+export function fetchTaskDetail(endpoint: string, taskId: string) {
+  return authedJson<TaskDetailResponseDto>(endpoint, `/api/v1/tasks/${encodeURIComponent(taskId)}`);
 }
 
 export function createPersistentTask(
@@ -311,6 +482,17 @@ export function runPersistentTask(endpoint: string, taskId: string) {
     endpoint,
     `/api/v1/tasks/${encodeURIComponent(taskId)}/run`,
     { method: "POST" },
+  );
+}
+
+export function resumePersistentTask(endpoint: string, taskId: string, approvalId?: string | null) {
+  return authedJson<{ task: PersistentTaskDto; steps: TaskStepDto[] }>(
+    endpoint,
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/resume`,
+    {
+      method: "POST",
+      body: JSON.stringify({ approval_id: approvalId ?? null }),
+    },
   );
 }
 

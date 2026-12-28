@@ -4,10 +4,14 @@ import { toast } from "sonner";
 import { useJarvis } from "@/lib/jarvis/store";
 import {
   cancelPersistentTask,
+  computeTaskProgress,
   createPersistentTask,
   fetchPersistentTasks,
+  fetchTaskDetail,
   pausePersistentTask,
+  resumePersistentTask,
   runPersistentTask,
+  type AgentMessageDto,
   type PersistentTaskDto,
 } from "@/lib/jarvis/autonomy-api";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
@@ -39,6 +43,7 @@ export function TasksPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [detail, setDetail] = useState<PersistentTaskDto | null>(null);
+  const [detailMessages, setDetailMessages] = useState<AgentMessageDto[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newGoal, setNewGoal] = useState("");
@@ -69,6 +74,18 @@ export function TasksPage() {
     void load();
   }, [load]);
 
+  async function openDetail(task: PersistentTaskDto) {
+    setDetail(task);
+    setDetailMessages([]);
+    try {
+      const res = await fetchTaskDetail(settings.endpoint, task.id);
+      setDetail({ ...res.task, steps: res.steps });
+      setDetailMessages(res.messages ?? []);
+    } catch {
+      /* mantiene riepilogo già caricato */
+    }
+  }
+
   async function handleCreate() {
     if (!newTitle.trim() || !newGoal.trim()) {
       toast.error("Inserisci titolo e obiettivo del task.");
@@ -94,12 +111,15 @@ export function TasksPage() {
     }
   }
 
-  async function handleAction(taskId: string, action: "run" | "pause" | "cancel") {
+  async function handleAction(taskId: string, action: "run" | "resume" | "pause" | "cancel") {
     setBusyId(taskId);
     try {
       if (action === "run") {
         await runPersistentTask(settings.endpoint, taskId);
         toast.success("Task eseguito.");
+      } else if (action === "resume") {
+        await resumePersistentTask(settings.endpoint, taskId);
+        toast.success("Task ripreso.");
       } else if (action === "pause") {
         await pausePersistentTask(settings.endpoint, taskId);
         toast.success("Task messo in pausa.");
@@ -118,9 +138,9 @@ export function TasksPage() {
   return (
     <div className="page">
       <PageHeading
-        eyebrow="ORCHESTRAZIONE PERSISTENTE"
+        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.4.3"
         title="Attività"
-        description="Task reali salvati in operations.db con step verificabili, approvazioni UI e pausa/annullamento."
+        description="Task reali salvati in operations.db con avanzamento percentuale, modelli utilizzati, verifiche e collaborazione tra specialisti."
       />
       <div className="filters">
         {Object.entries(STATUS_LABELS).map(([key, label]) => (
@@ -161,72 +181,84 @@ export function TasksPage() {
         </div>
       )}
       <div className="task-list">
-        {tasks.map((t) => (
-          <article key={t.id} className="panel task-card">
-            <span className="agent-avatar">
-              <ListTodo size={17} />
-            </span>
-            <div>
-              <h3>{t.title}</h3>
-              <p>
-                {t.goal.slice(0, 120)} · {t.steps?.length ?? 0} step
-                {t.tainted ? " · dati esterni" : ""}
-              </p>
-            </div>
-            <span>
-              <Badge tone={toneForStatus(t.status)}>{STATUS_LABELS[t.status] ?? t.status}</Badge>
-              <Badge>Priorità {t.priority}</Badge>
-            </span>
-            <button
-              className="icon-button"
-              aria-label={`Dettagli ${t.title}`}
-              onClick={() => setDetail(t)}
-            >
-              <Eye size={17} />
-            </button>
-            {["pending", "paused"].includes(t.status) && (
+        {tasks.map((t) => {
+          const pct = computeTaskProgress(t);
+          return (
+            <article key={t.id} className="panel task-card">
+              <span className="agent-avatar">
+                <ListTodo size={17} />
+              </span>
+              <div>
+                <h3>{t.title}</h3>
+                <p>
+                  {t.goal.slice(0, 120)} · {t.steps?.length ?? 0} step · {pct}%
+                  {t.tainted ? " · dati esterni" : ""}
+                </p>
+              </div>
+              <span>
+                <Badge tone={toneForStatus(t.status)}>{STATUS_LABELS[t.status] ?? t.status}</Badge>
+                <Badge>Priorità {t.priority}</Badge>
+              </span>
               <button
                 className="icon-button"
-                aria-label={`Avvia ${t.title}`}
-                disabled={busyId === t.id}
-                onClick={() => void handleAction(t.id, "run")}
+                aria-label={`Dettagli ${t.title}`}
+                onClick={() => void openDetail(t)}
               >
-                <Play size={16} />
+                <Eye size={17} />
               </button>
-            )}
-            {t.status === "running" && (
-              <button
-                className="icon-button"
-                aria-label={`Metti in pausa ${t.title}`}
-                disabled={busyId === t.id}
-                onClick={() => void handleAction(t.id, "pause")}
-              >
-                <Pause size={16} />
-              </button>
-            )}
-            {["pending", "running", "waiting_approval", "paused"].includes(t.status) && (
-              <button
-                className="icon-button"
-                aria-label={`Annulla ${t.title}`}
-                disabled={busyId === t.id}
-                onClick={() => void handleAction(t.id, "cancel")}
-              >
-                <X size={17} />
-              </button>
-            )}
-          </article>
-        ))}
+              {t.status === "pending" && (
+                <button
+                  className="icon-button"
+                  aria-label={`Avvia ${t.title}`}
+                  disabled={busyId === t.id}
+                  onClick={() => void handleAction(t.id, "run")}
+                >
+                  <Play size={16} />
+                </button>
+              )}
+              {["paused", "waiting_approval"].includes(t.status) && (
+                <button
+                  className="button outlined"
+                  disabled={busyId === t.id}
+                  onClick={() => void handleAction(t.id, "resume")}
+                >
+                  <Play size={13} /> Riprendi
+                </button>
+              )}
+              {t.status === "running" && (
+                <button
+                  className="icon-button"
+                  aria-label={`Metti in pausa ${t.title}`}
+                  disabled={busyId === t.id}
+                  onClick={() => void handleAction(t.id, "pause")}
+                >
+                  <Pause size={16} />
+                </button>
+              )}
+              {["pending", "running", "waiting_approval", "paused"].includes(t.status) && (
+                <button
+                  className="icon-button"
+                  aria-label={`Annulla ${t.title}`}
+                  disabled={busyId === t.id}
+                  onClick={() => void handleAction(t.id, "cancel")}
+                >
+                  <X size={17} />
+                </button>
+              )}
+            </article>
+          );
+        })}
       </div>
       {backendReady && !tasks.length && !loading && (
         <div className="empty-state">Nessun task reale registrato in questa categoria.</div>
       )}
 
       <Dialog open={!!detail} onOpenChange={() => setDetail(null)}>
-        <DialogContent>
+        <DialogContent className="max-h-[85vh] overflow-y-auto">
           <DialogTitle>{detail?.title}</DialogTitle>
           <DialogDescription>
             Stato: {detail ? (STATUS_LABELS[detail.status] ?? detail.status) : ""} · Priorità{" "}
-            {detail?.priority}
+            {detail?.priority} · Avanzamento: {detail ? computeTaskProgress(detail) : 0}%
           </DialogDescription>
           <p className="muted">{detail?.goal}</p>
           {detail?.error && <p className="connection-result">{detail.error}</p>}
@@ -237,14 +269,26 @@ export function TasksPage() {
                 key={s.id}
                 className="rounded-md border border-border/60 bg-background/40 p-2 text-xs"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <strong>
                     {s.seq}. [{s.agent_id}] {s.description}
                   </strong>
-                  <Badge tone={toneForStatus(s.status)}>
-                    {STATUS_LABELS[s.status] ?? s.status}
-                  </Badge>
+                  <span className="flex flex-wrap items-center gap-1">
+                    {s.model_used && <Badge>{s.model_used}</Badge>}
+                    {s.verification_status && (
+                      <Badge tone={s.verification_status === "verified" ? "success" : "default"}>
+                        {s.verification_status}
+                      </Badge>
+                    )}
+                    {s.tainted && <Badge tone="amber">tainted</Badge>}
+                    <Badge tone={toneForStatus(s.status)}>
+                      {STATUS_LABELS[s.status] ?? s.status}
+                    </Badge>
+                  </span>
                 </div>
+                {s.depends_on && s.depends_on.length > 0 && (
+                  <p className="muted mt-1">Dipendenze: {s.depends_on.length} step</p>
+                )}
                 {s.output_summary && <p className="muted mt-1">{s.output_summary}</p>}
                 {s.error && <p className="connection-result mt-1">{s.error}</p>}
                 {s.approval_id && (
@@ -256,6 +300,27 @@ export function TasksPage() {
               </div>
             ))}
           </div>
+          {detailMessages.length > 0 && (
+            <>
+              <h3>Scambi tra agenti</h3>
+              <div className="space-y-2">
+                {detailMessages.map((m) => (
+                  <div
+                    key={m.id}
+                    className="rounded-md border border-border/50 bg-background/40 p-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <strong>
+                        {m.from_agent} → {m.to_agent}
+                      </strong>
+                      <Badge tone="cyan">{m.message_type}</Badge>
+                    </div>
+                    <p className="muted mt-1">{m.summary}</p>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
         </DialogContent>
       </Dialog>
 

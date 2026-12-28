@@ -39,6 +39,8 @@ from app.proactive.engine import ProactiveEngine
 from app.services.chat import ChatService
 from app.services.chat_actions import ChatActionBridge
 from app.settings_store import AppSettingsStore
+from app.tools.app_launcher import WindowsAppLauncher
+from app.tools.computer_autonomy import build_computer_autonomy_tools
 from app.tools.dev_tools import build_dev_tools
 from app.tools.engine import ToolExecutionEngine
 from app.tools.fs_tools import build_fs_tools
@@ -230,10 +232,13 @@ def create_app(
     active_kill_switch = KillSwitchController(audit=active_audit, event_bus=active_event_bus)
     resolved_data_dir = active_settings.resolve_data_dir()
     active_hw_monitor = getattr(active_router, "_hardware_monitor", None) or LocalHardwareMonitor()
+    active_app_launcher = WindowsAppLauncher()
     active_tool_registry = ToolRegistry()
     for _tool in build_fs_tools(active_path_guard):
         active_tool_registry.register(_tool)
-    for _tool in build_system_tools(active_hw_monitor, active_kill_switch):
+    for _tool in build_system_tools(active_hw_monitor, active_kill_switch, launcher=active_app_launcher):
+        active_tool_registry.register(_tool)
+    for _tool in build_computer_autonomy_tools(active_path_guard, active_kill_switch, launcher=active_app_launcher):
         active_tool_registry.register(_tool)
     active_tool_registry.register(PowerShellTool(active_kill_switch))
     active_tool_registry.register(WindowsUiAutomationTool())
@@ -277,6 +282,7 @@ def create_app(
         audit=active_audit,
         event_bus=active_event_bus,
         lease_coordinator=active_lease_coordinator,
+        model_router=active_router,
     )
 
     # F6: Wake Word locale CPU («Jarvis»), Turn Manager (3 modalità) & Proactivity
@@ -395,6 +401,7 @@ def create_app(
     app.state.kill_switch = active_kill_switch
     app.state.tool_registry = active_tool_registry
     app.state.tool_engine = active_tool_engine
+    app.state.app_launcher = active_app_launcher
     app.state.web_policy = active_web_policy
     app.state.web_fetch_client = active_web_fetch
     app.state.web_search_provider = active_web_search

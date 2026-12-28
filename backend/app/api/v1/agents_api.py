@@ -37,6 +37,18 @@ class TaskResumeRequest(BaseModel):
     approval_id: str | None = None
 
 
+class OrchestrateGoalRequest(BaseModel):
+    goal: str = Field(..., min_length=1, max_length=4000)
+    title: str | None = Field(default=None, max_length=180)
+    priority: str = Field(default="medium", pattern="^(low|medium|high)$")
+    conversation_id: str | None = None
+    auto_run: bool = True
+
+
+class PreviewStrategyRequest(BaseModel):
+    goal: str = Field(..., min_length=1, max_length=4000)
+
+
 def _get_orchestrator(request: Request) -> TaskOrchestrator:
     orch = getattr(request.app.state, "task_orchestrator", None)
     if orch is None:
@@ -49,6 +61,116 @@ async def list_agents(request: Request) -> dict[str, Any]:
     orch = _get_orchestrator(request)
     agents = orch.list_agents()
     return {"agents": agents, "count": len(agents)}
+
+
+@router.post("/agents/preview-strategy")
+async def preview_strategy(payload: PreviewStrategyRequest, request: Request) -> dict[str, Any]:
+    orch = _get_orchestrator(request)
+    return {"strategy": orch.preview_strategy(payload.goal, origin="user_ui")}
+
+
+@router.post("/agents/orchestrate")
+async def orchestrate_goal(payload: OrchestrateGoalRequest, request: Request) -> dict[str, Any]:
+    orch = _get_orchestrator(request)
+    created = orch.plan_and_create_task(
+        goal=payload.goal,
+        title=payload.title,
+        priority=payload.priority,
+        origin="user_ui",
+        conversation_id=payload.conversation_id,
+    )
+    if payload.auto_run:
+        executed = await orch.execute_task(created["task"]["id"])
+        return {**executed, "strategy": created["strategy"]}
+    return created
+
+
+@router.get("/agents/history")
+async def list_agent_history(
+    request: Request,
+    agent_id: str | None = Query(default=None),
+    limit: int = Query(default=80, ge=1, le=200),
+) -> dict[str, Any]:
+    orch = _get_orchestrator(request)
+    items = orch.list_agent_history(agent_id=agent_id, limit=limit)
+    return {"history": items, "count": len(items)}
+
+
+@router.get("/agents/messages")
+async def list_agent_messages(
+    request: Request,
+    task_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=300),
+) -> dict[str, Any]:
+    orch = _get_orchestrator(request)
+    items = orch.list_agent_messages(task_id=task_id, limit=limit)
+    return {"messages": items, "count": len(items)}
+
+
+@router.get("/computer/status")
+async def computer_status(request: Request) -> dict[str, Any]:
+    import sys
+
+    launcher = getattr(request.app.state, "app_launcher", None)
+    registry = getattr(request.app.state, "tool_registry", None)
+    browser = getattr(request.app.state, "browser_adapter", None)
+    pm = getattr(request.app.state, "permission_manager", None)
+    ks = getattr(request.app.state, "kill_switch", None)
+
+    discovered: list[dict[str, Any]] = []
+    if launcher is not None:
+        try:
+            apps = launcher.discover_apps()
+            discovered = [a.to_dict() for a in apps[:24]]
+            total_apps = len(apps)
+        except Exception:
+            total_apps = 0
+    else:
+        total_apps = 0
+
+    tools_info: list[dict[str, Any]] = []
+    if registry is not None:
+        for t in registry.list_all():
+            avail = t.availability()
+            tools_info.append(
+                {
+                    "name": t.spec.name,
+                    "title": t.spec.title,
+                    "category": t.spec.category,
+                    "read_only": t.spec.read_only,
+                    "platform": t.spec.platform,
+                    "available": avail.available,
+                    "reason": avail.reason,
+                }
+            )
+
+    browser_status: dict[str, Any] = {"available": False, "reason": "Browser adapter non inizializzato."}
+    if browser is not None:
+        status_fn = getattr(browser, "status", None)
+        if callable(status_fn):
+            try:
+                browser_status = dict(status_fn())
+            except Exception as exc:
+                browser_status = {"available": False, "reason": str(exc)}
+
+    pending_approvals = 0
+    if pm is not None:
+        list_fn = getattr(pm, "list_approvals", None)
+        if callable(list_fn):
+            try:
+                pending_approvals = len(list_fn(status="pending", limit=100))
+            except Exception:
+                pending_approvals = 0
+
+    return {
+        "platform": sys.platform,
+        "kill_switch_active": bool(getattr(ks, "is_active", False)),
+        "discovered_apps_count": total_apps,
+        "discovered_apps_sample": discovered,
+        "browser": browser_status,
+        "tools": tools_info,
+        "pending_approvals": pending_approvals,
+    }
 
 
 @router.get("/tasks")

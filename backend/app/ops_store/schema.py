@@ -14,7 +14,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-OPERATIONS_SCHEMA_VERSION = 3
+OPERATIONS_SCHEMA_VERSION = 4
 
 
 def utc_now_iso() -> str:
@@ -130,8 +130,51 @@ def apply_operations_migrations(
         )
         conn.commit()
 
+    if 4 not in applied:
+        if _has_existing_tables(conn):
+            backup_operations_db(
+                conn, db_path=db_path, label="pre_ops_v4", backup_dir=backup_dir
+            )
+        _apply_v4_agent_orchestration_schema(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+            (4, utc_now_iso(), "Estensioni v0.4.3: agent_messages, model_used, verification_status, correction_cycle"),
+        )
+        conn.commit()
+
     latest_row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
     return int(latest_row["v"] if isinstance(latest_row, sqlite3.Row) else latest_row[0] or 0)
+
+
+def _apply_v4_agent_orchestration_schema(conn: sqlite3.Connection) -> None:
+    """Migrazione v4 non distruttiva per orchestrazione multi-agente v0.4.3."""
+    _ensure_column(conn, "task_steps", "model_used", "TEXT")
+    _ensure_column(conn, "task_steps", "reasoning_note", "TEXT")
+    _ensure_column(conn, "task_steps", "verification_status", "TEXT")
+    _ensure_column(conn, "task_steps", "correction_cycle", "INTEGER NOT NULL DEFAULT 0")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS agent_messages (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            step_id TEXT,
+            from_agent TEXT NOT NULL,
+            to_agent TEXT NOT NULL,
+            message_type TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            tainted INTEGER NOT NULL DEFAULT 0 CHECK (tainted IN (0, 1)),
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_agent_messages_task_created
+            ON agent_messages(task_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_agent_messages_agents
+            ON agent_messages(from_agent, to_agent, created_at DESC);
+        """
+    )
 
 
 def _apply_v3_f3_f6_schema(conn: sqlite3.Connection) -> None:

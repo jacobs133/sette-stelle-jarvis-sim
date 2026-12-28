@@ -1,4 +1,4 @@
-"""Task Orchestrator persistente su operations.db con DAG, checkpoint e Kill Switch (JARVIS v0.4.0 F5)."""
+"""Task Orchestrator persistente su operations.db con DAG, esecuzione parallela, handoff e Model Router (JARVIS v0.4.3)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,11 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+from app.agents.intelligent_orchestrator import (
+    MUTATING_SERIAL_TOOLS,
+    select_specialist_strategy,
+    verify_upstream_evidence,
+)
 from app.agents.specialists import build_specialist_registry
 from app.events.bus import EventBus
 from app.ops_store.repository import NoOpOperationsStore, OperationsStore
@@ -25,7 +30,7 @@ def _utc_now_iso() -> str:
 
 
 class TaskOrchestrator:
-    """Esegue task multi-step persistenti delegando ai 7 agenti specializzati."""
+    """Coordina i 7 specialisti locali con persistenza, collaborazione strutturata e sicurezza backend."""
 
     def __init__(
         self,
@@ -36,6 +41,9 @@ class TaskOrchestrator:
         audit: AuditService,
         event_bus: EventBus | None = None,
         lease_coordinator: GpuLeaseCoordinator | None = None,
+        model_router: Any | None = None,
+        max_concurrent_steps: int = 3,
+        max_correction_cycles: int = 2,
     ) -> None:
         self._ops = ops_store
         self._tools = tool_engine
@@ -43,12 +51,18 @@ class TaskOrchestrator:
         self._audit = audit
         self._event_bus = event_bus
         self._leases = lease_coordinator
+        self._router = model_router
         self._agents = build_specialist_registry()
+        self._max_concurrent = max(1, min(6, int(max_concurrent_steps)))
+        self._max_correction_cycles = max(0, min(4, int(max_correction_cycles)))
         self._running_handles: dict[str, asyncio.Task[Any]] = {}
         self._pause_flags: set[str] = set()
         self._cancel_flags: set[str] = set()
 
         self._kill_switch.register_hook("task_orchestrator", self._on_kill_switch)
+
+    def attach_model_router(self, model_router: Any) -> None:
+        self._router = model_router
 
     def _on_kill_switch(self, reason: str) -> None:
         for task_id in list(self._running_handles.keys()):
@@ -66,89 +80,173 @@ class TaskOrchestrator:
             except Exception:
                 pass
 
+    def _record_agent_message(
+        self,
+        *,
+        task_id: str,
+        step_id: str | None,
+        from_agent: str,
+        to_agent: str,
+        message_type: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+        tainted: bool = False,
+    ) -> None:
+        try:
+            self._ops.insert_agent_message(
+                {
+                    "task_id": task_id,
+                    "step_id": step_id,
+                    "from_agent": from_agent,
+                    "to_agent": to_agent,
+                    "message_type": message_type,
+                    "summary": summary,
+                    "payload": payload or {},
+                    "tainted": tainted,
+                }
+            )
+            self._emit(
+                "agents.message",
+                {
+                    "task_id": task_id,
+                    "from_agent": from_agent,
+                    "to_agent": to_agent,
+                    "message_type": message_type,
+                    "summary": summary[:200],
+                    "tainted": tainted,
+                },
+            )
+        except Exception:
+            pass
+
+    async def _resolve_model_for_agent(self, agent_id: str, description: str) -> str | None:
+        """Interroga dinamicamente l'Intelligent Model Router senza caricare 7 modelli insieme."""
+        if self._router is None:
+            return None
+        spec = self._agents.get(agent_id)
+        hint = spec.routing_hint if spec else "general"
+        route_fn = getattr(self._router, "route_request", None)
+        if callable(route_fn):
+            try:
+                decision = await route_fn(
+                    message=description[:400],
+                    input_mode="text",
+                    record_log=False,
+                )
+                return str(getattr(decision, "selected_model", None) or getattr(decision, "model", None) or "") or None
+            except Exception:
+                return getattr(self._router, "_default_model", None)
+        selector = getattr(self._router, "select_model", None)
+        if not callable(selector):
+            return getattr(self._router, "_default_model", None)
+        try:
+            decision = selector(
+                prompt=description[:400],
+                input_mode="agent",
+                task_hint=hint,
+            )
+            if isinstance(decision, dict):
+                return str(decision.get("model") or decision.get("selected_model") or "") or None
+            return str(getattr(decision, "model", None) or getattr(decision, "selected_model", None) or "") or None
+        except Exception:
+            return None
+
     def list_agents(self) -> list[dict[str, Any]]:
-        tasks = self._ops.list_tasks(status="running", limit=100)
+        running_tasks = self._ops.list_tasks(status="running", limit=100)
         counts: dict[str, int] = {}
-        for t in tasks:
+        current_task_by_agent: dict[str, str] = {}
+        for t in running_tasks:
             for st in self._ops.list_task_steps(t["id"]):
                 if st.get("status") == "running":
                     aid = str(st.get("agent_id") or "")
                     counts[aid] = counts.get(aid, 0) + 1
+                    current_task_by_agent.setdefault(aid, str(t.get("title") or t["id"]))
+
+        history = self._ops.list_agent_step_history(limit=200)
+        by_agent: dict[str, list[dict[str, Any]]] = {}
+        for item in history:
+            aid = str(item.get("agent_id") or "")
+            by_agent.setdefault(aid, []).append(item)
+
         out: list[dict[str, Any]] = []
         for aid, spec in self._agents.items():
             cnt = counts.get(aid, 0)
-            out.append(spec.to_dict(active_tasks=cnt, status="busy" if cnt > 0 else "idle"))
+            items = by_agent.get(aid, [])
+            latest = items[0] if items else None
+            completed_cnt = sum(1 for i in items if i.get("status") == "completed")
+            failed_cnt = sum(1 for i in items if i.get("status") == "failed")
+            runtime_meta = {
+                "current_task": current_task_by_agent.get(aid),
+                "current_model": (latest or {}).get("model_used"),
+                "last_activity_at": (latest or {}).get("finished_at") or (latest or {}).get("started_at"),
+                "last_result": (latest or {}).get("output_summary") or (latest or {}).get("error"),
+                "completed_count": completed_cnt,
+                "failed_count": failed_cnt,
+                "recent_history": [
+                    {
+                        "task_id": i.get("task_id"),
+                        "task_title": i.get("task_title"),
+                        "description": i.get("description"),
+                        "status": i.get("status"),
+                        "tool_name": i.get("tool_name"),
+                        "model_used": i.get("model_used"),
+                        "verification_status": i.get("verification_status"),
+                        "finished_at": i.get("finished_at"),
+                    }
+                    for i in items[:6]
+                ],
+            }
+            out.append(
+                spec.to_dict(
+                    active_tasks=cnt,
+                    status="busy" if cnt > 0 else "idle",
+                    runtime_meta=runtime_meta,
+                )
+            )
         return out
 
+    def list_agent_history(self, *, agent_id: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        return self._ops.list_agent_step_history(agent_id=agent_id, limit=limit)
+
+    def list_agent_messages(self, *, task_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        return self._ops.list_agent_messages(task_id=task_id, limit=limit)
+
+    def preview_strategy(self, goal: str, *, origin: str = "user") -> dict[str, Any]:
+        return select_specialist_strategy(goal, origin=origin).to_dict()
+
     def _build_default_plan(self, goal: str, *, origin: str = "user") -> list[dict[str, Any]]:
-        """Genera un piano deterministico reale basato sull'obiettivo senza simulare LLM."""
-        lower = goal.lower()
-        steps: list[dict[str, Any]] = []
-        s1_id = str(uuid.uuid4())
-        steps.append(
-            {
-                "id": s1_id,
-                "seq": 1,
-                "agent_id": "planning",
-                "description": f"Analisi obiettivo e verifica risorse locali: {goal[:120]}",
-                "tool_name": "system.read",
-                "args": {},
-                "depends_on": [],
-                "idempotent": True,
-            }
+        return select_specialist_strategy(goal, origin=origin).steps
+
+    def plan_and_create_task(
+        self,
+        *,
+        goal: str,
+        title: str | None = None,
+        priority: str = "medium",
+        origin: str = "user",
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        decision = select_specialist_strategy(goal, origin=origin)
+        clean_title = (title or goal).strip()[:120]
+        created = self.create_task(
+            title=clean_title,
+            goal=goal,
+            priority=priority,
+            origin=origin,
+            conversation_id=conversation_id,
+            steps=decision.steps,
         )
-        prev_id = s1_id
-        seq = 2
-
-        if any(k in lower for k in ("ricorda", "memoria", "memory", "preferenz")):
-            sid = str(uuid.uuid4())
-            steps.append(
-                {
-                    "id": sid,
-                    "seq": seq,
-                    "agent_id": "memory",
-                    "description": "Recupero contesto pertinente dalla memoria personale locale",
-                    "tool_name": "memory.read",
-                    "args": {"query": goal[:160], "limit": 6},
-                    "depends_on": [prev_id],
-                    "idempotent": True,
-                }
-            )
-            prev_id = sid
-            seq += 1
-
-        if any(k in lower for k in ("process", "cpu", "ram", "sistema", "pc")):
-            sid = str(uuid.uuid4())
-            steps.append(
-                {
-                    "id": sid,
-                    "seq": seq,
-                    "agent_id": "system",
-                    "description": "Raccolta processi e risorse di sistema locali",
-                    "tool_name": "system.process_list",
-                    "args": {"limit": 15},
-                    "depends_on": [prev_id],
-                    "idempotent": True,
-                }
-            )
-            prev_id = sid
-            seq += 1
-
-        ver_id = str(uuid.uuid4())
-        steps.append(
-            {
-                "id": ver_id,
-                "seq": seq,
-                "agent_id": "verification",
-                "description": "Verifica finale integrità e coerenza dei risultati",
-                "tool_name": "system.read",
-                "args": {},
-                "depends_on": [prev_id],
-                "idempotent": True,
-            }
+        task_id = created["task"]["id"]
+        self._record_agent_message(
+            task_id=task_id,
+            step_id=None,
+            from_agent="orchestrator",
+            to_agent=decision.selected_agents[0] if decision.selected_agents else "personal_assistant",
+            message_type="task_assignment",
+            summary=decision.reason,
+            payload=decision.to_dict(),
         )
-        _ = origin
-        return steps
+        return {**created, "strategy": decision.to_dict()}
 
     def create_task(
         self,
@@ -174,13 +272,18 @@ class TaskOrchestrator:
                 "priority": clean_prio,
                 "origin": origin,
                 "conversation_id": conversation_id,
-                "budget": {"max_steps": 20, "max_retries_per_step": 1},
+                "budget": {
+                    "max_steps": 24,
+                    "max_retries_per_step": 1,
+                    "max_concurrent_steps": self._max_concurrent,
+                    "max_correction_cycles": self._max_correction_cycles,
+                },
             }
         )
         plan_steps = steps if steps else self._build_default_plan(goal, origin=origin)
         created_steps: list[dict[str, Any]] = []
         id_map: dict[str, str] = {}
-        for idx, raw_step in enumerate(plan_steps[:20], start=1):
+        for idx, raw_step in enumerate(plan_steps[:24], start=1):
             agent_id = str(raw_step.get("agent_id") or "personal_assistant").strip()
             if agent_id not in self._agents:
                 agent_id = "personal_assistant"
@@ -202,6 +305,7 @@ class TaskOrchestrator:
                         "idempotent": bool(raw_step.get("idempotent", True)),
                         "tool_name": raw_step.get("tool_name"),
                         "args": dict(raw_step.get("args") or {}),
+                        "reasoning_note": raw_step.get("reasoning_note"),
                     }
                 )
             )
@@ -231,7 +335,8 @@ class TaskOrchestrator:
             return None
         steps = self._ops.list_task_steps(task_id)
         invocations = self._ops.list_tool_invocations(task_id=task_id, limit=100)
-        return {"task": task, "steps": steps, "invocations": invocations}
+        messages = self._ops.list_agent_messages(task_id=task_id, limit=100)
+        return {"task": task, "steps": steps, "invocations": invocations, "messages": messages}
 
     def pause_task(self, task_id: str) -> dict[str, Any] | None:
         task = self._ops.get_task(task_id)
@@ -254,12 +359,245 @@ class TaskOrchestrator:
             if st["status"] in {"pending", "running", "waiting_approval", "paused"}:
                 self._ops.update_task_step(st["id"], status="cancelled", finished_at=_utc_now_iso())
         updated = self._ops.update_task(task_id, status="cancelled", finished_at=_utc_now_iso())
-        self._audit.record(event_type="agent.task_cancelled", outcome="cancelled", actor="user_ui", task_id=task_id, target_summary=task["title"])
+        self._audit.record(
+            event_type="agent.task_cancelled",
+            outcome="cancelled",
+            actor="user_ui",
+            task_id=task_id,
+            target_summary=task["title"],
+        )
         self._emit("agents.task_updated", {"task_id": task_id, "status": "cancelled"})
         return updated
 
+    async def _run_single_step(
+        self,
+        *,
+        task: dict[str, Any],
+        step: dict[str, Any],
+        all_steps_by_id: dict[str, dict[str, Any]],
+        task_tainted: bool,
+        approval_id: str | None,
+        semaphore: asyncio.Semaphore,
+    ) -> dict[str, Any]:
+        task_id = task["id"]
+        agent = self._agents.get(step["agent_id"]) or self._agents["personal_assistant"]
+        tool_name = str(step.get("tool_name") or "").strip().lower()
+
+        # Sicurezza non negoziabile: verifica allowlist e ceiling dell'agente lato backend.
+        if tool_name and tool_name not in agent.allowed_tools:
+            err = f"Agente '{agent.id}' non autorizzato ad usare il tool '{tool_name}'."
+            self._ops.update_task_step(step["id"], status="failed", error=err, finished_at=_utc_now_iso())
+            self._audit.record(
+                event_type="permission.violation",
+                outcome="denied",
+                actor=agent.id,
+                severity="warning",
+                task_id=task_id,
+                target_summary=tool_name,
+            )
+            self._record_agent_message(
+                task_id=task_id,
+                step_id=step["id"],
+                from_agent=agent.id,
+                to_agent="orchestrator",
+                message_type="error_report",
+                summary=err,
+            )
+            return {"outcome": "fatal", "error": err, "tainted": False}
+
+        if tool_name:
+            spec_risk = resolve_operation_spec(tool_name).risk_level
+            if _RISK_RANK[spec_risk] > _RISK_RANK[agent.max_risk_ceiling]:
+                err = f"Rischio tool '{spec_risk}' supera il limite '{agent.max_risk_ceiling}' dell'agente '{agent.id}'."
+                self._ops.update_task_step(step["id"], status="failed", error=err, finished_at=_utc_now_iso())
+                self._audit.record(
+                    event_type="permission.violation",
+                    outcome="denied",
+                    actor=agent.id,
+                    severity="warning",
+                    task_id=task_id,
+                    target_summary=tool_name,
+                )
+                return {"outcome": "fatal", "error": err, "tainted": False}
+
+        async with semaphore:
+            if self._kill_switch.is_active:
+                return {"outcome": "kill_switch", "tainted": False}
+
+            attempts = int(step.get("attempts") or 0) + 1
+            model_used = await self._resolve_model_for_agent(agent.id, str(step.get("description") or ""))
+            self._ops.update_task_step(
+                step["id"],
+                status="running",
+                attempts=attempts,
+                model_used=model_used,
+                started_at=_utc_now_iso(),
+                error=None,
+            )
+            self._emit(
+                "agents.step_updated",
+                {
+                    "task_id": task_id,
+                    "step_id": step["id"],
+                    "agent_id": agent.id,
+                    "status": "running",
+                    "model_used": model_used,
+                },
+            )
+
+            # Step di verifica evidenze reali (Verification Agent senza tool).
+            if not tool_name and agent.id == "verification":
+                upstream_ids = set(step.get("depends_on") or [])
+                upstream = [all_steps_by_id[u] for u in upstream_ids if u in all_steps_by_id]
+                verdict = verify_upstream_evidence(upstream)
+                self._ops.update_task_step(
+                    step["id"],
+                    status="completed" if verdict["ok"] else "failed",
+                    output_summary=verdict["summary"],
+                    verification_status=verdict["status"],
+                    error=None if verdict["ok"] else verdict["summary"],
+                    finished_at=_utc_now_iso(),
+                )
+                self._record_agent_message(
+                    task_id=task_id,
+                    step_id=step["id"],
+                    from_agent="verification",
+                    to_agent="personal_assistant" if verdict["ok"] else "orchestrator",
+                    message_type="verification_passed" if verdict["ok"] else "correction_request",
+                    summary=verdict["summary"],
+                    payload=verdict,
+                    tainted=task_tainted,
+                )
+                return {
+                    "outcome": "completed" if verdict["ok"] else "needs_correction",
+                    "verdict": verdict,
+                    "tainted": False,
+                }
+
+            # Step organizzativo o di sintesi senza invocazione tool.
+            if not tool_name:
+                summary = f"[{agent.name}] Elaborazione completata e registrata."
+                self._ops.update_task_step(
+                    step["id"],
+                    status="completed",
+                    output_summary=summary,
+                    verification_status="not_required",
+                    finished_at=_utc_now_iso(),
+                )
+                self._record_agent_message(
+                    task_id=task_id,
+                    step_id=step["id"],
+                    from_agent=agent.id,
+                    to_agent="orchestrator",
+                    message_type="handoff",
+                    summary=summary,
+                    tainted=task_tainted,
+                )
+                return {"outcome": "completed", "tainted": False}
+
+            taint_sources = ("other_agent",) if task_tainted else ()
+            try:
+                result = await asyncio.wait_for(
+                    self._tools.invoke(
+                        tool_name,
+                        step.get("args") or {},
+                        actor=f"agent:{agent.id}",
+                        agent_id=agent.id,
+                        task_id=task_id,
+                        step_id=step["id"],
+                        approval_id=approval_id,
+                        tainted=task_tainted,
+                        taint_sources=taint_sources,
+                        reason=f"Task '{task['title']}' — step {step['seq']}: {step['description']}",
+                    ),
+                    timeout=agent.timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                err = f"Timeout ({agent.timeout_seconds:.0f}s) durante '{tool_name}'."
+                self._ops.update_task_step(step["id"], status="failed", error=err, finished_at=_utc_now_iso())
+                self._record_agent_message(
+                    task_id=task_id,
+                    step_id=step["id"],
+                    from_agent=agent.id,
+                    to_agent="orchestrator",
+                    message_type="error_report",
+                    summary=err,
+                )
+                return {"outcome": "failed", "error": err, "tainted": False}
+
+            if result.tainted:
+                self._ops.update_task(task_id, tainted=True)
+
+            if result.ok:
+                self._ops.update_task_step(
+                    step["id"],
+                    status="completed",
+                    output_summary=result.summary,
+                    tainted=result.tainted,
+                    verification_status="evidence_recorded",
+                    finished_at=_utc_now_iso(),
+                )
+                self._record_agent_message(
+                    task_id=task_id,
+                    step_id=step["id"],
+                    from_agent=agent.id,
+                    to_agent="verification",
+                    message_type="handoff",
+                    summary=result.summary,
+                    payload={"tool_name": tool_name},
+                    tainted=result.tainted,
+                )
+                self._emit(
+                    "agents.step_updated",
+                    {"task_id": task_id, "step_id": step["id"], "status": "completed", "summary": result.summary},
+                )
+                return {"outcome": "completed", "tainted": result.tainted}
+
+            if result.requires_ui_confirmation and result.approval_id:
+                self._ops.update_task_step(
+                    step["id"],
+                    status="waiting_approval",
+                    approval_id=result.approval_id,
+                    output_summary=result.summary,
+                )
+                self._emit(
+                    "permissions.approval_requested",
+                    {"task_id": task_id, "step_id": step["id"], "tool_name": tool_name, "approval_id": result.approval_id},
+                )
+                return {"outcome": "waiting_approval", "approval_id": result.approval_id, "tainted": result.tainted}
+
+            # Retry controllato SOLO per step idempotenti.
+            max_retries = int(step.get("max_retries") or 0)
+            if (
+                step.get("idempotent")
+                and attempts <= max_retries
+                and result.status not in {"denied", "unavailable", "kill_switch_active"}
+            ):
+                self._ops.update_task_step(step["id"], status="pending", error=result.error or result.summary)
+                return {"outcome": "retry", "tainted": result.tainted}
+
+            err_msg = result.error or result.summary
+            self._ops.update_task_step(
+                step["id"],
+                status="failed",
+                error=err_msg,
+                verification_status="failed",
+                finished_at=_utc_now_iso(),
+            )
+            self._record_agent_message(
+                task_id=task_id,
+                step_id=step["id"],
+                from_agent=agent.id,
+                to_agent="orchestrator",
+                message_type="error_report",
+                summary=err_msg,
+                tainted=result.tainted,
+            )
+            self._emit("agents.step_updated", {"task_id": task_id, "step_id": step["id"], "status": "failed", "error": err_msg})
+            return {"outcome": "failed", "error": err_msg, "tainted": result.tainted}
+
     async def execute_task(self, task_id: str, *, approval_id: str | None = None) -> dict[str, Any]:
-        """Esegue gli step pendenti del task rispettando DAG, taint, allowlist e Kill Switch."""
+        """Esegue gli step pendenti del task rispettando DAG, parallelizzazione sicura, taint, allowlist e Kill Switch."""
         task = self._ops.get_task(task_id)
         if task is None:
             raise ValueError(f"Task non trovato: {task_id}")
@@ -270,13 +608,15 @@ class TaskOrchestrator:
         self._pause_flags.discard(task_id)
         self._cancel_flags.discard(task_id)
         self._ops.update_task(task_id, status="running", error=None)
-        self._emit("agents.task_updated", {"task_id": task_id, "status": "running"})
+        self._emit("agents.task_updated", {"task_id": task_id, "status": "running", "title": task["title"]})
 
         task_tainted = bool(task.get("tainted"))
         approval_to_use = approval_id
         current_task = asyncio.current_task()
         if current_task is not None:
             self._running_handles[task_id] = current_task
+
+        semaphore = asyncio.Semaphore(self._max_concurrent)
 
         try:
             while True:
@@ -301,109 +641,114 @@ class TaskOrchestrator:
                 if not ready:
                     if any(s["status"] == "failed" for s in steps):
                         self._ops.update_task(task_id, status="failed", finished_at=_utc_now_iso())
+                        self._emit("tasks.failed", {"task_id": task_id, "title": task["title"]})
                     elif any(s["status"] == "waiting_approval" for s in steps):
                         self._ops.update_task(task_id, status="waiting_approval")
                     elif all(s["status"] in {"completed", "skipped"} for s in steps):
                         summary = f"Completati {len(steps)} step."
                         self._ops.update_task(task_id, status="completed", result_summary=summary, finished_at=_utc_now_iso())
+                        self._emit("tasks.completed", {"task_id": task_id, "title": task["title"], "summary": summary})
                     else:
                         self._ops.update_task(task_id, status="paused", error="Dipendenze bloccate o non completate.")
                     break
 
-                step = ready[0]
-                agent = self._agents.get(step["agent_id"]) or self._agents["personal_assistant"]
-                tool_name = str(step.get("tool_name") or "").strip().lower()
+                # Determina batch eseguibile: step read-only indipendenti girano in parallelo!
+                batch: list[dict[str, Any]] = []
+                if len(ready) == 1 or approval_to_use is not None:
+                    batch = [ready[0]]
+                else:
+                    for candidate in ready:
+                        tname = str(candidate.get("tool_name") or "").strip().lower()
+                        if tname in MUTATING_SERIAL_TOOLS:
+                            if not batch:
+                                batch = [candidate]
+                            break
+                        if candidate.get("status") == "waiting_approval":
+                            if not batch:
+                                batch = [candidate]
+                            break
+                        batch.append(candidate)
+                        if len(batch) >= self._max_concurrent:
+                            break
 
-                # Sicurezza non negoziabile: verifica allowlist e ceiling dell'agente lato backend.
-                if tool_name and tool_name not in agent.allowed_tools:
-                    err = f"Agente '{agent.id}' non autorizzato ad usare il tool '{tool_name}'."
-                    self._ops.update_task_step(step["id"], status="failed", error=err, finished_at=_utc_now_iso())
-                    self._ops.update_task(task_id, status="failed", error=err, finished_at=_utc_now_iso())
-                    self._audit.record(event_type="permission.violation", outcome="denied", actor=agent.id, severity="warning", task_id=task_id, target_summary=tool_name)
-                    break
-
-                if tool_name:
-                    spec_risk = resolve_operation_spec(tool_name).risk_level
-                    if _RISK_RANK[spec_risk] > _RISK_RANK[agent.max_risk_ceiling]:
-                        err = f"Rischio tool '{spec_risk}' supera il limite '{agent.max_risk_ceiling}' dell'agente '{agent.id}'."
-                        self._ops.update_task_step(step["id"], status="failed", error=err, finished_at=_utc_now_iso())
-                        self._ops.update_task(task_id, status="failed", error=err, finished_at=_utc_now_iso())
-                        break
-
-                attempts = int(step.get("attempts") or 0) + 1
-                self._ops.update_task_step(step["id"], status="running", attempts=attempts, started_at=_utc_now_iso(), error=None)
-                self._emit("agents.step_updated", {"task_id": task_id, "step_id": step["id"], "agent_id": agent.id, "status": "running"})
-
-                if not tool_name:
-                    # Step puramente organizzativo/verifica senza invocazione tool
-                    self._ops.update_task_step(
-                        step["id"],
-                        status="completed",
-                        output_summary=f"[{agent.name}] Step registrato e verificato.",
-                        finished_at=_utc_now_iso(),
+                coros = []
+                for idx, st in enumerate(batch):
+                    step_appr = approval_to_use if idx == 0 and approval_to_use else None
+                    coros.append(
+                        self._run_single_step(
+                            task=task,
+                            step=st,
+                            all_steps_by_id=by_id,
+                            task_tainted=task_tainted,
+                            approval_id=step_appr,
+                            semaphore=semaphore,
+                        )
                     )
-                    self._ops.update_task(task_id, checkpoint={"last_completed_step": step["id"], "seq": step["seq"]})
-                    continue
-
-                taint_sources = ("other_agent",) if task_tainted else ()
-                step_approval = approval_to_use if step.get("status") == "waiting_approval" or approval_to_use else None
-                result = await self._tools.invoke(
-                    tool_name,
-                    step.get("args") or {},
-                    actor=f"agent:{agent.id}",
-                    agent_id=agent.id,
-                    task_id=task_id,
-                    step_id=step["id"],
-                    approval_id=step_approval,
-                    tainted=task_tainted,
-                    taint_sources=taint_sources,
-                    reason=f"Task '{task['title']}' — step {step['seq']}: {step['description']}",
-                )
-                # L'approvazione monouso non va riutilizzata su step successivi.
                 approval_to_use = None
 
-                if result.tainted:
-                    task_tainted = True
-                    self._ops.update_task(task_id, tainted=True)
+                results = await asyncio.gather(*coros)
+                stop_loop = False
+                for st, res in zip(batch, results):
+                    if res.get("tainted"):
+                        task_tainted = True
+                    outcome = res.get("outcome")
+                    if outcome == "kill_switch":
+                        self._ops.update_task(task_id, status="paused", error="Interrotto da Kill Switch globale.")
+                        stop_loop = True
+                        break
+                    if outcome == "waiting_approval":
+                        self._ops.update_task(
+                            task_id,
+                            status="waiting_approval",
+                            checkpoint={"awaiting_step": st["id"], "approval_id": res.get("approval_id")},
+                        )
+                        stop_loop = True
+                        break
+                    if outcome == "fatal":
+                        self._ops.update_task(task_id, status="failed", error=res.get("error"), finished_at=_utc_now_iso())
+                        stop_loop = True
+                        break
+                    if outcome == "needs_correction":
+                        verdict = res.get("verdict") or {}
+                        target_id = verdict.get("correction_target")
+                        target = by_id.get(target_id) if target_id else None
+                        cycle = int(st.get("correction_cycle") or 0)
+                        if (
+                            target is not None
+                            and target.get("idempotent")
+                            and cycle < self._max_correction_cycles
+                        ):
+                            self._ops.update_task_step(target["id"], status="pending", error=None)
+                            self._ops.update_task_step(
+                                st["id"],
+                                status="pending",
+                                correction_cycle=cycle + 1,
+                                verification_status="correction_scheduled",
+                            )
+                        else:
+                            self._ops.update_task(
+                                task_id,
+                                status="failed",
+                                error=verdict.get("summary") or "Verifica fallita.",
+                                finished_at=_utc_now_iso(),
+                            )
+                            stop_loop = True
+                            break
+                    elif outcome == "failed":
+                        self._ops.update_task(
+                            task_id,
+                            status="failed",
+                            error=res.get("error") or "Step fallito.",
+                            finished_at=_utc_now_iso(),
+                        )
+                        self._emit("tasks.failed", {"task_id": task_id, "title": task["title"], "error": res.get("error")})
+                        stop_loop = True
+                        break
+                    elif outcome == "completed":
+                        self._ops.update_task(task_id, checkpoint={"last_completed_step": st["id"], "seq": st["seq"]})
 
-                if result.ok:
-                    self._ops.update_task_step(
-                        step["id"],
-                        status="completed",
-                        output_summary=result.summary,
-                        tainted=result.tainted,
-                        finished_at=_utc_now_iso(),
-                    )
-                    self._ops.update_task(task_id, checkpoint={"last_completed_step": step["id"], "seq": step["seq"]})
-                    self._emit("agents.step_updated", {"task_id": task_id, "step_id": step["id"], "status": "completed", "summary": result.summary})
-                    continue
-
-                if result.requires_ui_confirmation and result.approval_id:
-                    self._ops.update_task_step(
-                        step["id"],
-                        status="waiting_approval",
-                        approval_id=result.approval_id,
-                        output_summary=result.summary,
-                    )
-                    self._ops.update_task(task_id, status="waiting_approval", checkpoint={"awaiting_step": step["id"], "approval_id": result.approval_id})
-                    self._emit("agents.task_updated", {"task_id": task_id, "status": "waiting_approval", "approval_id": result.approval_id})
+                if stop_loop:
                     break
-
-                # Retry controllato SOLO per step idempotenti.
-                max_retries = int(step.get("max_retries") or 0)
-                if step.get("idempotent") and attempts <= max_retries and result.status not in {"denied", "unavailable", "kill_switch_active"}:
-                    self._ops.update_task_step(step["id"], status="pending", error=result.error or result.summary)
-                    continue
-
-                self._ops.update_task_step(
-                    step["id"],
-                    status="failed",
-                    error=result.error or result.summary,
-                    finished_at=_utc_now_iso(),
-                )
-                self._ops.update_task(task_id, status="failed", error=result.error or result.summary, finished_at=_utc_now_iso())
-                self._emit("agents.step_updated", {"task_id": task_id, "step_id": step["id"], "status": "failed", "error": result.error or result.summary})
-                break
         except asyncio.CancelledError:
             self._ops.update_task(task_id, status="paused", error="Esecuzione interrotta.")
         finally:
@@ -411,5 +756,8 @@ class TaskOrchestrator:
 
         final_task = self._ops.get_task(task_id)
         final_steps = self._ops.list_task_steps(task_id)
-        self._emit("agents.task_updated", {"task_id": task_id, "status": final_task["status"] if final_task else "unknown"})
+        self._emit(
+            "agents.task_updated",
+            {"task_id": task_id, "status": final_task["status"] if final_task else "unknown"},
+        )
         return {"task": final_task, "steps": final_steps}
