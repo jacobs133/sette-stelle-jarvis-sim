@@ -1,13 +1,16 @@
-"""Motore locale di Computer Perception, UI Change Detection e Stale-Context Guard (JARVIS v0.5.0).
+"""Motore locale di Computer Perception, Screen Memory e Stale-Context Guard (JARVIS v0.5.1).
 
 Implementazione indipendente (clean-room) integrata nell'architettura JARVIS:
-- Osserva finestra attiva, albero Windows UI Automation (non-admin) e, se disponibile,
-  testo OCR locale (zero upload cloud).
-- Fonde elementi UIA con metadati spaziali (bounding box, stato enabled/focused, ruolo)
-  e preferisce sempre elementi semantici UIA rispetto a coordinate grezze.
-- Calcola un ``content_hash`` deterministico per rilevare cambiamenti della UI
-  ed evitare clic ripetuti su coordinate obsolete (``StaleContextGuard``).
-- Su piattaforme non-Windows riporta onestamente ``unavailable`` senza simulare dati reali.
+- Combina finestra attiva, albero Windows UI Automation (non-admin), OCR locale,
+  metadati multi-monitor/DPI e hook opzionale per modelli vision locali (zero cloud).
+- Protegge automaticamente campi password e sensibili evitando di esporne i valori.
+- Risolve target naturali con priorità semantica (uia_ref → automation_id →
+  uia_tree → ocr_bbox → vision_localization → screenshot_coords), supporto
+  ordinali/posizionali e rilevamento ambiguità con richiesta di chiarimento.
+- Gestisce conversione coordinate multi-monitor (anche coordinate negative) e DPI.
+- Mantiene una ScreenMemory a breve termine controllata (mai in memoria personale
+  permanente) e un PerceptionScheduler anti-ridondanza.
+- Su piattaforme non-Windows riporta onestamente ``unavailable`` senza simulare dati.
 """
 
 from __future__ import annotations
@@ -21,8 +24,10 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -30,6 +35,29 @@ from typing import Any
 from app.security.auth import redact_secrets
 
 _TOKEN_RE = re.compile(r"[^\w]+", re.UNICODE)
+
+_SENSITIVE_FIELD_RE = re.compile(
+    r"\b(?:password|passwd|passphrase|pwd|pin|cvv|cvc|iban|secret|token|api[_\s-]?key|codice\s+sicurezza|otp)\b",
+    re.IGNORECASE,
+)
+
+_ORDINAL_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"\b(?:il\s+)?(?:primo|prima|1[°ºo]?|first)\b", re.IGNORECASE), 0),
+    (re.compile(r"\b(?:il\s+)?(?:secondo|seconda|2[°ºo]?|second)\b", re.IGNORECASE), 1),
+    (re.compile(r"\b(?:il\s+)?(?:terzo|terza|3[°ºo]?|third)\b", re.IGNORECASE), 2),
+    (re.compile(r"\b(?:il\s+)?(?:quarto|quarta|4[°ºo]?|fourth)\b", re.IGNORECASE), 3),
+    (re.compile(r"\b(?:il\s+)?(?:quinto|quinta|5[°ºo]?|fifth)\b", re.IGNORECASE), 4),
+    (re.compile(r"\b(?:l['’]|il\s+)?(?:ultimo|ultima|last)\b", re.IGNORECASE), -1),
+)
+
+_POSITIONAL_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:a\s+destra|sulla\s+destra|on\s+the\s+right|rightmost)\b", re.IGNORECASE), "right"),
+    (re.compile(r"\b(?:a\s+sinistra|sulla\s+sinistra|on\s+the\s+left|leftmost)\b", re.IGNORECASE), "left"),
+    (re.compile(r"\b(?:in\s+alto|sopra|at\s+the\s+top|topmost)\b", re.IGNORECASE), "top"),
+    (re.compile(r"\b(?:in\s+basso|sotto|at\s+the\s+bottom|bottommost)\b", re.IGNORECASE), "bottom"),
+)
+
+_FORCE_CAPTURE_TRIGGERS = frozenset({"task_start", "window_change", "navigation", "mismatch", "user_screen_ref"})
 
 
 def _utc_now_iso() -> str:
@@ -40,9 +68,37 @@ def _tokenize(text: str) -> set[str]:
     return {t for t in _TOKEN_RE.sub(" ", (text or "").lower()).split() if len(t) >= 2}
 
 
+def _is_sensitive_element(*, name: str, automation_id: str, control_type: str, is_password: bool) -> bool:
+    if is_password:
+        return True
+    if "password" in (control_type or "").lower():
+        return True
+    blob = f"{name} {automation_id}".strip()
+    return bool(blob and _SENSITIVE_FIELD_RE.search(blob))
+
+
+def _parse_ordinal_and_position(query: str) -> tuple[str, int | None, str | None]:
+    """Estrae eventuali riferimenti ordinali o posizionali da una richiesta naturale."""
+    cleaned = (query or "").strip()
+    ordinal: int | None = None
+    position: str | None = None
+    for pat, idx in _ORDINAL_PATTERNS:
+        if pat.search(cleaned):
+            ordinal = idx
+            cleaned = pat.sub(" ", cleaned)
+            break
+    for pat, pos in _POSITIONAL_HINTS:
+        if pat.search(cleaned):
+            position = pos
+            cleaned = pat.sub(" ", cleaned)
+            break
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:")
+    return cleaned or (query or "").strip(), ordinal, position
+
+
 @dataclass(slots=True)
 class UIElement:
-    """Elemento semantico UI normalizzato proveniente da UI Automation o OCR locale."""
+    """Elemento semantico UI normalizzato proveniente da UI Automation, OCR o vision locale."""
 
     element_id: str
     name: str
@@ -51,8 +107,28 @@ class UIElement:
     bounds: dict[str, int] | None = None
     enabled: bool = True
     focused: bool = False
+    visible: bool = True
+    is_password: bool = False
+    sensitive: bool = False
+    patterns: list[str] = field(default_factory=list)
     value_preview: str = ""
-    source: str = "uia"  # "uia" | "ocr" | "fused"
+    source: str = "uia"  # "uia" | "ocr" | "fused" | "vision" | "dom"
+    confidence: float = 1.0
+
+    def __post_init__(self) -> None:
+        if _is_sensitive_element(
+            name=self.name,
+            automation_id=self.automation_id,
+            control_type=self.control_type,
+            is_password=self.is_password,
+        ):
+            self.sensitive = True
+            self.value_preview = ""
+        elif self.sensitive:
+            self.value_preview = ""
+        else:
+            self.value_preview = redact_secrets(self.value_preview or "")[:160]
+        self.confidence = max(0.0, min(1.0, float(self.confidence)))
 
     def center(self) -> tuple[int, int] | None:
         if not self.bounds:
@@ -76,14 +152,19 @@ class UIElement:
             "center": [c[0], c[1]] if c else None,
             "enabled": self.enabled,
             "focused": self.focused,
-            "value_preview": self.value_preview[:160],
+            "visible": self.visible,
+            "is_password": self.is_password,
+            "sensitive": self.sensitive,
+            "patterns": list(self.patterns[:10]),
+            "value_preview": "" if (self.is_password or self.sensitive) else self.value_preview[:160],
             "source": self.source,
+            "confidence": round(self.confidence, 3),
         }
 
 
 @dataclass(slots=True)
 class PerceptionSnapshot:
-    """Istantanea coerente dello stato visivo e semantico del desktop locale."""
+    """Istantanea coerente dello stato visivo, spaziale e semantico del desktop locale."""
 
     snapshot_id: str
     captured_at: str
@@ -92,15 +173,24 @@ class PerceptionSnapshot:
     process_name: str = ""
     window_bounds: dict[str, int] | None = None
     screen_size: dict[str, int] | None = None
+    screenshot_size: dict[str, int] | None = None
+    dpi_scaling: float = 1.0
+    monitors: list[dict[str, Any]] = field(default_factory=list)
     elements: list[UIElement] = field(default_factory=list)
     ocr_text: str | None = None
     ocr_engine: str = "none"
     content_hash: str = ""
+    confidence: float = 1.0
+    provider_errors: list[dict[str, str]] = field(default_factory=list)
     local_only: bool = True
 
     def __post_init__(self) -> None:
+        self.dpi_scaling = max(0.5, min(4.0, float(self.dpi_scaling or 1.0)))
         if not self.content_hash:
             self.content_hash = compute_snapshot_hash(self)
+        if not self.elements and not self.ocr_text:
+            self.confidence = min(self.confidence, 0.35)
+        self.confidence = max(0.0, min(1.0, float(self.confidence)))
 
     def to_dict(self, *, max_elements: int = 60) -> dict[str, Any]:
         return {
@@ -113,13 +203,135 @@ class PerceptionSnapshot:
                 "bounds": dict(self.window_bounds) if self.window_bounds else None,
             },
             "screen": dict(self.screen_size) if self.screen_size else None,
+            "screenshot_size": dict(self.screenshot_size) if self.screenshot_size else None,
+            "dpi_scaling": round(self.dpi_scaling, 3),
+            "monitors": [dict(m) for m in self.monitors[:8]],
             "element_count": len(self.elements),
+            "sensitive_element_count": sum(1 for e in self.elements if e.sensitive or e.is_password),
             "elements": [e.to_dict() for e in self.elements[:max_elements]],
             "ocr_engine": self.ocr_engine,
             "ocr_text": redact_secrets(self.ocr_text)[:2000] if self.ocr_text else None,
             "content_hash": self.content_hash,
+            "confidence": round(self.confidence, 3),
+            "provider_errors": list(self.provider_errors[:10]),
             "local_only": self.local_only,
         }
+
+
+def compute_virtual_screen_bounds(monitors: list[dict[str, Any]] | None) -> dict[str, int] | None:
+    """Calcola il bounding box globale che include monitor secondari e coordinate negative."""
+    if not monitors:
+        return None
+    lefts: list[int] = []
+    tops: list[int] = []
+    rights: list[int] = []
+    bottoms: list[int] = []
+    for m in monitors:
+        if not isinstance(m, dict):
+            continue
+        left = int(m.get("left", 0))
+        top = int(m.get("top", 0))
+        right = int(m.get("right", left + int(m.get("width", 0))))
+        bottom = int(m.get("bottom", top + int(m.get("height", 0))))
+        if right > left and bottom > top:
+            lefts.append(left)
+            tops.append(top)
+            rights.append(right)
+            bottoms.append(bottom)
+    if not lefts:
+        return None
+    return {
+        "left": min(lefts),
+        "top": min(tops),
+        "right": max(rights),
+        "bottom": max(bottoms),
+        "width": max(rights) - min(lefts),
+        "height": max(bottoms) - min(tops),
+    }
+
+
+def screenshot_to_screen(
+    x: float,
+    y: float,
+    snapshot: PerceptionSnapshot,
+    *,
+    monitor_index: int | None = None,
+) -> tuple[int, int]:
+    """Converte coordinate pixel di uno screenshot in coordinate fisiche desktop (multi-monitor/DPI)."""
+    origin_x = 0
+    origin_y = 0
+    logical_w: float | None = None
+    logical_h: float | None = None
+
+    if monitor_index is not None and 0 <= monitor_index < len(snapshot.monitors):
+        mon = snapshot.monitors[monitor_index]
+        origin_x = int(mon.get("left", 0))
+        origin_y = int(mon.get("top", 0))
+        logical_w = float(mon.get("width") or (int(mon.get("right", 0)) - origin_x) or 0) or None
+        logical_h = float(mon.get("height") or (int(mon.get("bottom", 0)) - origin_y) or 0) or None
+    elif snapshot.monitors:
+        vb = compute_virtual_screen_bounds(snapshot.monitors)
+        if vb:
+            origin_x = vb["left"]
+            origin_y = vb["top"]
+            logical_w = float(vb["width"]) or None
+            logical_h = float(vb["height"]) or None
+    elif snapshot.screen_size:
+        logical_w = float(snapshot.screen_size.get("width") or 0) or None
+        logical_h = float(snapshot.screen_size.get("height") or 0) or None
+
+    shot_w = float((snapshot.screenshot_size or {}).get("width") or 0) or None
+    shot_h = float((snapshot.screenshot_size or {}).get("height") or 0) or None
+
+    if logical_w and logical_h and shot_w and shot_h:
+        scale_x = logical_w / shot_w
+        scale_y = logical_h / shot_h
+    else:
+        scale_x = scale_y = 1.0 / float(snapshot.dpi_scaling or 1.0)
+
+    return (int(round(origin_x + x * scale_x)), int(round(origin_y + y * scale_y)))
+
+
+def screen_to_screenshot(
+    x: float,
+    y: float,
+    snapshot: PerceptionSnapshot,
+    *,
+    monitor_index: int | None = None,
+) -> tuple[int, int]:
+    """Converte coordinate fisiche desktop (anche negative) in pixel dello screenshot."""
+    origin_x = 0
+    origin_y = 0
+    logical_w: float | None = None
+    logical_h: float | None = None
+
+    if monitor_index is not None and 0 <= monitor_index < len(snapshot.monitors):
+        mon = snapshot.monitors[monitor_index]
+        origin_x = int(mon.get("left", 0))
+        origin_y = int(mon.get("top", 0))
+        logical_w = float(mon.get("width") or (int(mon.get("right", 0)) - origin_x) or 0) or None
+        logical_h = float(mon.get("height") or (int(mon.get("bottom", 0)) - origin_y) or 0) or None
+    elif snapshot.monitors:
+        vb = compute_virtual_screen_bounds(snapshot.monitors)
+        if vb:
+            origin_x = vb["left"]
+            origin_y = vb["top"]
+            logical_w = float(vb["width"]) or None
+            logical_h = float(vb["height"]) or None
+    elif snapshot.screen_size:
+        logical_w = float(snapshot.screen_size.get("width") or 0) or None
+        logical_h = float(snapshot.screen_size.get("height") or 0) or None
+
+    shot_w = float((snapshot.screenshot_size or {}).get("width") or 0) or None
+    shot_h = float((snapshot.screenshot_size or {}).get("height") or 0) or None
+
+    if logical_w and logical_h and shot_w and shot_h:
+        scale_x = shot_w / logical_w
+        scale_y = shot_h / logical_h
+    else:
+        scale_x = scale_y = float(snapshot.dpi_scaling or 1.0)
+
+    return (int(round((x - origin_x) * scale_x)), int(round((y - origin_y) * scale_y)))
 
 
 def compute_snapshot_hash(snapshot: PerceptionSnapshot) -> str:
@@ -128,11 +340,12 @@ def compute_snapshot_hash(snapshot: PerceptionSnapshot) -> str:
         f"w:{snapshot.window_title.strip().lower()}",
         f"p:{snapshot.process_name.strip().lower()}",
         f"b:{json.dumps(snapshot.window_bounds or {}, sort_keys=True)}",
+        f"dpi:{snapshot.dpi_scaling:.2f}",
     ]
     for el in snapshot.elements[:80]:
         parts.append(
             f"e:{el.control_type}|{el.automation_id}|{el.name[:80]}|"
-            f"{int(el.enabled)}|{int(el.focused)}|"
+            f"{int(el.enabled)}|{int(el.focused)}|{int(el.visible)}|"
             f"{json.dumps(el.bounds or {}, sort_keys=True)}"
         )
     if snapshot.ocr_text:
@@ -189,7 +402,7 @@ def _extract_ocr_lines(ocr_text: str | None) -> list[UIElement]:
         return []
     out: list[UIElement] = []
     for idx, raw_line in enumerate(ocr_text.splitlines(), start=1):
-        line = raw_line.strip()
+        line = redact_secrets(raw_line.strip())
         if len(line) < 2:
             continue
         out.append(
@@ -200,11 +413,61 @@ def _extract_ocr_lines(ocr_text: str | None) -> list[UIElement]:
                 bounds=None,
                 enabled=True,
                 source="ocr",
+                confidence=0.72,
             )
         )
         if len(out) >= 40:
             break
     return out
+
+
+def _sort_by_position(matches: list[tuple[float, str, UIElement]], position: str) -> list[tuple[float, str, UIElement]]:
+    def _key(item: tuple[float, str, UIElement]) -> tuple[int, float]:
+        c = item[2].center()
+        if c is None:
+            return (1, 0.0)
+        cx, cy = c
+        if position == "right":
+            return (0, -float(cx))
+        if position == "left":
+            return (0, float(cx))
+        if position == "top":
+            return (0, float(cy))
+        if position == "bottom":
+            return (0, -float(cy))
+        return (0, 0.0)
+
+    return sorted(matches, key=_key)
+
+
+def _format_resolution(
+    snapshot: PerceptionSnapshot,
+    query: str,
+    score: float,
+    strategy: str,
+    el: UIElement,
+) -> dict[str, Any]:
+    center = el.center()
+    if strategy == "uia_ref":
+        preferred = "uia_invoke"
+    elif el.source in {"uia", "fused", "dom"}:
+        preferred = "uia_invoke"
+    elif el.source == "vision":
+        preferred = "vision_coords"
+    else:
+        preferred = "ocr_visual_hint"
+    return {
+        "found": True,
+        "ambiguous": False,
+        "query": query,
+        "strategy": strategy,
+        "confidence": round(min(1.0, score), 3),
+        "preferred_method": preferred,
+        "element": el.to_dict(),
+        "click_coords": [center[0], center[1]] if center else None,
+        "snapshot_hash": snapshot.content_hash,
+        "snapshot_id": snapshot.snapshot_id,
+    }
 
 
 def resolve_target(
@@ -213,77 +476,347 @@ def resolve_target(
     *,
     control_type: str | None = None,
     prefer_uia: bool = True,
+    element_ref: str | None = None,
+    automation_id: str | None = None,
+    fallback_coords: tuple[int, int] | None = None,
+    vision_localizer: Callable[[PerceptionSnapshot, str], dict[str, Any] | None] | None = None,
+    ambiguity_margin: float = 0.06,
 ) -> dict[str, Any]:
-    """Individua l'elemento UI migliore preferendo sempre UI Automation rispetto a OCR/coordinate."""
-    q_clean = (query or "").strip()
-    if not q_clean:
-        return {"found": False, "reason": "Query elemento vuota."}
+    """Risolve un target UI seguendo la gerarchia di priorità affidabile:
 
-    q_low = q_clean.lower()
-    q_tokens = _tokenize(q_clean)
-    ct_filter = (control_type or "").strip().lower()
-
-    best: tuple[float, str, UIElement] | None = None
+    1. Riferimento stabile UIA (``element_ref`` / ``element_id``)
+    2. ``automation_id`` di accessibilità
+    3. Albero UI Automation corrente (con supporto ordinali/posizioni e ambiguità)
+    4. Testo OCR e bounding box
+    5. Localizzazione tramite modello vision locale opzionale
+    6. Coordinate screenshot esplicite come fallback finale
+    """
     candidates = list(snapshot.elements)
     if not any(e.source == "ocr" for e in candidates) and snapshot.ocr_text:
         candidates.extend(_extract_ocr_lines(snapshot.ocr_text))
 
+    # 1. Riferimento stabile UIA
+    if element_ref and element_ref.strip():
+        ref_key = element_ref.strip().lower()
+        for el in candidates:
+            if el.element_id.strip().lower() == ref_key and el.enabled and el.visible:
+                return _format_resolution(snapshot, query or element_ref, 1.0, "uia_ref", el)
+
+    # 2. Identificatore di accessibilità esatto
+    if automation_id and automation_id.strip():
+        aid_key = automation_id.strip().lower()
+        for el in candidates:
+            if el.automation_id.strip().lower() == aid_key and el.enabled and el.visible:
+                return _format_resolution(snapshot, query or automation_id, 0.98, "automation_id", el)
+
+    q_clean = (query or "").strip()
+    if not q_clean:
+        if fallback_coords is not None:
+            sx, sy = int(fallback_coords[0]), int(fallback_coords[1])
+            return {
+                "found": True,
+                "ambiguous": False,
+                "query": "",
+                "strategy": "screenshot_coords",
+                "confidence": 0.45,
+                "preferred_method": "screenshot_coords",
+                "element": None,
+                "click_coords": [sx, sy],
+                "snapshot_hash": snapshot.content_hash,
+                "snapshot_id": snapshot.snapshot_id,
+            }
+        return {"found": False, "ambiguous": False, "reason": "Query elemento vuota."}
+
+    q_core, ordinal, position = _parse_ordinal_and_position(q_clean)
+    q_low = q_core.lower()
+    q_tokens = _tokenize(q_core)
+    ct_filter = (control_type or "").strip().lower()
+
+    scored: list[tuple[float, str, UIElement]] = []
     for el in candidates:
         if ct_filter and ct_filter not in el.control_type.lower():
             continue
+        if not el.enabled or not el.visible:
+            continue
         name_low = el.name.strip().lower()
         aid_low = el.automation_id.strip().lower()
-        if not name_low and not aid_low:
-            continue
-        if not el.enabled:
+        eid_low = el.element_id.strip().lower()
+        if not name_low and not aid_low and eid_low != q_low:
             continue
 
         score = 0.0
         strategy = "none"
-        if name_low == q_low or (aid_low and aid_low == q_low):
+        if eid_low == q_low:
             score = 1.0
-            strategy = "uia_exact" if el.source != "ocr" else "ocr_hint"
+            strategy = "uia_ref"
+        elif aid_low and aid_low == q_low:
+            score = 0.98
+            strategy = "automation_id"
+        elif name_low == q_low:
+            score = 0.96
+            strategy = "uia_exact" if el.source != "ocr" else "ocr_bbox"
         elif q_low in name_low or (aid_low and q_low in aid_low):
-            score = 0.85
-            strategy = "uia_substring" if el.source != "ocr" else "ocr_hint"
+            score = 0.84
+            strategy = "uia_substring" if el.source != "ocr" else "ocr_bbox"
         else:
             el_tokens = _tokenize(f"{el.name} {el.automation_id}")
             if q_tokens and el_tokens:
                 overlap = len(q_tokens & el_tokens) / len(q_tokens)
                 if overlap >= 0.5:
                     score = round(0.5 + 0.3 * overlap, 3)
-                    strategy = "uia_token" if el.source != "ocr" else "ocr_hint"
+                    strategy = "uia_token" if el.source != "ocr" else "ocr_bbox"
 
         if score <= 0.0:
             continue
 
-        if prefer_uia and el.source in {"uia", "fused"}:
-            score = min(1.05, score + 0.12)
+        if prefer_uia and el.source in {"uia", "fused", "dom"}:
+            score = min(1.0, score + 0.06)
         elif el.source == "ocr":
-            score = max(0.0, score - 0.1)
+            score = max(0.0, score - 0.14)
 
-        if best is None or score > best[0]:
-            best = (score, strategy, el)
+        scored.append((score, strategy, el))
 
-    if best is None:
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_score = scored[0][0]
+        # Considera tutti i candidati equivalenti entro ambiguity_margin.
+        near_top = [item for item in scored if (top_score - item[0]) <= ambiguity_margin]
+
+        if position is not None and len(near_top) > 1:
+            near_top = _sort_by_position(near_top, position)
+            score, strategy, el = near_top[0]
+            return _format_resolution(snapshot, q_clean, score, f"{strategy}_{position}", el)
+
+        if ordinal is not None:
+            pool = near_top if len(near_top) > 1 else scored
+            try:
+                score, strategy, el = pool[ordinal]
+                return _format_resolution(snapshot, q_clean, score, f"{strategy}_ordinal", el)
+            except IndexError:
+                return {
+                    "found": False,
+                    "ambiguous": False,
+                    "query": q_clean,
+                    "reason": f"Indice ordinale richiesto non disponibile (elementi trovati: {len(pool)}).",
+                }
+
+        if len(near_top) > 1:
+            # Controlla se i duplicati rappresentano davvero elementi distinti.
+            distinct = []
+            seen_ids: set[str] = set()
+            for sc, st, el in near_top:
+                if el.element_id not in seen_ids:
+                    seen_ids.add(el.element_id)
+                    distinct.append((sc, st, el))
+            if len(distinct) > 1:
+                labels = [f"{i + 1}. {e.name} ({e.control_type})" for i, (_, _, e) in enumerate(distinct[:4])]
+                return {
+                    "found": False,
+                    "ambiguous": True,
+                    "query": q_clean,
+                    "candidates": [e.to_dict() for _, _, e in distinct[:5]],
+                    "clarification": f"Ho trovato {len(distinct)} elementi simili per '{q_clean}': " + "; ".join(labels) + ". Quale intendi?",
+                    "reason": "multiple_matching_elements",
+                    "snapshot_hash": snapshot.content_hash,
+                }
+
+        score, strategy, el = scored[0]
+        return _format_resolution(snapshot, q_clean, score, strategy, el)
+
+    # 5. Fallback locale con modello Vision (solo se configurato)
+    if vision_localizer is not None:
+        try:
+            vis = vision_localizer(snapshot, q_clean)
+            if isinstance(vis, dict) and vis.get("found") and isinstance(vis.get("bounds"), dict):
+                v_el = UIElement(
+                    element_id=f"vision:{uuid.uuid4().hex[:8]}",
+                    name=str(vis.get("label") or q_clean),
+                    control_type=str(vis.get("control_type") or "visual_region"),
+                    bounds=vis["bounds"],
+                    source="vision",
+                    confidence=float(vis.get("confidence") or 0.65),
+                )
+                return _format_resolution(snapshot, q_clean, v_el.confidence, "vision_localization", v_el)
+        except Exception:
+            pass
+
+    # 6. Coordinate screenshot esplicite come fallback finale
+    if fallback_coords is not None:
+        sx, sy = int(fallback_coords[0]), int(fallback_coords[1])
         return {
-            "found": False,
+            "found": True,
+            "ambiguous": False,
             "query": q_clean,
-            "reason": f"Nessun elemento UI corrispondente a '{q_clean}' nello snapshot corrente.",
+            "strategy": "screenshot_coords",
+            "confidence": 0.4,
+            "preferred_method": "screenshot_coords",
+            "element": None,
+            "click_coords": [sx, sy],
+            "snapshot_hash": snapshot.content_hash,
+            "snapshot_id": snapshot.snapshot_id,
         }
 
-    score, strategy, el = best
-    center = el.center()
     return {
-        "found": True,
+        "found": False,
+        "ambiguous": False,
         "query": q_clean,
-        "strategy": strategy,
-        "confidence": round(min(1.0, score), 3),
-        "preferred_method": "uia_invoke" if el.source in {"uia", "fused"} else "ocr_visual_hint",
-        "element": el.to_dict(),
-        "click_coords": [center[0], center[1]] if center else None,
-        "snapshot_hash": snapshot.content_hash,
+        "reason": f"Nessun elemento UI corrispondente a '{q_clean}' nello snapshot corrente.",
     }
+
+
+@dataclass(slots=True)
+class ScreenMemoryEntry:
+    """Voce compatta della memoria schermo a breve termine (zero dati sensibili)."""
+
+    entry_id: str
+    recorded_at: str
+    snapshot_id: str
+    window_title: str
+    process_name: str
+    summary: str
+    user_ref: str = ""
+    action_taken: str = ""
+    diff_summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "recorded_at": self.recorded_at,
+            "snapshot_id": self.snapshot_id,
+            "window_title": self.window_title,
+            "process_name": self.process_name,
+            "summary": self.summary,
+            "user_ref": self.user_ref,
+            "action_taken": self.action_taken,
+            "diff_summary": self.diff_summary,
+        }
+
+
+class ScreenMemory:
+    """Memoria schermo a breve termine controllata (mai salvata nella memoria personale DB)."""
+
+    def __init__(self, *, max_entries: int = 30) -> None:
+        self._lock = threading.RLock()
+        self._entries: deque[ScreenMemoryEntry] = deque(maxlen=max(4, int(max_entries)))
+
+    def record(
+        self,
+        snapshot: PerceptionSnapshot,
+        *,
+        summary: str = "",
+        user_ref: str = "",
+        action_taken: str = "",
+        diff_summary: str = "",
+    ) -> ScreenMemoryEntry:
+        safe_title = redact_secrets(snapshot.window_title)[:180]
+        visible_names = [
+            e.name[:40]
+            for e in snapshot.elements[:6]
+            if e.name and e.visible and not e.sensitive and not e.is_password
+        ]
+        default_summary = (
+            f"Finestra '{safe_title or '(senza titolo)'}' ({len(snapshot.elements)} elementi)"
+            + (f": {', '.join(visible_names)}" if visible_names else "")
+        )
+        entry = ScreenMemoryEntry(
+            entry_id=str(uuid.uuid4())[:12],
+            recorded_at=snapshot.captured_at or _utc_now_iso(),
+            snapshot_id=snapshot.snapshot_id,
+            window_title=safe_title,
+            process_name=str(snapshot.process_name or "")[:80],
+            summary=redact_secrets(summary or default_summary)[:260],
+            user_ref=redact_secrets(user_ref)[:140],
+            action_taken=redact_secrets(action_taken)[:180],
+            diff_summary=redact_secrets(diff_summary)[:200],
+        )
+        with self._lock:
+            self._entries.append(entry)
+        return entry
+
+    def recent(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._entries)[-max(1, min(30, int(limit))):]
+        return [item.to_dict() for item in reversed(items)]
+
+    def recall(self, query: str) -> dict[str, Any] | None:
+        """Recupera riferimenti come 'finestra precedente', 'pagina prima' o per nome app."""
+        q = (query or "").strip().lower()
+        with self._lock:
+            items = list(self._entries)
+        if not items:
+            return None
+        if any(k in q for k in ("precedente", "prima", "previous", "last window", "finestra prima")):
+            if len(items) >= 2:
+                return items[-2].to_dict()
+            return items[-1].to_dict()
+        q_tokens = _tokenize(q)
+        for item in reversed(items):
+            blob = f"{item.window_title} {item.user_ref} {item.action_taken} {item.summary}".lower()
+            if q and q in blob:
+                return item.to_dict()
+            if q_tokens and q_tokens & _tokenize(blob):
+                return item.to_dict()
+        return items[-1].to_dict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+class PerceptionScheduler:
+    """Pianificatore leggero che evita screenshot/UIA ridondanti mantenendo freschezza."""
+
+    def __init__(self, *, min_interval_s: float = 0.75, max_staleness_s: float = 12.0) -> None:
+        self._lock = threading.RLock()
+        self._min_interval_s = max(0.0, float(min_interval_s))
+        self._max_staleness_s = max(1.0, float(max_staleness_s))
+        self._last_capture_monotonic: float = 0.0
+        self._last_trigger: str = ""
+
+    def should_capture(
+        self,
+        trigger: str,
+        *,
+        has_snapshot: bool,
+        now_monotonic: float | None = None,
+    ) -> tuple[bool, str]:
+        trig = (trigger or "periodic").strip().lower()
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._lock:
+            if not has_snapshot:
+                return True, "no_snapshot_yet"
+            elapsed = now - self._last_capture_monotonic
+            if trig in _FORCE_CAPTURE_TRIGGERS:
+                return True, f"trigger:{trig}"
+            if trig == "post_action":
+                if elapsed >= self._min_interval_s * 0.5:
+                    return True, "trigger:post_action"
+                return False, "throttled_post_action"
+            if elapsed >= self._max_staleness_s:
+                return True, "snapshot_stale"
+            if elapsed < self._min_interval_s:
+                return False, "throttled"
+            return False, "snapshot_fresh"
+
+    def mark_captured(self, trigger: str, *, now_monotonic: float | None = None) -> None:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._lock:
+            self._last_capture_monotonic = now
+            self._last_trigger = (trigger or "manual").strip().lower()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            age = None if self._last_capture_monotonic <= 0 else round(max(0.0, time.monotonic() - self._last_capture_monotonic), 2)
+            return {
+                "min_interval_s": self._min_interval_s,
+                "max_staleness_s": self._max_staleness_s,
+                "last_trigger": self._last_trigger or None,
+                "seconds_since_last_capture": age,
+            }
 
 
 class StaleContextGuard:
@@ -337,7 +870,7 @@ class StaleContextGuard:
 
 
 def capture_windows_uia_tree_sync(*, title_filter: str = "", max_elements: int = 60, timeout: float = 10.0) -> dict[str, Any]:
-    """Acquisisce albero UIA con bounds, enabled, focused e value tramite PowerShell non-admin."""
+    """Acquisisce albero UIA con pattern, flag password, DPI e monitor via PowerShell non-admin."""
     if sys.platform != "win32":
         return {"available": False, "reason": "windows_only", "elements": []}
     ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
@@ -351,6 +884,7 @@ def capture_windows_uia_tree_sync(*, title_filter: str = "", max_elements: int =
     }
     script = r"""
 Add-Type -AssemblyName UIAutomationClient | Out-Null
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $target = $null
 if ($env:JARVIS_UIA_TITLE) {
@@ -379,10 +913,21 @@ foreach ($e in $els) {
   if ($r -and -not [double]::IsInfinity($r.Left) -and $r.Width -gt 0 -and $r.Height -gt 0) {
     $bounds = @{ left = [int]$r.Left; top = [int]$r.Top; right = [int]($r.Left + $r.Width); bottom = [int]($r.Top + $r.Height); width = [int]$r.Width; height = [int]$r.Height }
   }
+  $isPwd = [bool]$c.IsPassword
+  $patterns = @()
   $valPreview = ""
+  $tmp = $null
+  if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$tmp)) { $patterns += "Invoke" }
+  if ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$tmp)) { $patterns += "SelectionItem" }
+  if ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tmp)) { $patterns += "Toggle" }
+  if ($e.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$tmp)) { $patterns += "ExpandCollapse" }
+  if ($e.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$tmp)) { $patterns += "Scroll" }
   $vp = $null
   if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-    try { $valPreview = ([string]$vp.Current.Value).Substring(0, [Math]::Min(120, ([string]$vp.Current.Value).Length)) } catch {}
+    $patterns += "Value"
+    if (-not $isPwd) {
+      try { $valPreview = ([string]$vp.Current.Value).Substring(0, [Math]::Min(120, ([string]$vp.Current.Value).Length)) } catch {}
+    }
   }
   $idx++
   $out += @{
@@ -393,6 +938,9 @@ foreach ($e in $els) {
     bounds = $bounds
     enabled = [bool]$c.IsEnabled
     focused = [bool]$c.HasKeyboardFocus
+    visible = (-not [bool]$c.IsOffscreen)
+    is_password = $isPwd
+    patterns = $patterns
     value_preview = $valPreview
   }
 }
@@ -401,6 +949,26 @@ $tb = $null
 if ($tr -and -not [double]::IsInfinity($tr.Left) -and $tr.Width -gt 0 -and $tr.Height -gt 0) {
   $tb = @{ left = [int]$tr.Left; top = [int]$tr.Top; right = [int]($tr.Left + $tr.Width); bottom = [int]($tr.Top + $tr.Height); width = [int]$tr.Width; height = [int]$tr.Height }
 }
+$monitors = @()
+$mIdx = 0
+foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
+  $b = $s.Bounds
+  $wa = $s.WorkingArea
+  $monitors += @{
+    index = $mIdx
+    device = [string]$s.DeviceName
+    primary = [bool]$s.Primary
+    left = [int]$b.Left
+    top = [int]$b.Top
+    right = [int]$b.Right
+    bottom = [int]$b.Bottom
+    width = [int]$b.Width
+    height = [int]$b.Height
+    work_area = @{ left = [int]$wa.Left; top = [int]$wa.Top; right = [int]$wa.Right; bottom = [int]$wa.Bottom; width = [int]$wa.Width; height = [int]$wa.Height }
+  }
+  $mIdx++
+}
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 @{
   available = $true
@@ -408,8 +976,11 @@ if ($tr -and -not [double]::IsInfinity($tr.Left) -and $tr.Width -gt 0 -and $tr.H
   window_hwnd = [int]$target.Current.NativeWindowHandle
   process_id = [int]$target.Current.ProcessId
   window_bounds = $tb
+  screen_size = @{ width = [int]$vs.Width; height = [int]$vs.Height; left = [int]$vs.Left; top = [int]$vs.Top }
+  monitors = $monitors
+  dpi_scaling = 1.0
   elements = $out
-} | ConvertTo-Json -Compress -Depth 5
+} | ConvertTo-Json -Compress -Depth 6
 """
     try:
         res = subprocess.run(
@@ -435,24 +1006,96 @@ if ($tr -and -not [double]::IsInfinity($tr.Left) -and $tr.Width -gt 0 -and $tr.H
 
 
 class ComputerPerceptionEngine:
-    """Gestore centralizzato delle osservazioni dello schermo e del controllo antiloop."""
+    """Gestore centralizzato delle osservazioni dello schermo, memoria breve e antiloop."""
 
-    def __init__(self, *, history_size: int = 10) -> None:
+    def __init__(self, *, history_size: int = 10, memory_size: int = 30) -> None:
         self._lock = threading.RLock()
         self._history: deque[PerceptionSnapshot] = deque(maxlen=max(2, history_size))
         self.guard = StaleContextGuard()
+        self.memory = ScreenMemory(max_entries=memory_size)
+        self.scheduler = PerceptionScheduler()
+        self._vision_localizer: Callable[[PerceptionSnapshot, str], dict[str, Any] | None] | None = None
 
-    def record_snapshot(self, snapshot: PerceptionSnapshot) -> dict[str, Any]:
+    def set_vision_localizer(self, fn: Callable[[PerceptionSnapshot, str], dict[str, Any] | None] | None) -> None:
+        """Registra opzionalmente un localizzatore vision locale come fallback dopo UIA/OCR."""
+        with self._lock:
+            self._vision_localizer = fn
+
+    def record_snapshot(
+        self,
+        snapshot: PerceptionSnapshot,
+        *,
+        trigger: str = "manual",
+        user_ref: str = "",
+        action_taken: str = "",
+    ) -> dict[str, Any]:
         with self._lock:
             prev = self._history[-1] if self._history else None
             diff = diff_snapshots(prev, snapshot)
             self._history.append(snapshot)
+            self.scheduler.mark_captured(trigger)
+            self.memory.record(
+                snapshot,
+                user_ref=user_ref,
+                action_taken=action_taken,
+                diff_summary=str(diff.get("summary") or ""),
+            )
             return diff
 
     @property
     def latest(self) -> PerceptionSnapshot | None:
         with self._lock:
             return self._history[-1] if self._history else None
+
+    def history(self, limit: int = 10) -> list[dict[str, Any]]:
+        return self.memory.recent(limit=limit)
+
+    def should_capture(self, trigger: str) -> tuple[bool, str]:
+        return self.scheduler.should_capture(trigger, has_snapshot=self.latest is not None)
+
+    def resolve(
+        self,
+        query: str,
+        *,
+        control_type: str | None = None,
+        element_ref: str | None = None,
+        automation_id: str | None = None,
+        fallback_coords: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        snap = self.latest
+        if snap is None:
+            return {
+                "found": False,
+                "ambiguous": False,
+                "reason": "Nessuno snapshot di percezione disponibile. Acquisisci prima uno snapshot.",
+            }
+        return resolve_target(
+            snap,
+            query,
+            control_type=control_type,
+            element_ref=element_ref,
+            automation_id=automation_id,
+            fallback_coords=fallback_coords,
+            vision_localizer=self._vision_localizer,
+        )
+
+    def status(self) -> dict[str, Any]:
+        snap = self.latest
+        return {
+            "platform": sys.platform,
+            "native_uia_available": sys.platform == "win32",
+            "has_snapshot": snap is not None,
+            "latest_snapshot_id": snap.snapshot_id if snap else None,
+            "latest_window_title": snap.window_title if snap else "",
+            "latest_content_hash": snap.content_hash if snap else None,
+            "dpi_scaling": snap.dpi_scaling if snap else None,
+            "monitor_count": len(snap.monitors) if snap else 0,
+            "element_count": len(snap.elements) if snap else 0,
+            "screen_memory_count": len(self.memory),
+            "vision_localizer_configured": self._vision_localizer is not None,
+            "scheduler": self.scheduler.status(),
+            "local_only": True,
+        }
 
     async def capture(
         self,
@@ -461,6 +1104,8 @@ class ComputerPerceptionEngine:
         ocr_text: str | None = None,
         ocr_engine: str = "none",
         max_elements: int = 60,
+        trigger: str = "manual",
+        user_ref: str = "",
     ) -> dict[str, Any]:
         """Acquisisce uno snapshot reale Windows UIA (+ OCR opzionale) e lo confronta col precedente."""
         raw = await asyncio.to_thread(
@@ -489,12 +1134,20 @@ class ComputerPerceptionEngine:
                     bounds=item.get("bounds") if isinstance(item.get("bounds"), dict) else None,
                     enabled=bool(item.get("enabled", True)),
                     focused=bool(item.get("focused", False)),
-                    value_preview=redact_secrets(str(item.get("value_preview") or ""))[:120],
+                    visible=bool(item.get("visible", True)),
+                    is_password=bool(item.get("is_password", False)),
+                    patterns=[str(p) for p in (item.get("patterns") or []) if p],
+                    value_preview=str(item.get("value_preview") or ""),
                     source="uia",
                 )
             )
         if ocr_text:
             elements.extend(_extract_ocr_lines(ocr_text))
+
+        monitors_raw = raw.get("monitors")
+        monitors = [m for m in monitors_raw if isinstance(m, dict)] if isinstance(monitors_raw, list) else []
+        screen_size = raw.get("screen_size") if isinstance(raw.get("screen_size"), dict) else None
+        dpi_scaling = float(raw.get("dpi_scaling") or 1.0)
 
         snap = PerceptionSnapshot(
             snapshot_id=str(uuid.uuid4()),
@@ -503,15 +1156,20 @@ class ComputerPerceptionEngine:
             window_hwnd=int(raw.get("window_hwnd") or 0),
             process_name=str(raw.get("process_id") or ""),
             window_bounds=raw.get("window_bounds") if isinstance(raw.get("window_bounds"), dict) else None,
+            screen_size=screen_size,
+            dpi_scaling=dpi_scaling,
+            monitors=monitors,
             elements=elements,
             ocr_text=ocr_text,
             ocr_engine=ocr_engine,
+            confidence=0.92 if elements else 0.55,
             local_only=True,
         )
-        diff = self.record_snapshot(snap)
+        diff = self.record_snapshot(snap, trigger=trigger, user_ref=user_ref)
         return {
             "ok": True,
             "status": "succeeded",
             "snapshot": snap.to_dict(max_elements=max_elements),
             "diff": diff,
         }
+

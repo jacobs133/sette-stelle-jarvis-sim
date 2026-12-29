@@ -299,17 +299,36 @@ class InputControlTool(ToolAdapter):
     """Controllo mouse e tastiera su Windows 11 (SEMPRE HIGH, abortabile dal Kill Switch con rilascio input)."""
 
     _INPUT_ACTIONS = frozenset(
-        {"click", "double_click", "right_click", "scroll", "drag", "type_text", "hotkey", "select_all", "copy", "paste"}
+        {
+            "move",
+            "click",
+            "double_click",
+            "right_click",
+            "mouse_down",
+            "mouse_up",
+            "scroll",
+            "drag",
+            "type_text",
+            "hotkey",
+            "select_all",
+            "copy",
+            "paste",
+        }
     )
 
     def __init__(self, kill_switch: KillSwitchController, perception_engine: Any | None = None) -> None:
+        import threading
+
         self._ks = kill_switch
         self._perception = perception_engine
+        self._state_lock = threading.RLock()
+        self._held_mouse_buttons: set[str] = set()
+        self._held_keys: set[int] = set()
         self._ks.register_hook("input_control_release", lambda _reason: self.release_all_inputs())
         self._spec = ToolSpec(
             name="os.input_control",
             title="Controllo mouse e tastiera",
-            description="Esegue clic, scroll, drag, digitazione, scorciatoie e selezione/copia/incolla su Windows 11 (sempre HIGH, con rilascio tasti su Kill Switch e guardia contesto obsoleto).",
+            description="Esegue move, clic, mouse_down/up, scroll, drag, digitazione, scorciatoie e selezione/copia/incolla su Windows 11 (sempre HIGH, con rilascio tasti su Kill Switch, validazione virtual-screen e guardia contesto obsoleto).",
             category="os",
             read_only=False,
             idempotent=False,
@@ -326,6 +345,7 @@ class InputControlTool(ToolAdapter):
                     "y": {"type": "integer"},
                     "to_x": {"type": "integer"},
                     "to_y": {"type": "integer"},
+                    "button": {"type": "string", "enum": ["left", "right"]},
                     "delta": {"type": "integer"},
                     "text": {"type": "string"},
                     "keys": {"type": "array", "items": {"type": "string"}},
@@ -339,10 +359,43 @@ class InputControlTool(ToolAdapter):
     def spec(self) -> ToolSpec:
         return self._spec
 
+    def _track_held_mouse(self, button: str, down: bool) -> None:
+        with self._state_lock:
+            if down:
+                self._held_mouse_buttons.add(button)
+            else:
+                self._held_mouse_buttons.discard(button)
+
+    def _track_held_key(self, vk: int, down: bool) -> None:
+        with self._state_lock:
+            if down:
+                self._held_keys.add(int(vk))
+            else:
+                self._held_keys.discard(int(vk))
+
+    def held_state(self) -> dict[str, Any]:
+        """Espone eventuali tasti o pulsanti ancora tracciati come premuti."""
+        with self._state_lock:
+            return {
+                "mouse_buttons": sorted(self._held_mouse_buttons),
+                "keys": sorted(self._held_keys),
+            }
+
     def release_all_inputs(self) -> dict[str, Any]:
-        """Rilascia pulsanti mouse e tasti modificatori per evitare input bloccati su arresto/errore."""
+        """Rilascia pulsanti mouse e tasti tracciati/modificatori su arresto, errore o Kill Switch."""
+        with self._state_lock:
+            buttons_to_release = list(self._held_mouse_buttons)
+            keys_to_release = list(self._held_keys)
+            self._held_mouse_buttons.clear()
+            self._held_keys.clear()
+
         if sys.platform != "win32":
-            return {"released": False, "reason": "windows_only"}
+            return {
+                "released": False,
+                "reason": "windows_only",
+                "cleared_tracked_buttons": buttons_to_release,
+                "cleared_tracked_keys": keys_to_release,
+            }
         try:
             import ctypes
 
@@ -352,9 +405,13 @@ class InputControlTool(ToolAdapter):
             KEYEVENTF_KEYUP = 0x0002
             user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
             user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-            for vk in (0x11, 0x12, 0x10, 0x5B):  # Ctrl, Alt, Shift, Win
+            for vk in set(keys_to_release) | {0x11, 0x12, 0x10, 0x5B}:  # tracciati + Ctrl/Alt/Shift/Win
                 user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-            return {"released": True}
+            return {
+                "released": True,
+                "released_buttons": buttons_to_release,
+                "released_keys": keys_to_release,
+            }
         except Exception as exc:
             return {"released": False, "reason": str(exc)[:120]}
 
@@ -371,9 +428,13 @@ class InputControlTool(ToolAdapter):
         action = str(args.get("action") or "").strip().lower()
         if action not in self._INPUT_ACTIONS:
             raise ToolExecutionError(f"Azione input non valida: {action}.", code="invalid_action")
-        if action in {"click", "double_click", "right_click"}:
+        if action in {"move", "click", "double_click", "right_click"}:
             if args.get("x") is None or args.get("y") is None:
-                raise ToolExecutionError("Parametri 'x' e 'y' obbligatori per il clic.", code="missing_coords")
+                raise ToolExecutionError(f"Parametri 'x' e 'y' obbligatori per '{action}'.", code="missing_coords")
+        elif action in {"mouse_down", "mouse_up"}:
+            btn = str(args.get("button") or "left").strip().lower()
+            if btn not in {"left", "right"}:
+                raise ToolExecutionError("Parametro 'button' deve essere 'left' o 'right'.", code="invalid_button")
         elif action == "drag":
             if any(args.get(k) is None for k in ("x", "y", "to_x", "to_y")):
                 raise ToolExecutionError("Parametri 'x', 'y', 'to_x', 'to_y' obbligatori per drag.", code="missing_coords")
@@ -410,6 +471,18 @@ class InputControlTool(ToolAdapter):
         action = str(args["action"]).strip().lower()
         expected_window = str(args.get("expected_window") or "").strip() or None
         expected_hash = str(args.get("expected_snapshot_hash") or "").strip() or None
+
+        def _validate_virtual_point(user32: Any, x: int, y: int) -> None:
+            # SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77, SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79
+            vx = int(user32.GetSystemMetrics(76))
+            vy = int(user32.GetSystemMetrics(77))
+            vw = int(user32.GetSystemMetrics(78)) or int(user32.GetSystemMetrics(0))
+            vh = int(user32.GetSystemMetrics(79)) or int(user32.GetSystemMetrics(1))
+            if not (vx <= x < vx + vw and vy <= y < vy + vh):
+                raise ToolExecutionError(
+                    f"Coordinate ({x}, {y}) fuori dallo schermo virtuale [{vx}..{vx + vw}, {vy}..{vy + vh}].",
+                    code="coords_out_of_bounds",
+                )
 
         def _run() -> dict[str, Any]:
             import ctypes
@@ -448,8 +521,31 @@ class InputControlTool(ToolAdapter):
 
             pressed_vks: list[int] = []
             try:
+                if action == "move":
+                    x, y = int(args["x"]), int(args["y"])
+                    _validate_virtual_point(user32, x, y)
+                    user32.SetCursorPos(x, y)
+                    return {"action": action, "x": x, "y": y}
+
+                if action in {"mouse_down", "mouse_up"}:
+                    btn = str(args.get("button") or "left").strip().lower()
+                    if args.get("x") is not None and args.get("y") is not None:
+                        x, y = int(args["x"]), int(args["y"])
+                        _validate_virtual_point(user32, x, y)
+                        user32.SetCursorPos(x, y)
+                    if action == "mouse_down":
+                        ev = MOUSEEVENTF_RIGHTDOWN if btn == "right" else MOUSEEVENTF_LEFTDOWN
+                        self._track_held_mouse(btn, True)
+                        user32.mouse_event(ev, 0, 0, 0, 0)
+                    else:
+                        ev = MOUSEEVENTF_RIGHTUP if btn == "right" else MOUSEEVENTF_LEFTUP
+                        user32.mouse_event(ev, 0, 0, 0, 0)
+                        self._track_held_mouse(btn, False)
+                    return {"action": action, "button": btn}
+
                 if action in {"click", "double_click", "right_click"}:
                     x, y = int(args["x"]), int(args["y"])
+                    _validate_virtual_point(user32, x, y)
                     if self._perception is not None and hasattr(self._perception, "guard"):
                         latest_snap = getattr(self._perception, "latest", None)
                         ok_click, click_reason = self._perception.guard.record_click(
@@ -459,13 +555,21 @@ class InputControlTool(ToolAdapter):
                             raise ToolExecutionError(click_reason, code="repeated_stale_click")
                     user32.SetCursorPos(x, y)
                     if action == "right_click":
-                        user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-                        user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                        self._track_held_mouse("right", True)
+                        try:
+                            user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+                        finally:
+                            user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                            self._track_held_mouse("right", False)
                     else:
                         clicks = 2 if action == "double_click" else 1
                         for _ in range(clicks):
-                            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                            self._track_held_mouse("left", True)
+                            try:
+                                user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                            finally:
+                                user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                                self._track_held_mouse("left", False)
                             if clicks == 2:
                                 time.sleep(0.06)
                     return {"action": action, "x": x, "y": y}
@@ -477,7 +581,10 @@ class InputControlTool(ToolAdapter):
 
                 if action == "drag":
                     x, y, tx, ty = int(args["x"]), int(args["y"]), int(args["to_x"]), int(args["to_y"])
+                    _validate_virtual_point(user32, x, y)
+                    _validate_virtual_point(user32, tx, ty)
                     user32.SetCursorPos(x, y)
+                    self._track_held_mouse("left", True)
                     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
                     try:
                         steps = 12
@@ -490,6 +597,7 @@ class InputControlTool(ToolAdapter):
                             time.sleep(0.015)
                     finally:
                         user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                        self._track_held_mouse("left", False)
                     return {"action": action, "from": [x, y], "to": [tx, ty]}
 
                 if action in {"hotkey", "select_all", "copy", "paste"}:
@@ -511,6 +619,7 @@ class InputControlTool(ToolAdapter):
                         else:
                             raise ToolExecutionError(f"Tasto non supportato: {raw_key}", code="unsupported_key")
                     for vk in vks:
+                        self._track_held_key(vk, True)
                         user32.keybd_event(vk, 0, 0, 0)
                         pressed_vks.append(vk)
                     return {"action": action, "keys": keys_list}
@@ -547,6 +656,7 @@ class InputControlTool(ToolAdapter):
             finally:
                 for vk in reversed(pressed_vks):
                     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+                    self._track_held_key(vk, False)
 
         try:
             data = await asyncio.to_thread(_run)

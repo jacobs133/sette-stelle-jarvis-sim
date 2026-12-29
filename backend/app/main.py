@@ -39,6 +39,7 @@ from app.proactive.engine import ProactiveEngine
 from app.services.chat import ChatService
 from app.services.chat_actions import ChatActionBridge
 from app.settings_store import AppSettingsStore
+from app.tools.app_adapters import build_default_app_adapter_registry
 from app.tools.app_launcher import WindowsAppLauncher
 from app.tools.computer_autonomy import build_computer_autonomy_tools
 from app.tools.computer_perception import ComputerPerceptionEngine
@@ -280,6 +281,7 @@ def create_app(
     resolved_data_dir = active_settings.resolve_data_dir()
     active_hw_monitor = getattr(active_router, "_hardware_monitor", None) or LocalHardwareMonitor()
     active_app_launcher = WindowsAppLauncher()
+    active_app_adapters = build_default_app_adapter_registry()
     active_perception = ComputerPerceptionEngine()
     active_tool_registry = ToolRegistry()
     for _tool in build_fs_tools(active_path_guard):
@@ -356,11 +358,16 @@ def create_app(
         confirmation_frames=persisted_ww_confirm_frames,
         noise_floor_rms=persisted_ww_noise_floor,
     )
+    persisted_wake_word_enabled = (
+        bool(consolidated_values["wake_word"])
+        if "wake_word" in consolidated_values
+        else active_settings.voice_mode == "wake_word"
+    )
     active_turn_manager = VoiceTurnManager(
         mode=active_settings.voice_mode,
         voice_enabled=active_settings.voice_enabled,
         mic_enabled=bool(consolidated_values.get("microphone", True)),
-        wake_word_enabled=active_settings.voice_mode == "wake_word",
+        wake_word_enabled=persisted_wake_word_enabled,
         follow_up_window_s=persisted_follow_up_s,
     )
     active_kill_switch.register_hook("voice_turn_manager", lambda reason: active_turn_manager.mute_emergency(reason))
@@ -498,6 +505,7 @@ def create_app(
     app.state.tool_registry = active_tool_registry
     app.state.tool_engine = active_tool_engine
     app.state.app_launcher = active_app_launcher
+    app.state.app_adapters = active_app_adapters
     app.state.perception_engine = active_perception
     app.state.web_policy = active_web_policy
     app.state.web_fetch_client = active_web_fetch

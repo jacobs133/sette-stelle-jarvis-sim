@@ -297,6 +297,8 @@ export interface TaskStepDto {
   reasoning_note?: string | null;
   verification_status?: string | null;
   correction_cycle?: number;
+  stage?: string | null;
+  evidence?: string | null;
 }
 
 export interface PersistentTaskDto {
@@ -397,7 +399,56 @@ export interface ComputerStatusDto {
   }>;
   pending_approvals: number;
   perception_available?: boolean;
+  perception?: PerceptionStatusDto | null;
+  app_adapters?: AppAdapterDto[];
   scheduled_count?: number;
+}
+
+export interface PerceptionStatusDto {
+  platform?: string;
+  native_uia_available: boolean;
+  has_snapshot: boolean;
+  latest_snapshot_id?: string | null;
+  latest_window_title?: string;
+  latest_content_hash?: string | null;
+  dpi_scaling?: number | null;
+  monitor_count?: number;
+  element_count?: number;
+  screen_memory_count: number;
+  vision_localizer_configured?: boolean;
+  scheduler?: {
+    min_interval_s: number;
+    max_staleness_s: number;
+    last_trigger: string | null;
+    seconds_since_last_capture: number | null;
+  };
+  local_only?: boolean;
+}
+
+export interface ScreenMemoryEntryDto {
+  entry_id: string;
+  recorded_at: string;
+  snapshot_id: string;
+  window_title: string;
+  process_name: string;
+  summary: string;
+  user_ref: string;
+  action_taken: string;
+  diff_summary: string;
+}
+
+export interface AppAdapterDto {
+  app_id: string;
+  display_name: string;
+  category: string;
+  supported_actions: string[];
+  verification_strategy: string;
+  safety_notes: string;
+  platform: string;
+  max_risk_hint: string;
+  draft_only: boolean;
+  path_guard_required: boolean;
+  availability: { available: boolean; reason: string };
 }
 
 export function computeTaskProgress(task: Pick<PersistentTaskDto, "status" | "steps">): number {
@@ -505,6 +556,56 @@ export function pausePersistentTask(endpoint: string, taskId: string) {
     endpoint,
     `/api/v1/tasks/${encodeURIComponent(taskId)}/pause`,
     { method: "POST" },
+  );
+}
+
+export function instructPersistentTask(
+  endpoint: string,
+  taskId: string,
+  payload: { instruction: string; new_goal?: string | null },
+) {
+  return authedJson<{ task: PersistentTaskDto }>(
+    endpoint,
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/instruct`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function fetchPerceptionStatus(endpoint: string) {
+  return authedJson<PerceptionStatusDto>(endpoint, "/api/v1/computer/perception/status");
+}
+
+export function capturePerceptionSnapshot(
+  endpoint: string,
+  payload: { title_filter?: string; max_elements?: number; trigger?: string } = {},
+) {
+  return authedJson<{
+    ok: boolean;
+    status: string;
+    reason?: string;
+    snapshot: unknown;
+    diff?: unknown;
+  }>(endpoint, "/api/v1/computer/perception/snapshot", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    timeoutMs: 20000,
+  });
+}
+
+export function fetchPerceptionHistory(endpoint: string, limit = 15) {
+  return authedJson<{ items: ScreenMemoryEntryDto[]; count: number }>(
+    endpoint,
+    `/api/v1/computer/perception/history?limit=${limit}`,
+  );
+}
+
+export function fetchAppAdapters(endpoint: string) {
+  return authedJson<{ adapters: AppAdapterDto[]; count: number }>(
+    endpoint,
+    "/api/v1/computer/adapters",
   );
 }
 

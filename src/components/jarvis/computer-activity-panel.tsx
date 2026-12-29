@@ -38,7 +38,7 @@ export function ComputerActivityPanel() {
     try {
       const [res, schedRes] = await Promise.all([
         fetchComputerStatus(settings.endpoint),
-        fetchScheduledItems(settings.endpoint, "pending", 20).catch(() => ({ items: [] })),
+        fetchScheduledItems(settings.endpoint, "scheduled", 20).catch(() => ({ items: [] })),
       ]);
       setStatus(res);
       setScheduled(schedRes.items ?? []);
@@ -103,6 +103,15 @@ export function ComputerActivityPanel() {
                 {status.perception_available !== undefined && (
                   <p className="muted mt-0.5">
                     Percezione UIA: {status.perception_available ? "attiva" : "solo Windows"}
+                  </p>
+                )}
+                {status.perception && (
+                  <p className="muted mt-0.5">
+                    Monitor: {status.perception.monitor_count ?? 0} · Memoria schermo:{" "}
+                    {status.perception.screen_memory_count ?? 0}
+                    {status.perception.dpi_scaling
+                      ? ` · DPI ${status.perception.dpi_scaling}x`
+                      : ""}
                   </p>
                 )}
               </div>
@@ -198,6 +207,34 @@ export function ComputerActivityPanel() {
                 ))}
               </div>
             </div>
+            {status.app_adapters && status.app_adapters.length > 0 && (
+              <div>
+                <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide">
+                  Adattatori applicativi ({status.app_adapters.length})
+                </h4>
+                <div className="grid gap-2 md:grid-cols-2">
+                  {status.app_adapters.map((adapter) => (
+                    <div
+                      key={adapter.app_id}
+                      className="flex items-start justify-between gap-2 rounded-md border border-border/50 bg-background/30 p-2 text-xs"
+                    >
+                      <div>
+                        <strong>{adapter.display_name}</strong>
+                        <p className="muted mt-0.5">
+                          Azioni: {adapter.supported_actions.slice(0, 5).join(", ")}
+                        </p>
+                        {adapter.draft_only && (
+                          <p className="muted mt-0.5">Solo bozza locale (invio manuale)</p>
+                        )}
+                      </div>
+                      <Badge tone={adapter.availability.available ? "success" : "amber"}>
+                        {adapter.availability.available ? "Pronto" : "Solo Win"}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>

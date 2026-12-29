@@ -30,6 +30,7 @@ RuntimeMode = Literal["release", "dev", "test"]
 MIN_TOKEN_LENGTH = 32
 _QUERY_TOKEN_KEYS = frozenset({"token", "access_token", "auth_token", "session_token", "bearer"})
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/=]{8,}", re.IGNORECASE)
+_API_KEY_PREFIX_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}")
 _SECRET_KV_RE = re.compile(
     r"(?i)\b(authorization|session_token|access_token|jarvis_session_token|api_key|password|secret)\b"
     r"(\s*[:=]\s*['\"]?)([^\s'\",;}]+)"
@@ -37,10 +38,11 @@ _SECRET_KV_RE = re.compile(
 
 
 def redact_secrets(text: str) -> str:
-    """Rimuove token Bearer e valori di chiavi sensibili da stringhe diagnostiche."""
+    """Rimuove token Bearer, prefissi API key e valori di chiavi sensibili da stringhe diagnostiche."""
     if not text:
         return text
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    cleaned = _API_KEY_PREFIX_RE.sub("[REDACTED]", cleaned)
     cleaned = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", cleaned)
     return cleaned
 

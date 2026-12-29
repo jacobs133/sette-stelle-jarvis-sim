@@ -328,6 +328,46 @@ async def browser_close_tab(payload: BrowserTabIndexRequest, request: Request) -
     return await browser.close_tab(payload.index)
 
 
+class BrowserScrollRequest(BaseModel):
+    direction: str = Field(default="down", pattern="^(up|down|left|right|top|bottom)$")
+    amount: int = Field(default=600, ge=50, le=4000)
+
+
+class BrowserAccessibilityRequest(BaseModel):
+    max_nodes: int = Field(default=80, ge=10, le=200)
+
+
+@router.get("/browser/state")
+async def browser_page_state(request: Request) -> dict[str, Any]:
+    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    return await browser.page_state()
+
+
+@router.get("/browser/history")
+async def browser_history(request: Request, limit: int = 20) -> dict[str, Any]:
+    _pm, _ks, _fetcher, _searcher, browser = _deps(request)
+    items = browser.history(limit=max(1, min(40, int(limit))))
+    return {"ok": True, "items": items, "count": len(items), "tainted": True, "taint_sources": ["web"]}
+
+
+@router.post("/browser/accessibility")
+async def browser_accessibility(payload: BrowserAccessibilityRequest, request: Request) -> dict[str, Any]:
+    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    return await browser.accessibility_tree(max_nodes=payload.max_nodes)
+
+
+@router.post("/browser/scroll")
+async def browser_scroll(payload: BrowserScrollRequest, request: Request) -> dict[str, Any]:
+    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    return await browser.scroll(direction=payload.direction, amount=payload.amount)
+
+
 @router.post("/browser/extract")
 async def browser_extract(request: Request) -> dict[str, Any]:
     _pm, ks, _fetcher, _searcher, browser = _deps(request)

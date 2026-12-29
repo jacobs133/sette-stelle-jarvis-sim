@@ -49,6 +49,24 @@ class PreviewStrategyRequest(BaseModel):
     goal: str = Field(..., min_length=1, max_length=4000)
 
 
+class TaskInstructRequest(BaseModel):
+    instruction: str = Field(..., min_length=1, max_length=2000)
+    new_goal: str | None = Field(default=None, max_length=4000)
+
+
+class PerceptionSnapshotRequest(BaseModel):
+    title_filter: str = Field(default="", max_length=200)
+    max_elements: int = Field(default=60, ge=10, le=120)
+    trigger: str = Field(default="manual", max_length=40)
+
+
+class PerceptionResolveRequest(BaseModel):
+    query: str = Field(default="", max_length=300)
+    control_type: str | None = Field(default=None, max_length=80)
+    element_ref: str | None = Field(default=None, max_length=80)
+    automation_id: str | None = Field(default=None, max_length=160)
+
+
 def _get_orchestrator(request: Request) -> TaskOrchestrator:
     orch = getattr(request.app.state, "task_orchestrator", None)
     if orch is None:
@@ -169,9 +187,13 @@ async def computer_status(request: Request) -> dict[str, Any]:
         list_sched = getattr(proactive, "list_scheduled", None)
         if callable(list_sched):
             try:
-                scheduled_count = len(list_sched(status="pending", limit=200))
+                scheduled_count = len(list_sched(status="scheduled", limit=200))
             except Exception:
                 scheduled_count = 0
+
+    perception_status = perception.status() if (perception is not None and hasattr(perception, "status")) else None
+    app_adapters = getattr(request.app.state, "app_adapters", None)
+    adapters_list = app_adapters.list_adapters() if (app_adapters is not None and hasattr(app_adapters, "list_adapters")) else []
 
     return {
         "platform": sys.platform,
@@ -182,8 +204,67 @@ async def computer_status(request: Request) -> dict[str, Any]:
         "tools": tools_info,
         "pending_approvals": pending_approvals,
         "perception_available": sys.platform == "win32" and perception is not None,
+        "perception": perception_status,
+        "app_adapters": adapters_list,
         "scheduled_count": scheduled_count,
     }
+
+
+@router.get("/computer/perception/status")
+async def perception_status_endpoint(request: Request) -> dict[str, Any]:
+    perception = getattr(request.app.state, "perception_engine", None)
+    if perception is None:
+        return {"native_uia_available": False, "has_snapshot": False, "screen_memory_count": 0}
+    return perception.status()
+
+
+@router.post("/computer/perception/snapshot")
+async def capture_perception_snapshot(payload: PerceptionSnapshotRequest, request: Request) -> dict[str, Any]:
+    perception = getattr(request.app.state, "perception_engine", None)
+    ks = getattr(request.app.state, "kill_switch", None)
+    if ks is not None and getattr(ks, "is_active", False):
+        return {"ok": False, "status": "kill_switch_active", "reason": "Kill Switch globale attivo.", "snapshot": None}
+    if perception is None:
+        return {"ok": False, "status": "unavailable", "reason": "Motore di percezione non inizializzato.", "snapshot": None}
+    return await perception.capture(
+        title_filter=payload.title_filter,
+        max_elements=payload.max_elements,
+        trigger=payload.trigger,
+    )
+
+
+@router.post("/computer/perception/resolve")
+async def resolve_perception_target(payload: PerceptionResolveRequest, request: Request) -> dict[str, Any]:
+    perception = getattr(request.app.state, "perception_engine", None)
+    if perception is None:
+        return {"found": False, "ambiguous": False, "reason": "Motore di percezione non inizializzato."}
+    return perception.resolve(
+        payload.query,
+        control_type=payload.control_type,
+        element_ref=payload.element_ref,
+        automation_id=payload.automation_id,
+    )
+
+
+@router.get("/computer/perception/history")
+async def perception_history_endpoint(
+    request: Request,
+    limit: int = Query(default=15, ge=1, le=30),
+) -> dict[str, Any]:
+    perception = getattr(request.app.state, "perception_engine", None)
+    if perception is None:
+        return {"items": [], "count": 0}
+    items = perception.history(limit=limit)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/computer/adapters")
+async def list_app_adapters(request: Request) -> dict[str, Any]:
+    adapters_reg = getattr(request.app.state, "app_adapters", None)
+    if adapters_reg is None:
+        return {"adapters": [], "count": 0}
+    items = adapters_reg.list_adapters()
+    return {"adapters": items, "count": len(items)}
 
 
 @router.get("/tasks")
@@ -248,6 +329,23 @@ async def resume_task(task_id: str, payload: TaskResumeRequest, request: Request
         return await orch.execute_task(task_id, approval_id=payload.approval_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/tasks/{task_id}/instruct")
+async def instruct_task(task_id: str, payload: TaskInstructRequest, request: Request) -> dict[str, Any]:
+    orch = _get_orchestrator(request)
+    try:
+        updated = orch.instruct_task(
+            task_id,
+            payload.instruction,
+            new_goal=payload.new_goal,
+            actor="user_ui",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Task non trovato.")
+    return {"task": updated}
 
 
 @router.post("/tasks/{task_id}/cancel")

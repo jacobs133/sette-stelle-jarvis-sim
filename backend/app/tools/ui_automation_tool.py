@@ -18,6 +18,8 @@ _ALLOWED_UIA_ACTIONS = frozenset(
         "restore_window",
         "minimize_window",
         "maximize_window",
+        "snap_window",
+        "move_to_monitor",
         "list_ui_elements",
         "click_element",
         "get_bounds",
@@ -26,6 +28,8 @@ _ALLOWED_UIA_ACTIONS = frozenset(
         "perception_snapshot",
     }
 )
+
+_SNAP_POSITIONS = frozenset({"left", "right", "top", "bottom", "maximize", "restore"})
 
 
 class WindowsUiAutomationTool(ToolAdapter):
@@ -53,6 +57,8 @@ class WindowsUiAutomationTool(ToolAdapter):
                     "element_name": {"type": "string"},
                     "control_type": {"type": "string"},
                     "value": {"type": "string"},
+                    "position": {"type": "string", "enum": sorted(_SNAP_POSITIONS)},
+                    "monitor_index": {"type": "integer"},
                     "max_elements": {"type": "integer"},
                 },
             },
@@ -79,8 +85,16 @@ class WindowsUiAutomationTool(ToolAdapter):
         action = str(args.get("action") or "").strip().lower()
         if action not in _ALLOWED_UIA_ACTIONS:
             raise ToolExecutionError(f"Azione UI non valida: {action}.", code="invalid_action")
-        if action in {"focus_window", "restore_window", "minimize_window", "maximize_window"} and not str(args.get("title") or "").strip():
+        if action in {"focus_window", "restore_window", "minimize_window", "maximize_window", "snap_window", "move_to_monitor"} and not str(args.get("title") or "").strip():
             raise ToolExecutionError(f"Parametro 'title' obbligatorio per {action}.", code="missing_arg")
+        if action == "snap_window":
+            pos = str(args.get("position") or "").strip().lower()
+            if pos not in _SNAP_POSITIONS:
+                raise ToolExecutionError(f"Posizione snap non valida: '{pos}'. Valori ammessi: {sorted(_SNAP_POSITIONS)}.", code="invalid_position")
+        if action == "move_to_monitor":
+            mon_idx = args.get("monitor_index")
+            if mon_idx is None or int(mon_idx) < 0:
+                raise ToolExecutionError("Parametro 'monitor_index' >= 0 obbligatorio per move_to_monitor.", code="invalid_monitor")
         if action in {"click_element", "get_bounds", "focus_element", "set_value"} and not str(args.get("element_name") or "").strip():
             raise ToolExecutionError(f"Parametro 'element_name' obbligatorio per {action}.", code="missing_arg")
         if action == "set_value":
@@ -243,7 +257,7 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
             return json.loads((res.stdout or "{}").strip() or "{}")
 
         def _run() -> dict[str, Any]:
-            if action in {"list_ui_elements", "click_element"}:
+            if action in {"list_ui_elements", "click_element", "get_bounds", "focus_element", "set_value"}:
                 return _run_uia_ps()
 
             import ctypes
@@ -280,10 +294,105 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
                 raise ToolExecutionError(f"Nessuna finestra visibile trovata per '{title_filter}'.", code="window_not_found")
             hwnd = match["hwnd"]
             SW_RESTORE, SW_MINIMIZE, SW_MAXIMIZE = 9, 6, 3
+            SWP_NOZORDER = 0x0004
+            SWP_SHOWWINDOW = 0x0040
+
             if action == "minimize_window":
                 user32.ShowWindow(hwnd, SW_MINIMIZE)
             elif action == "maximize_window":
                 user32.ShowWindow(hwnd, SW_MAXIMIZE)
+            elif action == "snap_window":
+                pos = str(args.get("position") or "").strip().lower()
+                if pos == "maximize":
+                    user32.ShowWindow(hwnd, SW_MAXIMIZE)
+                    return {"action": action, "position": pos, "window": match}
+                if pos == "restore":
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                    user32.SetForegroundWindow(hwnd)
+                    return {"action": action, "position": pos, "window": match}
+                # Area di lavoro del monitor corrente (supporta coordinate negative).
+                work_x, work_y = 0, 0
+                work_w = int(user32.GetSystemMetrics(0))
+                work_h = int(user32.GetSystemMetrics(1))
+                latest_snap = getattr(self._perception, "latest", None)
+                monitors = getattr(latest_snap, "monitors", None) or []
+                if monitors:
+                    wa = monitors[0].get("work_area") or monitors[0]
+                    work_x = int(wa.get("left", work_x))
+                    work_y = int(wa.get("top", work_y))
+                    work_w = int(wa.get("width", work_w))
+                    work_h = int(wa.get("height", work_h))
+                x, y, w, h = work_x, work_y, work_w, work_h
+                if pos == "left":
+                    w = work_w // 2
+                elif pos == "right":
+                    w = work_w // 2
+                    x = work_x + w
+                elif pos == "top":
+                    h = work_h // 2
+                elif pos == "bottom":
+                    h = work_h // 2
+                    y = work_y + h
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW)
+                user32.SetForegroundWindow(hwnd)
+                return {"action": action, "position": pos, "bounds": {"left": x, "top": y, "width": w, "height": h}, "window": match}
+            elif action == "move_to_monitor":
+                mon_idx = int(args["monitor_index"])
+                monitors_list: list[dict[str, Any]] = []
+                # Enumera i monitor reali via EnumDisplayMonitors (supporta coordinate negative).
+                class _MONITORINFO(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD),
+                    ]
+
+                @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)  # type: ignore[attr-defined]
+                def _mon_enum(hmon: int, _hdc: int, _lprc: Any, _data: int) -> bool:
+                    mi = _MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                    if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        wa = mi.rcWork
+                        monitors_list.append(
+                            {
+                                "left": int(wa.left),
+                                "top": int(wa.top),
+                                "width": max(1, int(wa.right - wa.left)),
+                                "height": max(1, int(wa.bottom - wa.top)),
+                            }
+                        )
+                    return True
+
+                user32.EnumDisplayMonitors(0, 0, _mon_enum, 0)
+                if mon_idx >= len(monitors_list):
+                    raise ToolExecutionError(
+                        f"Monitor {mon_idx} non trovato (monitor rilevati: {len(monitors_list)}).",
+                        code="monitor_not_found",
+                    )
+                target_mon = monitors_list[mon_idx]
+                win_rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(win_rect))
+                cur_w = max(200, min(target_mon["width"], int(win_rect.right - win_rect.left)))
+                cur_h = max(150, min(target_mon["height"], int(win_rect.bottom - win_rect.top)))
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetWindowPos(
+                    hwnd,
+                    0,
+                    target_mon["left"],
+                    target_mon["top"],
+                    cur_w,
+                    cur_h,
+                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                )
+                user32.SetForegroundWindow(hwnd)
+                return {
+                    "action": action,
+                    "monitor_index": mon_idx,
+                    "bounds": {"left": target_mon["left"], "top": target_mon["top"], "width": cur_w, "height": cur_h},
+                    "window": match,
+                }
             elif action == "restore_window":
                 user32.ShowWindow(hwnd, SW_RESTORE)
                 user32.SetForegroundWindow(hwnd)

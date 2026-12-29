@@ -653,10 +653,12 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
 
   // Loop continuo leggero in memoria per la Wake Word locale «Jarvis» (CPU backend).
   useEffect(() => {
+    const wakeWordActive =
+      wakeWordStatus?.session?.wake_word_enabled ?? settings.voiceMode === "wake_word";
     const shouldListen =
       settings.adapter === "http" &&
       !settings.offline &&
-      settings.voiceMode === "wake_word" &&
+      wakeWordActive &&
       voiceHealth?.enabled !== false &&
       wakeWordStatus?.available === true &&
       voiceState === "idle" &&
@@ -803,6 +805,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     voiceHealth?.enabled,
     voiceState,
     wakeWordStatus?.available,
+    wakeWordStatus?.session?.wake_word_enabled,
   ]);
 
   /**

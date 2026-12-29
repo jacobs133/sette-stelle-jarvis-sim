@@ -16,6 +16,8 @@ import importlib.util
 import os
 import shutil
 import sys
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -68,10 +70,28 @@ class IsolatedBrowserAdapter:
         self._current_url: str | None = None
         self._open = False
         self._downloads: list[dict[str, Any]] = []
+        self._history: deque[dict[str, str]] = deque(maxlen=40)
         self._lock = asyncio.Lock()
 
         if self._kill_switch is not None:
             self._kill_switch.register_hook("isolated_browser", self._on_kill_switch)
+
+    def _record_history(self, url: str, title: str = "") -> None:
+        clean_url = (url or "").strip()
+        if not clean_url or clean_url == "about:blank":
+            return
+        self._history.append(
+            {
+                "url": clean_url[:500],
+                "title": (title or "").strip()[:200],
+                "visited_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    def history(self, limit: int = 20) -> list[dict[str, str]]:
+        """Restituisce la cronologia di navigazione recente della sessione browser isolata."""
+        safe_limit = max(1, min(40, int(limit)))
+        return list(reversed(list(self._history)[-safe_limit:]))
 
     def _on_kill_switch(self, _reason: str) -> None:
         self._open = False
@@ -186,6 +206,7 @@ class IsolatedBrowserAdapter:
             self._current_url = str(self._page.url)
             title = str(await self._page.title())
             text = str(await self._page.inner_text("body"))[:12000]
+            self._record_history(self._current_url, title)
             verified = bool(self._current_url.startswith(("https://", "http://")) and (title or text.strip()))
             return {
                 "ok": verified,
@@ -433,6 +454,153 @@ class IsolatedBrowserAdapter:
                 await self._page.fill(selector, value or "", timeout=10000)
                 return {"ok": True, "action": "fill", "selector": selector, "url": self._current_url, "tainted": True, "taint_sources": ["web"]}
             return {"ok": False, "status": "failed", "error": f"Azione browser non supportata: {action}"}
+
+    async def page_state(self) -> dict[str, Any]:
+        """Restituisce lo stato attuale della pagina attiva (URL, titolo, scroll, focus, readiness)."""
+        if not self._open or self._page is None:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": "Sessione browser non aperta.",
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+        async with self._lock:
+            payload = await self._page.evaluate(
+                """() => {
+                    const active = document.activeElement;
+                    return {
+                        url: location.href || '',
+                        title: document.title || '',
+                        ready_state: document.readyState || '',
+                        scroll_x: Math.round(window.scrollX || 0),
+                        scroll_y: Math.round(window.scrollY || 0),
+                        scroll_height: Math.round((document.documentElement && document.documentElement.scrollHeight) || 0),
+                        viewport_height: Math.round(window.innerHeight || 0),
+                        focused_tag: active ? (active.tagName || '').toLowerCase() : '',
+                        focused_role: active ? (active.getAttribute('role') || '') : '',
+                    };
+                }"""
+            )
+            data = payload if isinstance(payload, dict) else {}
+            self._current_url = str(data.get("url") or self._current_url or "")
+            return {
+                "ok": True,
+                **data,
+                "history_count": len(self._history),
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+
+    async def accessibility_tree(self, *, max_nodes: int = 80) -> dict[str, Any]:
+        """Acquisisce uno snapshot ARIA/accessibilità leggero della pagina attiva (tainted=web)."""
+        if not self._open or self._page is None:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": "Sessione browser non aperta.",
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+        safe_max = max(10, min(200, int(max_nodes)))
+        async with self._lock:
+            nodes: list[dict[str, Any]] = []
+            source = "dom_aria_fallback"
+            # Usa API Playwright accessibility se disponibile; altrimenti fallback DOM ARIA.
+            a11y = getattr(self._page, "accessibility", None)
+            if a11y is not None and hasattr(a11y, "snapshot"):
+                try:
+                    snap = await a11y.snapshot(interesting_only=True)
+                    if isinstance(snap, dict):
+                        source = "playwright_accessibility"
+
+                        def _walk(node: dict[str, Any], depth: int = 0) -> None:
+                            if len(nodes) >= safe_max:
+                                return
+                            role = str(node.get("role") or "")
+                            name = str(node.get("name") or "")[:160]
+                            if role or name:
+                                nodes.append(
+                                    {
+                                        "role": role,
+                                        "name": name,
+                                        "depth": depth,
+                                        "disabled": bool(node.get("disabled", False)),
+                                        "focused": bool(node.get("focused", False)),
+                                    }
+                                )
+                            for child in node.get("children") or []:
+                                if isinstance(child, dict):
+                                    _walk(child, depth + 1)
+
+                        _walk(snap)
+                except Exception:
+                    nodes = []
+            if not nodes:
+                raw = await self._page.evaluate(
+                    """(maxNodes) => {
+                        const sel = 'a, button, input, select, textarea, [role], h1, h2, h3, label';
+                        return Array.from(document.querySelectorAll(sel)).slice(0, maxNodes).map((el, i) => ({
+                            node_id: 'dom:' + (i + 1),
+                            tag: (el.tagName || '').toLowerCase(),
+                            role: el.getAttribute('role') || (el.tagName || '').toLowerCase(),
+                            name: ((el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || '') + '').trim().slice(0, 140),
+                            disabled: !!el.disabled,
+                            sensitive: (el.getAttribute('type') || '').toLowerCase() === 'password',
+                        }));
+                    }""",
+                    safe_max,
+                )
+                nodes = raw if isinstance(raw, list) else []
+            return {
+                "ok": True,
+                "url": self._current_url,
+                "source": source,
+                "node_count": len(nodes),
+                "nodes": nodes,
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+
+    async def scroll(self, *, direction: str = "down", amount: int = 600) -> dict[str, Any]:
+        """Scorre la pagina attiva in modo sicuro e restituisce la nuova posizione di scroll."""
+        if not self._open or self._page is None:
+            return {"ok": False, "status": "unavailable", "error": "Sessione browser non aperta."}
+        dir_low = (direction or "down").strip().lower()
+        safe_amount = max(50, min(4000, int(amount)))
+        dx = 0
+        dy = 0
+        if dir_low == "down":
+            dy = safe_amount
+        elif dir_low == "up":
+            dy = -safe_amount
+        elif dir_low == "right":
+            dx = safe_amount
+        elif dir_low == "left":
+            dx = -safe_amount
+        elif dir_low == "top":
+            dy = -999999
+        elif dir_low == "bottom":
+            dy = 999999
+        else:
+            return {"ok": False, "status": "failed", "error": f"Direzione scroll non valida: {direction}"}
+        async with self._lock:
+            pos = await self._page.evaluate(
+                """([dx, dy]) => {
+                    window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+                    return { scroll_x: Math.round(window.scrollX || 0), scroll_y: Math.round(window.scrollY || 0) };
+                }""",
+                [dx, dy],
+            )
+            return {
+                "ok": True,
+                "direction": dir_low,
+                "amount": safe_amount,
+                "position": pos if isinstance(pos, dict) else {},
+                "url": self._current_url,
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
 
     async def screenshot(self) -> dict[str, Any]:
         if not self._open or self._page is None:

@@ -197,6 +197,146 @@ class ReasoningContext:
 
 
 @dataclass(slots=True)
+class ConfidenceVector:
+    """Vettore di confidenza a 6 assi (mai sostitutivo dei controlli PermissionManager)."""
+
+    intent: float = 0.75
+    action: float = 0.75
+    target: float = 0.75
+    execution: float = 0.75
+    safety: float = 1.0
+    completion: float = 0.5
+
+    def __post_init__(self) -> None:
+        self.intent = max(0.0, min(1.0, float(self.intent)))
+        self.action = max(0.0, min(1.0, float(self.action)))
+        self.target = max(0.0, min(1.0, float(self.target)))
+        self.execution = max(0.0, min(1.0, float(self.execution)))
+        self.safety = max(0.0, min(1.0, float(self.safety)))
+        self.completion = max(0.0, min(1.0, float(self.completion)))
+
+    @property
+    def overall(self) -> float:
+        return round(
+            min(
+                1.0,
+                max(
+                    0.0,
+                    0.18 * self.intent
+                    + 0.16 * self.action
+                    + 0.22 * self.target
+                    + 0.16 * self.execution
+                    + 0.14 * self.safety
+                    + 0.14 * self.completion,
+                ),
+            ),
+            3,
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "intent": round(self.intent, 3),
+            "action": round(self.action, 3),
+            "target": round(self.target, 3),
+            "execution": round(self.execution, 3),
+            "safety": round(self.safety, 3),
+            "completion": round(self.completion, 3),
+            "overall": self.overall,
+        }
+
+
+def evaluate_confidence_escalation(
+    vec: ConfidenceVector,
+    *,
+    is_high_risk: bool = False,
+    ambiguous_target: bool = False,
+    stale_context: bool = False,
+) -> dict[str, Any]:
+    """Politica deterministica di escalation basata su confidenza multi-asse.
+
+    Restituisce ``decision`` tra: ``proceed``, ``fresh_perception``, ``replan``, ``clarify``.
+    La confidenza NON può mai bypassare PermissionManager o le conferme GUI HIGH.
+    """
+    if stale_context:
+        return {
+            "decision": "fresh_perception",
+            "reason": "Contesto UI obsoleto: acquisire un nuovo snapshot prima di procedere.",
+            "confidence": vec.to_dict(),
+            "permission_override_allowed": False,
+        }
+    if ambiguous_target or vec.intent < 0.45:
+        return {
+            "decision": "clarify",
+            "reason": "Intento o bersaglio ambiguo: richiedere un breve chiarimento all'utente.",
+            "confidence": vec.to_dict(),
+            "permission_override_allowed": False,
+        }
+    if vec.target < 0.55:
+        return {
+            "decision": "fresh_perception",
+            "reason": "Confidenza bassa sul bersaglio UI: ripetere la percezione con UIA/OCR/vision.",
+            "confidence": vec.to_dict(),
+            "permission_override_allowed": False,
+        }
+    if vec.action < 0.55 or (is_high_risk and vec.safety < 0.85):
+        return {
+            "decision": "replan",
+            "reason": "Piano incerto o margine di sicurezza insufficiente: riformulare una strategia alternativa più sicura.",
+            "confidence": vec.to_dict(),
+            "permission_override_allowed": False,
+        }
+    return {
+        "decision": "proceed",
+        "reason": "Confidenza sufficiente per procedere (subject to PermissionManager).",
+        "confidence": vec.to_dict(),
+        "permission_override_allowed": False,
+    }
+
+
+def choose_reasoning_tier(
+    text: str,
+    *,
+    complexity_hint: str | None = None,
+    has_failure: bool = False,
+    multi_step: bool = False,
+) -> str:
+    """Seleziona livello di ragionamento a due stadi ('fast' vs 'main') per il Model Router.
+
+    - ``fast``: comandi singoli, chiari, deterministici o read-only a bassa complessità.
+    - ``main``: pianificazione multi-step, recovery da errori, ambiguità o task complessi.
+    """
+    hint = (complexity_hint or "").strip().lower()
+    if hint in {"fast", "main"}:
+        return hint
+    if has_failure or multi_step:
+        return "main"
+    cleaned = (text or "").strip()
+    if len(cleaned) > 180:
+        return "main"
+    low = cleaned.lower()
+    complex_cues = (
+        " poi ",
+        " dopo ",
+        " infine ",
+        " e poi ",
+        "organizza",
+        "analizza",
+        "confronta",
+        "pianifica",
+        "workflow",
+        "multi",
+        "automatizza",
+        "debug",
+        "risolvi",
+        "perché",
+        "perche",
+    )
+    if any(cue in low for cue in complex_cues):
+        return "main"
+    return "fast"
+
+
+@dataclass(slots=True)
 class ExecutionOutcome:
     """Esito verificabile di un singolo passaggio operativo con separazione tra intenzione, esecuzione e verifica."""
 
@@ -212,6 +352,8 @@ class ExecutionOutcome:
     stage: str = "action_executed"  # "intent_recognized" | "plan_generated" | "tool_invoked" | "action_executed" | "result_observed" | "task_verified"
     verified: bool = False
     evidence: str = ""
+    confidence: ConfidenceVector | None = None
+    failure_category: str = ""
 
     def to_compact_dict(self) -> dict[str, Any]:
         return {
@@ -225,6 +367,8 @@ class ExecutionOutcome:
             "error": self.error[:240],
             "attempt": self.attempt,
             "adapted_from": self.adapted_from,
+            "failure_category": self.failure_category or None,
+            "confidence": self.confidence.to_dict() if self.confidence else None,
         }
 
 

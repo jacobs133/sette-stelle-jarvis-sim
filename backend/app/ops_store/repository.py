@@ -1090,6 +1090,8 @@ class OperationsStore:
             "reasoning_note": redact_secrets(str(step["reasoning_note"]))[:500] if step.get("reasoning_note") else None,
             "verification_status": str(step["verification_status"])[:40] if step.get("verification_status") else None,
             "correction_cycle": int(step.get("correction_cycle") or 0),
+            "stage": str(step["stage"])[:60] if step.get("stage") else None,
+            "evidence": redact_secrets(str(step["evidence"]))[:1200] if step.get("evidence") else None,
             "started_at": step.get("started_at"),
             "finished_at": step.get("finished_at"),
         }
@@ -1101,8 +1103,8 @@ class OperationsStore:
                      output_summary, depends_on_json, attempts, max_retries,
                      tainted, idempotent, tool_name, args_json, approval_id,
                      error, model_used, reasoning_note, verification_status,
-                     correction_cycle, started_at, finished_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     correction_cycle, stage, evidence, started_at, finished_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"],
@@ -1126,6 +1128,8 @@ class OperationsStore:
                     row["reasoning_note"],
                     row["verification_status"],
                     row["correction_cycle"],
+                    row["stage"],
+                    row["evidence"],
                     row["started_at"],
                     row["finished_at"],
                 ),
@@ -1166,6 +1170,8 @@ class OperationsStore:
             "reasoning_note": row["reasoning_note"] if "reasoning_note" in keys else None,
             "verification_status": row["verification_status"] if "verification_status" in keys else None,
             "correction_cycle": int(row["correction_cycle"] or 0) if "correction_cycle" in keys else 0,
+            "stage": row["stage"] if "stage" in keys else None,
+            "evidence": row["evidence"] if "evidence" in keys else None,
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],
         }
@@ -1182,6 +1188,8 @@ class OperationsStore:
             "reasoning_note",
             "verification_status",
             "correction_cycle",
+            "stage",
+            "evidence",
             "started_at",
             "finished_at",
         }
@@ -1193,9 +1201,12 @@ class OperationsStore:
             if key == "tainted":
                 sets.append("tainted = ?")
                 params.append(1 if value else 0)
-            elif key in {"output_summary", "error", "reasoning_note"} and isinstance(value, str):
+            elif key in {"output_summary", "error", "reasoning_note", "evidence"} and isinstance(value, str):
                 sets.append(f"{key} = ?")
                 params.append(redact_secrets(value)[:2000])
+            elif key == "stage" and isinstance(value, str):
+                sets.append("stage = ?")
+                params.append(value.strip()[:60])
             else:
                 sets.append(f"{key} = ?")
                 params.append(value)

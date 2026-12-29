@@ -29,6 +29,34 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def classify_failure(
+    *,
+    status: str = "",
+    error: str = "",
+    error_code: str = "",
+) -> str:
+    """Classifica strutturalmente un fallimento operativo per guidare recovery o stop sicuro."""
+    st = (status or "").strip().lower()
+    code = (error_code or "").strip().lower()
+    msg = (error or "").strip().lower()
+
+    if st == "kill_switch_active" or code == "kill_switch_active" or "kill switch" in msg:
+        return "kill_switch"
+    if st == "stale_context" or code in {"stale_context", "repeated_stale_click"} or "obsolet" in msg:
+        return "stale_context"
+    if st == "denied" or code in {"permission_denied", "path_denied", "unsafe_url_scheme", "unsafe_url_host"} or "non autorizzat" in msg:
+        return "permission_denied"
+    if st in {"unavailable", "windows_only", "internet_disabled"} or code in {"windows_only", "powershell_missing", "unavailable"}:
+        return "unavailable"
+    if code in {"window_not_found", "app_not_found", "monitor_not_found", "target_not_found"} or "non trovato" in msg or "non trovata" in msg:
+        return "target_not_found"
+    if "timeout" in code or "timeout" in msg:
+        return "timeout"
+    if code == "verification_failed" or "verifica fallita" in msg:
+        return "verification_failed"
+    return "execution_error"
+
+
 class TaskOrchestrator:
     """Coordina i 7 specialisti locali con persistenza, collaborazione strutturata e sicurezza backend."""
 
@@ -347,6 +375,58 @@ class TaskOrchestrator:
         self._emit("agents.task_updated", {"task_id": task_id, "status": "paused"})
         return updated
 
+    def instruct_task(
+        self,
+        task_id: str,
+        instruction: str,
+        *,
+        new_goal: str | None = None,
+        actor: str = "user_ui",
+    ) -> dict[str, Any] | None:
+        """Inietta una nuova istruzione o aggiorna l'obiettivo di un task attivo/in pausa."""
+        task = self._ops.get_task(task_id)
+        if task is None:
+            return None
+        clean_instruction = instruction.strip()[:2000]
+        if not clean_instruction:
+            raise ValueError("Istruzione vuota.")
+        checkpoint = dict(task.get("checkpoint") or {}) if isinstance(task.get("checkpoint"), dict) else {}
+        instructions = list(checkpoint.get("live_instructions") or [])
+        instructions.append({"text": clean_instruction, "at": _utc_now_iso(), "actor": actor})
+        checkpoint["live_instructions"] = instructions[-12:]
+        checkpoint["latest_instruction"] = clean_instruction
+
+        update_kwargs: dict[str, Any] = {"checkpoint": checkpoint}
+        if new_goal and new_goal.strip():
+            update_kwargs["goal"] = new_goal.strip()[:4000]
+        updated = self._ops.update_task(task_id, **update_kwargs)
+        self._record_agent_message(
+            task_id=task_id,
+            step_id=None,
+            from_agent=actor,
+            to_agent="orchestrator",
+            message_type="user_instruction",
+            summary=clean_instruction[:240],
+            payload={"new_goal": new_goal.strip()[:500] if new_goal and new_goal.strip() else None},
+        )
+        self._audit.record(
+            event_type="agent.task_instructed",
+            outcome="updated",
+            actor=actor,
+            task_id=task_id,
+            target_summary=task["title"],
+            metadata={"goal_updated": bool(new_goal and new_goal.strip())},
+        )
+        self._emit(
+            "agents.task_updated",
+            {
+                "task_id": task_id,
+                "status": updated["status"] if updated else task["status"],
+                "latest_instruction": clean_instruction[:200],
+            },
+        )
+        return updated
+
     def cancel_task(self, task_id: str) -> dict[str, Any] | None:
         task = self._ops.get_task(task_id)
         if task is None:
@@ -357,7 +437,12 @@ class TaskOrchestrator:
             h.cancel()
         for st in self._ops.list_task_steps(task_id):
             if st["status"] in {"pending", "running", "waiting_approval", "paused"}:
-                self._ops.update_task_step(st["id"], status="cancelled", finished_at=_utc_now_iso())
+                self._ops.update_task_step(
+                    st["id"],
+                    status="cancelled",
+                    stage="cancelled",
+                    finished_at=_utc_now_iso(),
+                )
         updated = self._ops.update_task(task_id, status="cancelled", finished_at=_utc_now_iso())
         self._audit.record(
             event_type="agent.task_cancelled",
@@ -429,6 +514,7 @@ class TaskOrchestrator:
             self._ops.update_task_step(
                 step["id"],
                 status="running",
+                stage="tool_invoked" if tool_name else "verifying",
                 attempts=attempts,
                 model_used=model_used,
                 started_at=_utc_now_iso(),
@@ -453,7 +539,9 @@ class TaskOrchestrator:
                 self._ops.update_task_step(
                     step["id"],
                     status="completed" if verdict["ok"] else "failed",
+                    stage="task_verified" if verdict["ok"] else "verification_failed",
                     output_summary=verdict["summary"],
+                    evidence=verdict["summary"],
                     verification_status=verdict["status"],
                     error=None if verdict["ok"] else verdict["summary"],
                     finished_at=_utc_now_iso(),
@@ -532,7 +620,9 @@ class TaskOrchestrator:
                 self._ops.update_task_step(
                     step["id"],
                     status="completed",
+                    stage="result_observed",
                     output_summary=result.summary,
+                    evidence=result.summary,
                     tainted=result.tainted,
                     verification_status="evidence_recorded",
                     finished_at=_utc_now_iso(),
@@ -557,6 +647,7 @@ class TaskOrchestrator:
                 self._ops.update_task_step(
                     step["id"],
                     status="waiting_approval",
+                    stage="awaiting_approval",
                     approval_id=result.approval_id,
                     output_summary=result.summary,
                 )
@@ -567,19 +658,32 @@ class TaskOrchestrator:
                 return {"outcome": "waiting_approval", "approval_id": result.approval_id, "tainted": result.tainted}
 
             # Retry controllato SOLO per step idempotenti.
+            failure_category = classify_failure(
+                status=result.status,
+                error=result.error or result.summary,
+                error_code=str(getattr(result, "error_code", "") or ""),
+            )
             max_retries = int(step.get("max_retries") or 0)
             if (
                 step.get("idempotent")
                 and attempts <= max_retries
-                and result.status not in {"denied", "unavailable", "kill_switch_active"}
+                and failure_category not in {"permission_denied", "unavailable", "kill_switch"}
             ):
-                self._ops.update_task_step(step["id"], status="pending", error=result.error or result.summary)
-                return {"outcome": "retry", "tainted": result.tainted}
+                self._ops.update_task_step(
+                    step["id"],
+                    status="pending",
+                    stage="retry_scheduled",
+                    evidence=f"failure_category={failure_category}",
+                    error=result.error or result.summary,
+                )
+                return {"outcome": "retry", "failure_category": failure_category, "tainted": result.tainted}
 
             err_msg = result.error or result.summary
             self._ops.update_task_step(
                 step["id"],
                 status="failed",
+                stage="failed",
+                evidence=f"failure_category={failure_category}: {err_msg[:300]}",
                 error=err_msg,
                 verification_status="failed",
                 finished_at=_utc_now_iso(),
@@ -591,10 +695,11 @@ class TaskOrchestrator:
                 to_agent="orchestrator",
                 message_type="error_report",
                 summary=err_msg,
+                payload={"failure_category": failure_category},
                 tainted=result.tainted,
             )
-            self._emit("agents.step_updated", {"task_id": task_id, "step_id": step["id"], "status": "failed", "error": err_msg})
-            return {"outcome": "failed", "error": err_msg, "tainted": result.tainted}
+            self._emit("agents.step_updated", {"task_id": task_id, "step_id": step["id"], "status": "failed", "error": err_msg, "failure_category": failure_category})
+            return {"outcome": "failed", "failure_category": failure_category, "error": err_msg, "tainted": result.tainted}
 
     async def execute_task(self, task_id: str, *, approval_id: str | None = None) -> dict[str, Any]:
         """Esegue gli step pendenti del task rispettando DAG, parallelizzazione sicura, taint, allowlist e Kill Switch."""
@@ -639,7 +744,7 @@ class TaskOrchestrator:
                     and all(by_id.get(dep, {}).get("status") == "completed" for dep in (s.get("depends_on") or []))
                 ]
                 if not ready:
-                    if any(s["status"] == "failed" for s in steps):
+                    if any(s["status"] == "failed" or s.get("verification_status") == "failed" for s in steps):
                         self._ops.update_task(task_id, status="failed", finished_at=_utc_now_iso())
                         self._emit("tasks.failed", {"task_id": task_id, "title": task["title"]})
                     elif any(s["status"] == "waiting_approval" for s in steps):

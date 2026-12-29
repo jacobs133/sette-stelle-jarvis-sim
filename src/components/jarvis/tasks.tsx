@@ -8,6 +8,7 @@ import {
   createPersistentTask,
   fetchPersistentTasks,
   fetchTaskDetail,
+  instructPersistentTask,
   pausePersistentTask,
   resumePersistentTask,
   runPersistentTask,
@@ -51,6 +52,7 @@ export function TasksPage() {
   const [newGoal, setNewGoal] = useState("");
   const [newPriority, setNewPriority] = useState<"low" | "medium" | "high">("medium");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [liveInstruction, setLiveInstruction] = useState("");
 
   const backendReady = settings.adapter === "http" && !settings.offline && backendStatus.connected;
 
@@ -137,10 +139,28 @@ export function TasksPage() {
     }
   }
 
+  async function handleInstruct(taskId: string) {
+    const clean = liveInstruction.trim();
+    if (!clean) return;
+    setBusyId(`instruct:${taskId}`);
+    try {
+      await instructPersistentTask(settings.endpoint, taskId, { instruction: clean });
+      setLiveInstruction("");
+      toast.success("Istruzione inviata al task.");
+      const res = await fetchTaskDetail(settings.endpoint, taskId);
+      setDetail({ ...res.task, steps: res.steps });
+      setDetailMessages(res.messages ?? []);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Invio istruzione non riuscito.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
     <div className="page">
       <PageHeading
-        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.5.0"
+        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.5.1"
         title="Attività"
         description="Task reali salvati in operations.db con avanzamento percentuale, modelli utilizzati, verifiche e collaborazione tra specialisti."
       />
@@ -299,7 +319,11 @@ export function TasksPage() {
                 {s.depends_on && s.depends_on.length > 0 && (
                   <p className="muted mt-1">Dipendenze: {s.depends_on.length} step</p>
                 )}
+                {s.stage && <p className="muted mt-1">Fase: {s.stage}</p>}
                 {s.output_summary && <p className="muted mt-1">{s.output_summary}</p>}
+                {s.evidence && s.evidence !== s.output_summary && (
+                  <p className="muted mt-1">Evidenza: {s.evidence}</p>
+                )}
                 {s.error && <p className="connection-result mt-1">{s.error}</p>}
                 {s.approval_id && (
                   <p className="mt-1 text-amber-400">
@@ -310,6 +334,32 @@ export function TasksPage() {
               </div>
             ))}
           </div>
+          {detail &&
+            ["pending", "running", "paused", "waiting_approval", "needs_review"].includes(
+              detail.status,
+            ) && (
+              <div className="mt-3 space-y-2 rounded-md border border-border/60 bg-background/30 p-3 text-xs">
+                <label className="block font-medium">
+                  Invia istruzione al task in corso
+                  <div className="mt-1.5 flex gap-2">
+                    <input
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
+                      value={liveInstruction}
+                      onChange={(e) => setLiveInstruction(e.target.value)}
+                      placeholder="Es. Dai priorità ai file più recenti..."
+                    />
+                    <button
+                      type="button"
+                      className="button outlined"
+                      disabled={!liveInstruction.trim() || busyId === `instruct:${detail.id}`}
+                      onClick={() => void handleInstruct(detail.id)}
+                    >
+                      Invia
+                    </button>
+                  </div>
+                </label>
+              </div>
+            )}
           {detailMessages.length > 0 && (
             <>
               <h3>Scambi tra agenti</h3>

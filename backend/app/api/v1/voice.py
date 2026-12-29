@@ -106,9 +106,7 @@ async def update_voice_config(
         state = tm.configure(
             mode=res.mode if payload.mode in {"push_to_talk", "wake_word", "continuous"} else None,
             voice_enabled=bool(res.enabled),
-            wake_word_enabled=(res.mode == "wake_word")
-            if (payload.mode is not None or (payload.enabled is True and res.mode == "wake_word"))
-            else None,
+            wake_word_enabled=True if payload.mode == "wake_word" else None,
         )
         bus = getattr(request.app.state, "event_bus", None)
         if bus is not None:
@@ -288,6 +286,10 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
         settings_patch["wake_word_noise_floor"] = max(0.001, min(0.25, float(noise_floor_rms)))
     if follow_up_window_s is not None:
         settings_patch["follow_up_window_s"] = max(5.0, min(120.0, float(follow_up_window_s)))
+    if wake_word_enabled is not None:
+        settings_patch["wake_word"] = bool(wake_word_enabled)
+    elif mode == "wake_word":
+        settings_patch["wake_word"] = True
     if settings_patch:
         store = getattr(request.app.state, "app_settings_store", None)
         if store is not None and hasattr(store, "save"):
@@ -307,8 +309,8 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
     resolved_wake_word_enabled: bool | None
     if wake_word_enabled is not None:
         resolved_wake_word_enabled = bool(wake_word_enabled)
-    elif mode in {"push_to_talk", "wake_word", "continuous"}:
-        resolved_wake_word_enabled = mode == "wake_word"
+    elif mode == "wake_word":
+        resolved_wake_word_enabled = True
     else:
         resolved_wake_word_enabled = None
 
@@ -338,3 +340,11 @@ async def advance_voice_turn(request: Request) -> dict[str, object]:
     if tm is None:
         return {"state": "idle", "ptt_always_available": True}
     return tm.handle_event(event)
+
+
+@router.get("/voice/stt/benchmark")
+async def get_stt_benchmark_status() -> dict[str, object]:
+    """Riporta stato reale dei candidati STT italiani locali (nessun benchmark fittizio)."""
+    from app.voice.benchmark import inspect_stt_candidates
+
+    return inspect_stt_candidates()
