@@ -14,8 +14,10 @@ from __future__ import annotations
 import array
 import importlib.util
 import inspect
+import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,10 +27,66 @@ from typing import Any
 _OWW_SAMPLE_RATE = 16000
 _OWW_CHUNK_SAMPLES = 1280
 _MAX_PENDING_SAMPLES = _OWW_SAMPLE_RATE * 2  # massimo 2 secondi in coda in memoria
+_SECONDARY_ROLLING_SAMPLES = int(_OWW_SAMPLE_RATE * 1.8)  # finestra per verifica secondaria
+_DEFAULT_NOISE_FLOOR_RMS = 0.008
+_HIGH_CONFIDENCE_MARGIN = 0.22
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _preprocess_pcm_s16le(
+    pcm_bytes: bytes,
+    noise_floor_rms: float = _DEFAULT_NOISE_FLOOR_RMS,
+) -> tuple[array.array, float, float, float]:
+    """Rimuove DC offset, calcola RMS/peak/SNR e normalizza solo il parlato utile.
+
+    Non amplifica il silenzio o il rumore costante (ventole, fruscio microfono).
+    """
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    samples = array.array("h")
+    if usable <= 0:
+        return samples, 0.0, 0.0, -60.0
+    samples.frombytes(pcm_bytes[:usable])
+    count = len(samples)
+    if count == 0:
+        return samples, 0.0, 0.0, -60.0
+
+    mean = sum(samples) / count
+    centered: list[float] = [s - mean for s in samples]
+    sum_sq = 0.0
+    peak_abs = 0.0
+    for val in centered:
+        sum_sq += val * val
+        aval = -val if val < 0 else val
+        if aval > peak_abs:
+            peak_abs = aval
+
+    rms = math.sqrt(sum_sq / count) / 32768.0
+    peak = peak_abs / 32768.0
+    floor = max(1e-5, float(noise_floor_rms))
+    snr_db = 20.0 * math.log10(max(rms, 1e-6) / floor)
+
+    # Normalizzazione delicata SOLO sopra la soglia di parlato reale.
+    gain = 1.0
+    speech_gate = max(floor * 1.8, 0.015)
+    if speech_gate < rms < 0.14 and peak > 0.0:
+        target_rms = 0.12
+        gain = min(2.2, target_rms / rms, 0.92 / peak)
+
+    out = array.array("h")
+    if abs(mean) < 1.0 and gain <= 1.01:
+        return samples, rms, peak, snr_db
+
+    for val in centered:
+        scaled = int(round(val * gain))
+        if scaled > 32767:
+            scaled = 32767
+        elif scaled < -32768:
+            scaled = -32768
+        out.append(scaled)
+    return out, rms, peak, snr_db
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +99,11 @@ class WakeWordDetection:
     reason: str = ""
     frames_processed: int = 0
     model_labels: tuple[str, ...] = ()
+    audio_rms: float = 0.0
+    snr_db: float = 0.0
+    consecutive_hits: int = 0
+    confirmation_frames: int = 2
+    verified_by: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +115,11 @@ class WakeWordDetection:
             "reason": self.reason,
             "frames_processed": self.frames_processed,
             "model_labels": list(self.model_labels),
+            "audio_rms": round(self.audio_rms, 5),
+            "snr_db": round(self.snr_db, 1),
+            "consecutive_hits": self.consecutive_hits,
+            "confirmation_frames": self.confirmation_frames,
+            "verified_by": self.verified_by,
         }
 
 
@@ -65,11 +133,16 @@ class LocalWakeWordEngine:
         keyword: str = "hey_jarvis",
         threshold: float = 0.35,
         cooldown_seconds: float = 2.0,
+        confirmation_frames: int = 2,
+        noise_floor_rms: float = _DEFAULT_NOISE_FLOOR_RMS,
     ) -> None:
         self._models_dir = models_dir
         self._keyword = keyword.strip().lower() or "hey_jarvis"
         self._threshold = max(0.15, min(0.95, float(threshold)))
         self._cooldown_s = max(0.5, min(10.0, float(cooldown_seconds)))
+        self._confirmation_frames = max(1, min(5, int(confirmation_frames)))
+        self._noise_floor_rms = max(0.001, min(0.25, float(noise_floor_rms)))
+        self._calibration_samples = 0
         self._lock = threading.RLock()
         self._model: Any = None
         self._model_loaded_path: str | None = None
@@ -80,18 +153,49 @@ class LocalWakeWordEngine:
         self._trigger_count = 0
         self._frames_processed = 0
         self._pcm_buf = array.array("h")
+        self._rolling_buf = array.array("h")
         self._last_score = 0.0
         self._peak_score = 0.0
+        self._last_audio_rms = 0.0
+        self._last_snr_db = -60.0
+        self._consecutive_hits = 0
+        self._secondary_verifier: Callable[[bytes, int], bool | str] | None = None
 
     @property
     def threshold(self) -> float:
         with self._lock:
             return self._threshold
 
-    def configure(self, *, threshold: float | None = None, keyword: str | None = None) -> None:
+    @property
+    def confirmation_frames(self) -> int:
+        with self._lock:
+            return self._confirmation_frames
+
+    @property
+    def noise_floor_rms(self) -> float:
+        with self._lock:
+            return self._noise_floor_rms
+
+    def set_secondary_verifier(self, fn: Callable[[bytes, int], bool | str] | None) -> None:
+        """Registra un verificatore locale opzionale (es. STT offline) per punteggi borderline."""
+        with self._lock:
+            self._secondary_verifier = fn
+
+    def configure(
+        self,
+        *,
+        threshold: float | None = None,
+        keyword: str | None = None,
+        confirmation_frames: int | None = None,
+        noise_floor_rms: float | None = None,
+    ) -> None:
         with self._lock:
             if threshold is not None:
                 self._threshold = max(0.15, min(0.95, float(threshold)))
+            if confirmation_frames is not None:
+                self._confirmation_frames = max(1, min(5, int(confirmation_frames)))
+            if noise_floor_rms is not None:
+                self._noise_floor_rms = max(0.001, min(0.25, float(noise_floor_rms)))
             if keyword is not None and keyword.strip():
                 next_kw = keyword.strip().lower()
                 if next_kw != self._keyword:
@@ -101,6 +205,58 @@ class LocalWakeWordEngine:
                     self._model_labels = ()
                     self._model_error = None
                     self._pcm_buf = array.array("h")
+                    self._rolling_buf = array.array("h")
+                    self._consecutive_hits = 0
+
+    def calibrate_noise(self, pcm_bytes: bytes = b"", *, reset: bool = False) -> dict[str, Any]:
+        """Misura e aggiorna il rumore ambientale di fondo per adattare SNR e anti-falsi-positivi."""
+        with self._lock:
+            if reset:
+                self._noise_floor_rms = _DEFAULT_NOISE_FLOOR_RMS
+                self._calibration_samples = 0
+                return {
+                    "ok": True,
+                    "status": "reset",
+                    "noise_floor_rms": round(self._noise_floor_rms, 5),
+                    "sample_rms": 0.0,
+                    "calibration_samples": 0,
+                    "message": "Rumore ambiente ripristinato al valore predefinito.",
+                }
+
+            usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+            if usable < 320:
+                return {
+                    "ok": False,
+                    "status": "insufficient_audio",
+                    "noise_floor_rms": round(self._noise_floor_rms, 5),
+                    "sample_rms": 0.0,
+                    "calibration_samples": self._calibration_samples,
+                    "message": "Campione audio troppo breve per calibrare il rumore ambiente.",
+                }
+
+            _, sample_rms, _, _ = _preprocess_pcm_s16le(pcm_bytes, self._noise_floor_rms)
+            # Evita di bloccare la soglia su un campione completamente digitale a zero.
+            clamped_sample = max(0.001, min(0.25, sample_rms))
+            if self._calibration_samples == 0:
+                self._noise_floor_rms = clamped_sample
+            else:
+                alpha = 0.35
+                self._noise_floor_rms = max(
+                    0.001,
+                    min(0.25, self._noise_floor_rms * (1.0 - alpha) + clamped_sample * alpha),
+                )
+            self._calibration_samples += 1
+
+            return {
+                "ok": True,
+                "status": "calibrated",
+                "noise_floor_rms": round(self._noise_floor_rms, 5),
+                "sample_rms": round(sample_rms, 5),
+                "calibration_samples": self._calibration_samples,
+                "message": (
+                    f"Rumore ambiente calibrato (RMS fondo {self._noise_floor_rms:.4f})."
+                ),
+            }
 
     def reset_error(self) -> None:
         """Azzera eventuali errori in cache e forza il ricaricamento pulito del modello locale."""
@@ -110,13 +266,17 @@ class LocalWakeWordEngine:
             self._model_labels = ()
             self._model_error = None
             self._pcm_buf = array.array("h")
+            self._rolling_buf = array.array("h")
             self._last_score = 0.0
             self._peak_score = 0.0
+            self._consecutive_hits = 0
 
     def reset_stream(self) -> None:
         """Pulisce buffer audio e stato interno openWakeWord tra una sessione e la successiva."""
         with self._lock:
             self._pcm_buf = array.array("h")
+            self._rolling_buf = array.array("h")
+            self._consecutive_hits = 0
             if self._model is not None:
                 reset_fn = getattr(self._model, "reset", None)
                 if callable(reset_fn):
@@ -244,6 +404,13 @@ class LocalWakeWordEngine:
             else:
                 reason = ""
 
+            if is_custom_jarvis:
+                model_target = "jarvis_custom"
+            elif model_path is not None and "hey_jarvis" in model_path.name.lower():
+                model_target = "hey_jarvis"
+            else:
+                model_target = "unknown"
+
             return {
                 "provider": "openwakeword_cpu",
                 "keyword": self._keyword,
@@ -252,6 +419,12 @@ class LocalWakeWordEngine:
                 "sample_rate": _OWW_SAMPLE_RATE,
                 "chunk_samples": _OWW_CHUNK_SAMPLES,
                 "threshold": round(self._threshold, 2),
+                "confirmation_frames": self._confirmation_frames,
+                "noise_floor_rms": round(self._noise_floor_rms, 5),
+                "last_audio_rms": round(self._last_audio_rms, 5),
+                "last_snr_db": round(self._last_snr_db, 1),
+                "calibration_samples": self._calibration_samples,
+                "secondary_verifier_active": self._secondary_verifier is not None,
                 "last_score": round(self._last_score, 4),
                 "peak_score": round(self._peak_score, 4),
                 "frames_processed": self._frames_processed,
@@ -262,17 +435,19 @@ class LocalWakeWordEngine:
                 "models_dir": str(self._models_dir) if self._models_dir else None,
                 "model_loaded": model_loaded,
                 "model_labels": list(self._model_labels),
+                "model_target": model_target,
+                "matches_standalone_jarvis": is_custom_jarvis,
                 "backbone_present": backbone["ready"],
                 "backbone_detail": backbone,
                 "custom_model_active": is_custom_jarvis,
                 "custom_model_hint": (
-                    "Modello personalizzato jarvis.onnx attivo."
+                    "Modello personalizzato jarvis.onnx attivo (riconoscimento diretto «Jarvis»)."
                     if is_custom_jarvis
                     else (
-                        "Nota: il modello predefinito openWakeWord 'hey_jarvis' è addestrato principalmente su "
-                        "pronuncia inglese di 'Hey Jarvis'. Se in italiano il punteggio resta basso, abbassa la "
-                        "soglia (es. 0.22–0.30) oppure copia un modello ONNX personalizzato 'jarvis.onnx' nella "
-                        "cartella wakeword e premi Verifica modello."
+                        "Attenzione: il modello ONNX attivo è 'hey_jarvis' (addestrato su pronuncia inglese "
+                        "di 'Hey Jarvis', non sul solo 'Jarvis' italiano). Per massima affidabilità pronuncia "
+                        "'Hey Jarvis', calibra il rumore ambiente oppure inserisci un modello personalizzato "
+                        "'jarvis.onnx' nella cartella wakeword e premi Verifica modello."
                     )
                 ),
                 "available": available,
@@ -414,13 +589,19 @@ class LocalWakeWordEngine:
             try:
                 import numpy as np  # type: ignore[import-not-found]
 
-                usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
-                incoming = array.array("h")
-                incoming.frombytes(pcm_bytes[:usable])
-                self._pcm_buf.extend(incoming)
+                processed, audio_rms, _peak, snr_db = _preprocess_pcm_s16le(
+                    pcm_bytes,
+                    self._noise_floor_rms,
+                )
+                self._last_audio_rms = audio_rms
+                self._last_snr_db = snr_db
+                self._pcm_buf.extend(processed)
+                self._rolling_buf.extend(processed)
 
                 if len(self._pcm_buf) > _MAX_PENDING_SAMPLES:
                     del self._pcm_buf[: len(self._pcm_buf) - _MAX_PENDING_SAMPLES]
+                if len(self._rolling_buf) > _SECONDARY_ROLLING_SAMPLES:
+                    del self._rolling_buf[: len(self._rolling_buf) - _SECONDARY_ROLLING_SAMPLES]
 
                 if len(self._pcm_buf) < _OWW_CHUNK_SAMPLES:
                     return WakeWordDetection(
@@ -432,10 +613,20 @@ class LocalWakeWordEngine:
                         "",
                         self._frames_processed,
                         self._model_labels,
+                        audio_rms=audio_rms,
+                        snr_db=snr_db,
+                        consecutive_hits=self._consecutive_hits,
+                        confirmation_frames=self._confirmation_frames,
                     )
 
                 best_score = 0.0
                 hit = False
+                verified_by = ""
+                low_snr = (
+                    self._calibration_samples > 0
+                    and audio_rms < self._noise_floor_rms * 1.15
+                )
+
                 while len(self._pcm_buf) >= _OWW_CHUNK_SAMPLES:
                     chunk_arr = self._pcm_buf[:_OWW_CHUNK_SAMPLES]
                     del self._pcm_buf[:_OWW_CHUNK_SAMPLES]
@@ -445,9 +636,40 @@ class LocalWakeWordEngine:
                     chunk_score = max((float(v) for v in scores.values()), default=0.0)
                     if chunk_score > best_score:
                         best_score = chunk_score
-                    if chunk_score >= self._threshold:
+
+                    if chunk_score >= self._threshold + _HIGH_CONFIDENCE_MARGIN:
                         hit = True
+                        verified_by = "onnx_spike"
                         break
+                    if chunk_score >= self._threshold and not low_snr:
+                        self._consecutive_hits += 1
+                        if self._consecutive_hits >= self._confirmation_frames:
+                            hit = True
+                            verified_by = "onnx_multiframe"
+                            break
+                    elif (
+                        self._secondary_verifier is not None
+                        and not low_snr
+                        and chunk_score >= self._threshold * 0.55
+                        and len(self._rolling_buf) >= _OWW_CHUNK_SAMPLES * 4
+                    ):
+                        sec_result = False
+                        try:
+                            sec_result = self._secondary_verifier(
+                                self._rolling_buf.tobytes(),
+                                _OWW_SAMPLE_RATE,
+                            )
+                        except Exception:
+                            sec_result = False
+                        if bool(sec_result) and (
+                            not isinstance(sec_result, str) or "jarvis" in sec_result.lower()
+                        ):
+                            hit = True
+                            verified_by = "secondary_stt"
+                            break
+                        self._consecutive_hits = 0
+                    elif chunk_score < self._threshold * 0.5:
+                        self._consecutive_hits = 0
 
                 self._last_score = best_score
                 if best_score > self._peak_score:
@@ -457,7 +679,9 @@ class LocalWakeWordEngine:
                     self._last_trigger_ts = now
                     self._last_detection_at = _utc_now_iso()
                     self._trigger_count += 1
+                    self._consecutive_hits = 0
                     self._pcm_buf = array.array("h")
+                    self._rolling_buf = array.array("h")
                     reset_fn = getattr(self._model, "reset", None)
                     if callable(reset_fn):
                         try:
@@ -474,6 +698,11 @@ class LocalWakeWordEngine:
                     reason="wake_word_detected" if hit else "",
                     frames_processed=self._frames_processed,
                     model_labels=self._model_labels,
+                    audio_rms=audio_rms,
+                    snr_db=snr_db,
+                    consecutive_hits=self._consecutive_hits,
+                    confirmation_frames=self._confirmation_frames,
+                    verified_by=verified_by,
                 )
             except Exception as exc:
                 self._model_error = f"Errore inferenza openWakeWord: {exc}"
@@ -494,3 +723,5 @@ class LocalWakeWordEngine:
             self._model_loaded_path = None
             self._model_labels = ()
             self._pcm_buf = array.array("h")
+            self._rolling_buf = array.array("h")
+            self._consecutive_hits = 0

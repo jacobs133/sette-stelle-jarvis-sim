@@ -22,6 +22,7 @@ const STATUS_LABELS: Record<string, string> = {
   pending: "In attesa",
   running: "In corso",
   waiting_approval: "Conferma richiesta",
+  needs_review: "Da verificare",
   paused: "In pausa",
   completed: "Completate",
   failed: "Fallite",
@@ -32,7 +33,8 @@ function toneForStatus(status: string): "success" | "danger" | "cyan" | "amber" 
   if (status === "completed") return "success";
   if (status === "failed" || status === "cancelled") return "danger";
   if (status === "running") return "cyan";
-  if (status === "waiting_approval" || status === "paused") return "amber";
+  if (status === "waiting_approval" || status === "paused" || status === "needs_review")
+    return "amber";
   return "default";
 }
 
@@ -138,7 +140,7 @@ export function TasksPage() {
   return (
     <div className="page">
       <PageHeading
-        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.4.5"
+        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.5.0"
         title="Attività"
         description="Task reali salvati in operations.db con avanzamento percentuale, modelli utilizzati, verifiche e collaborazione tra specialisti."
       />
@@ -235,7 +237,9 @@ export function TasksPage() {
                   <Pause size={16} />
                 </button>
               )}
-              {["pending", "running", "waiting_approval", "paused"].includes(t.status) && (
+              {["pending", "running", "waiting_approval", "paused", "needs_review"].includes(
+                t.status,
+              ) && (
                 <button
                   className="icon-button"
                   aria-label={`Annulla ${t.title}`}
@@ -261,6 +265,12 @@ export function TasksPage() {
             {detail?.priority} · Avanzamento: {detail ? computeTaskProgress(detail) : 0}%
           </DialogDescription>
           <p className="muted">{detail?.goal}</p>
+          {detail?.status === "needs_review" && (
+            <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-300">
+              Task interrotto durante un&apos;operazione non idempotente: non viene ripetuto
+              automaticamente. Verifica lo stato reale prima di procedere.
+            </p>
+          )}
           {detail?.error && <p className="connection-result">{detail.error}</p>}
           <h3>Step</h3>
           <div className="space-y-2">

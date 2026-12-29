@@ -157,6 +157,31 @@ async def verify_wakeword_model(request: Request) -> dict[str, object]:
     return {**snap, "session": tm.snapshot() if tm is not None else None}
 
 
+@router.post("/voice/wakeword/calibrate")
+async def calibrate_wakeword_noise(
+    request: Request,
+    reset: bool = Query(default=False),
+) -> dict[str, object]:
+    """Calibra il rumore ambientale di fondo per la Wake Word «Jarvis» e lo persiste in locale."""
+    ww = getattr(request.app.state, "wake_word_engine", None)
+    if ww is None or not hasattr(ww, "calibrate_noise"):
+        return {
+            "ok": False,
+            "status": "unavailable",
+            "message": "Motore wake word non inizializzato o calibrazione non supportata.",
+        }
+    pcm = b"" if reset else await request.body()
+    result = ww.calibrate_noise(pcm, reset=reset)
+    if result.get("ok") and result.get("noise_floor_rms") is not None:
+        store = getattr(request.app.state, "app_settings_store", None)
+        if store is not None and hasattr(store, "save"):
+            try:
+                store.save({"wake_word_noise_floor": float(result["noise_floor_rms"])})
+            except RuntimeError:
+                pass
+    return {**result, "wake_word": ww.status()}
+
+
 @router.get("/voice/wakeword/status")
 async def get_wakeword_status(request: Request) -> dict[str, object]:
     """Restituisce stato reale del motore locale openWakeWord CPU («Jarvis»)."""
@@ -234,9 +259,20 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
     wake_word_enabled = body.get("wake_word_enabled")
     follow_up_window_s = body.get("follow_up_window_s")
     threshold = body.get("wake_word_threshold")
+    confirmation_frames = body.get("wake_word_confirmation_frames")
+    noise_floor_rms = body.get("wake_word_noise_floor")
 
-    if ww is not None and threshold is not None:
-        ww.configure(threshold=float(threshold))
+    if ww is not None and (
+        threshold is not None or confirmation_frames is not None or noise_floor_rms is not None
+    ):
+        cfg_kwargs: dict[str, object] = {}
+        if threshold is not None:
+            cfg_kwargs["threshold"] = float(threshold)
+        if confirmation_frames is not None:
+            cfg_kwargs["confirmation_frames"] = max(1, min(5, int(confirmation_frames)))
+        if noise_floor_rms is not None:
+            cfg_kwargs["noise_floor_rms"] = max(0.001, min(0.25, float(noise_floor_rms)))
+        ww.configure(**cfg_kwargs)
 
     if mode in {"push_to_talk", "wake_word", "continuous"}:
         await vs.update_config(VoiceConfigUpdateRequest(mode=mode))
@@ -246,6 +282,10 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
         settings_patch["microphone"] = bool(mic_enabled)
     if threshold is not None:
         settings_patch["wake_word_threshold"] = max(0.15, min(0.95, float(threshold)))
+    if confirmation_frames is not None:
+        settings_patch["wake_word_confirmation_frames"] = max(1, min(5, int(confirmation_frames)))
+    if noise_floor_rms is not None:
+        settings_patch["wake_word_noise_floor"] = max(0.001, min(0.25, float(noise_floor_rms)))
     if follow_up_window_s is not None:
         settings_patch["follow_up_window_s"] = max(5.0, min(120.0, float(follow_up_window_s)))
     if settings_patch:

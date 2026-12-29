@@ -8,16 +8,35 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.tools.base import ToolAdapter, ToolAvailability, ToolContext, ToolExecutionError, ToolResult, ToolSpec
+from app.tools.computer_perception import ComputerPerceptionEngine
+
+_ALLOWED_UIA_ACTIONS = frozenset(
+    {
+        "list_windows",
+        "active_window",
+        "focus_window",
+        "restore_window",
+        "minimize_window",
+        "maximize_window",
+        "list_ui_elements",
+        "click_element",
+        "get_bounds",
+        "focus_element",
+        "set_value",
+        "perception_snapshot",
+    }
+)
 
 
 class WindowsUiAutomationTool(ToolAdapter):
     """Espone gestione finestre ed elementi UI semantici su Windows 11 (HIGH, no UAC bypass)."""
 
-    def __init__(self) -> None:
+    def __init__(self, perception_engine: ComputerPerceptionEngine | None = None) -> None:
+        self._perception = perception_engine or ComputerPerceptionEngine()
         self._spec = ToolSpec(
             name="os.ui_automation",
             title="Automazione UI Windows",
-            description="Elenca finestre, ripristina/minimizza/massimizza, legge elementi UI e clicca pulsanti su Windows 11 (sempre HIGH, no UAC bypass).",
+            description="Elenca finestre, ripristina/minimizza/massimizza, cattura snapshot UIA con coordinate/stato, legge/imposta campi e clicca pulsanti su Windows 11 (sempre HIGH, no UAC bypass).",
             category="os",
             read_only=False,
             idempotent=False,
@@ -28,20 +47,13 @@ class WindowsUiAutomationTool(ToolAdapter):
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [
-                            "list_windows",
-                            "active_window",
-                            "focus_window",
-                            "restore_window",
-                            "minimize_window",
-                            "maximize_window",
-                            "list_ui_elements",
-                            "click_element",
-                        ],
+                        "enum": sorted(_ALLOWED_UIA_ACTIONS),
                     },
                     "title": {"type": "string"},
                     "element_name": {"type": "string"},
                     "control_type": {"type": "string"},
+                    "value": {"type": "string"},
+                    "max_elements": {"type": "integer"},
                 },
             },
         )
@@ -65,22 +77,16 @@ class WindowsUiAutomationTool(ToolAdapter):
 
     def validate_args(self, args: Mapping[str, Any]) -> None:
         action = str(args.get("action") or "").strip().lower()
-        allowed = {
-            "list_windows",
-            "active_window",
-            "focus_window",
-            "restore_window",
-            "minimize_window",
-            "maximize_window",
-            "list_ui_elements",
-            "click_element",
-        }
-        if action not in allowed:
+        if action not in _ALLOWED_UIA_ACTIONS:
             raise ToolExecutionError(f"Azione UI non valida: {action}.", code="invalid_action")
         if action in {"focus_window", "restore_window", "minimize_window", "maximize_window"} and not str(args.get("title") or "").strip():
             raise ToolExecutionError(f"Parametro 'title' obbligatorio per {action}.", code="missing_arg")
-        if action == "click_element" and not str(args.get("element_name") or "").strip():
-            raise ToolExecutionError("Parametro 'element_name' obbligatorio per click_element.", code="missing_arg")
+        if action in {"click_element", "get_bounds", "focus_element", "set_value"} and not str(args.get("element_name") or "").strip():
+            raise ToolExecutionError(f"Parametro 'element_name' obbligatorio per {action}.", code="missing_arg")
+        if action == "set_value":
+            val = str(args.get("value") or "")
+            if len(val) > 2000:
+                raise ToolExecutionError("Parametro 'value' troppo lungo (max 2000 caratteri).", code="value_too_large")
 
     async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         if sys.platform != "win32":
@@ -97,6 +103,28 @@ class WindowsUiAutomationTool(ToolAdapter):
         title_filter = str(args.get("title") or "").strip()
         element_name = str(args.get("element_name") or "").strip()
         control_type = str(args.get("control_type") or "").strip()
+        set_value_text = str(args.get("value") or "")
+        max_elements = max(10, min(120, int(args.get("max_elements") or 60)))
+
+        if action == "perception_snapshot":
+            res = await self._perception.capture(title_filter=title_filter, max_elements=max_elements)
+            if not res.get("ok"):
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status=str(res.get("status") or "unavailable"),
+                    summary=str(res.get("reason") or "Snapshot percezione UI non disponibile."),
+                    error=str(res.get("reason") or "perception_unavailable"),
+                    error_code="perception_unavailable",
+                )
+            diff_summary = str((res.get("diff") or {}).get("summary") or "")
+            return ToolResult(
+                ok=True,
+                tool_name=self.spec.name,
+                status="succeeded",
+                summary=f"Snapshot UI acquisito. {diff_summary}".strip(),
+                data=res,
+            )
 
         def _run_uia_ps() -> dict[str, Any]:
             import json
@@ -113,6 +141,8 @@ class WindowsUiAutomationTool(ToolAdapter):
                 "JARVIS_UIA_TITLE": title_filter,
                 "JARVIS_UIA_NAME": element_name,
                 "JARVIS_UIA_TYPE": control_type,
+                "JARVIS_UIA_VALUE": set_value_text,
+                "JARVIS_UIA_MAX": str(max_elements),
             }
             script = r"""
 Add-Type -AssemblyName UIAutomationClient | Out-Null
@@ -129,19 +159,33 @@ if ($env:JARVIS_UIA_TITLE) {
   $target = [System.Windows.Automation.AutomationElement]::FocusedElement
 }
 if (-not $target) { throw "Finestra non trovata per UI Automation." }
+$els = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
-  $els = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $maxEl = [int]$env:JARVIS_UIA_MAX
   $out = @()
   foreach ($e in $els) {
-    if ($out.Count -ge 60) { break }
-    $n = $e.Current.Name
-    if ($n) {
-      $out += @{ name = $n; control_type = $e.Current.ControlType.ProgrammaticName; automation_id = $e.Current.AutomationId }
+    if ($out.Count -ge $maxEl) { break }
+    $c = $e.Current
+    $n = [string]$c.Name
+    if ($n -or $c.AutomationId) {
+      $r = $c.BoundingRectangle
+      $bounds = $null
+      if ($r -and -not [double]::IsInfinity($r.Left) -and $r.Width -gt 0 -and $r.Height -gt 0) {
+        $bounds = @{ left = [int]$r.Left; top = [int]$r.Top; right = [int]($r.Left + $r.Width); bottom = [int]($r.Top + $r.Height); width = [int]$r.Width; height = [int]$r.Height }
+      }
+      $out += @{
+        name = $n
+        control_type = [string]$c.ControlType.ProgrammaticName
+        automation_id = [string]$c.AutomationId
+        enabled = [bool]$c.IsEnabled
+        focused = [bool]$c.HasKeyboardFocus
+        bounds = $bounds
+      }
     }
   }
-  @{ window = $target.Current.Name; count = $out.Count; elements = $out } | ConvertTo-Json -Compress -Depth 4
+  @{ window = $target.Current.Name; count = $out.Count; elements = $out } | ConvertTo-Json -Compress -Depth 5
 } else {
-  $els = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
   $found = $null
   foreach ($e in $els) {
     if ($e.Current.Name -and $e.Current.Name.ToLower().Contains($env:JARVIS_UIA_NAME.ToLower())) {
@@ -151,15 +195,38 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
     }
   }
   if (-not $found) { throw "Elemento UI non trovato: $($env:JARVIS_UIA_NAME)" }
-  $pattern = $null
-  if ($found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-    $pattern.Invoke()
-    @{ clicked = $true; method = "InvokePattern"; name = $found.Current.Name } | ConvertTo-Json -Compress
-  } elseif ($found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
-    $pattern.Select()
-    @{ clicked = $true; method = "SelectionItemPattern"; name = $found.Current.Name } | ConvertTo-Json -Compress
+  $r = $found.Current.BoundingRectangle
+  $bounds = $null
+  if ($r -and -not [double]::IsInfinity($r.Left) -and $r.Width -gt 0 -and $r.Height -gt 0) {
+    $bounds = @{ left = [int]$r.Left; top = [int]$r.Top; right = [int]($r.Left + $r.Width); bottom = [int]($r.Top + $r.Height); width = [int]$r.Width; height = [int]$r.Height }
+  }
+  if ($env:JARVIS_UIA_ACTION -eq "get_bounds") {
+    @{ found = $true; name = [string]$found.Current.Name; control_type = [string]$found.Current.ControlType.ProgrammaticName; enabled = [bool]$found.Current.IsEnabled; focused = [bool]$found.Current.HasKeyboardFocus; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+  } elseif ($env:JARVIS_UIA_ACTION -eq "focus_element") {
+    $found.SetFocus()
+    @{ focused = $true; name = [string]$found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+  } elseif ($env:JARVIS_UIA_ACTION -eq "set_value") {
+    $vp = $null
+    if ($found.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+      $vp.SetValue([string]$env:JARVIS_UIA_VALUE)
+      @{ updated = $true; method = "ValuePattern"; name = [string]$found.Current.Name } | ConvertTo-Json -Compress
+    } else {
+      throw "L'elemento non espone ValuePattern per impostare il testo."
+    }
   } else {
-    throw "L'elemento non espone un pattern Invoke/Select accessibile."
+    $pattern = $null
+    if ($found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+      $pattern.Invoke()
+      @{ clicked = $true; method = "InvokePattern"; name = $found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+    } elseif ($found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+      $pattern.Select()
+      @{ clicked = $true; method = "SelectionItemPattern"; name = $found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+    } elseif ($found.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+      $pattern.Toggle()
+      @{ clicked = $true; method = "TogglePattern"; name = $found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+    } else {
+      throw "L'elemento non espone un pattern Invoke/Select/Toggle accessibile."
+    }
   }
 }
 """

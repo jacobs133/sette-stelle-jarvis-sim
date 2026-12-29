@@ -116,6 +116,8 @@ async def computer_status(request: Request) -> dict[str, Any]:
     browser = getattr(request.app.state, "browser_adapter", None)
     pm = getattr(request.app.state, "permission_manager", None)
     ks = getattr(request.app.state, "kill_switch", None)
+    perception = getattr(request.app.state, "perception_engine", None)
+    proactive = getattr(request.app.state, "proactive_engine", None)
 
     discovered: list[dict[str, Any]] = []
     if launcher is not None:
@@ -162,6 +164,15 @@ async def computer_status(request: Request) -> dict[str, Any]:
             except Exception:
                 pending_approvals = 0
 
+    scheduled_count = 0
+    if proactive is not None:
+        list_sched = getattr(proactive, "list_scheduled", None)
+        if callable(list_sched):
+            try:
+                scheduled_count = len(list_sched(status="pending", limit=200))
+            except Exception:
+                scheduled_count = 0
+
     return {
         "platform": sys.platform,
         "kill_switch_active": bool(getattr(ks, "is_active", False)),
@@ -170,6 +181,8 @@ async def computer_status(request: Request) -> dict[str, Any]:
         "browser": browser_status,
         "tools": tools_info,
         "pending_approvals": pending_approvals,
+        "perception_available": sys.platform == "win32" and perception is not None,
+        "scheduled_count": scheduled_count,
     }
 
 

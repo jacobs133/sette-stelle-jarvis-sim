@@ -244,6 +244,104 @@ async def browser_screenshot(request: Request) -> dict[str, Any]:
     return await browser.screenshot()
 
 
+class BrowserTabNewRequest(BaseModel):
+    url: str | None = Field(default=None, max_length=1200)
+    approval_id: str | None = None
+
+
+class BrowserTabIndexRequest(BaseModel):
+    index: int = Field(..., ge=0, le=50)
+
+
+class WebCompareRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=250)
+    max_sources: int = Field(default=5, ge=1, le=8)
+    language: str = Field(default="it", max_length=10)
+    approval_id: str | None = None
+
+
+@router.post("/compare")
+async def web_compare(payload: WebCompareRequest, request: Request) -> dict[str, Any]:
+    pm, ks, fetcher, searcher, _browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo.", "rows": []}
+    ev = pm.evaluate(
+        PermissionRequest(
+            operation="web.search",
+            target_summary=f"compare:{payload.query[:180]}",
+            actor="user_ui",
+            agent_id="research",
+            approval_id=payload.approval_id,
+        )
+    )
+    if not ev.allowed:
+        return {
+            "ok": False,
+            "status": "awaiting_approval" if ev.requires_ui_confirmation else "denied",
+            "error": ev.reason,
+            "approval_id": ev.approval_id,
+            "requires_ui_confirmation": ev.requires_ui_confirmation,
+            "rows": [],
+        }
+    from app.web.research_synthesizer import ResearchSynthesizer
+
+    synth = ResearchSynthesizer(search_provider=searcher, fetch_client=fetcher)
+    return await synth.compare(payload.query, max_sources=payload.max_sources, language=payload.language)
+
+
+@router.get("/browser/tabs")
+async def browser_list_tabs(request: Request) -> dict[str, Any]:
+    _pm, _ks, _fetcher, _searcher, browser = _deps(request)
+    return await browser.list_tabs()
+
+
+@router.post("/browser/tabs/new")
+async def browser_new_tab(payload: BrowserTabNewRequest, request: Request) -> dict[str, Any]:
+    pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    ev = pm.evaluate(
+        PermissionRequest(
+            operation="browser.navigate",
+            target_summary=(payload.url or "about:blank")[:300],
+            actor="user_ui",
+            agent_id="user_ui",
+            approval_id=payload.approval_id,
+        )
+    )
+    if not ev.allowed:
+        return {"ok": False, "status": "awaiting_approval" if ev.requires_ui_confirmation else "denied", "error": ev.reason, "approval_id": ev.approval_id, "requires_ui_confirmation": ev.requires_ui_confirmation}
+    return await browser.new_tab(payload.url)
+
+
+@router.post("/browser/tabs/switch")
+async def browser_switch_tab(payload: BrowserTabIndexRequest, request: Request) -> dict[str, Any]:
+    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    return await browser.switch_tab(payload.index)
+
+
+@router.post("/browser/tabs/close")
+async def browser_close_tab(payload: BrowserTabIndexRequest, request: Request) -> dict[str, Any]:
+    _pm, _ks, _fetcher, _searcher, browser = _deps(request)
+    return await browser.close_tab(payload.index)
+
+
+@router.post("/browser/extract")
+async def browser_extract(request: Request) -> dict[str, Any]:
+    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    return await browser.extract_structured_data()
+
+
+@router.get("/browser/downloads")
+async def browser_downloads(request: Request) -> dict[str, Any]:
+    _pm, _ks, _fetcher, _searcher, browser = _deps(request)
+    return {"ok": True, "downloads": browser.list_downloads()}
+
+
 @router.post("/browser/close")
 async def browser_close(request: Request) -> dict[str, Any]:
     _pm, _ks, _fetcher, _searcher, browser = _deps(request)

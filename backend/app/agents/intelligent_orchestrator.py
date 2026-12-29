@@ -392,12 +392,16 @@ def verify_upstream_evidence(upstream_steps: list[dict[str, Any]]) -> dict[str, 
 
     for st in upstream_steps:
         status = str(st.get("status") or "").lower()
+        ver_status = str(st.get("verification_status") or "").lower()
         summary = str(st.get("output_summary") or "").strip()
         err = str(st.get("error") or "").strip()
         if st.get("tainted"):
             tainted_count += 1
-        if status == "failed":
-            issues.append(f"Step {st.get('seq')} ({st.get('agent_id')}) fallito: {err or 'errore non specificato'}")
+        if status in {"failed", "stale_context", "partially_completed"}:
+            issues.append(f"Step {st.get('seq')} ({st.get('agent_id')}) {status}: {err or summary or 'verifica non superata'}")
+            failed_targets.append(str(st.get("id") or ""))
+        elif ver_status in {"stale_context", "partially_completed", "failed"}:
+            issues.append(f"Step {st.get('seq')} ({st.get('agent_id')}) verifica={ver_status}: {err or summary or 'non confermato'}")
             failed_targets.append(str(st.get("id") or ""))
         elif status == "completed" and st.get("tool_name") and not summary:
             issues.append(f"Step {st.get('seq')} ({st.get('agent_id')}) privo di evidenze/output verificabile.")

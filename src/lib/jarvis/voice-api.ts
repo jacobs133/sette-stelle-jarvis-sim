@@ -32,6 +32,14 @@ export interface WakeWordStatusDto {
   models_dir?: string | null | undefined;
   model_loaded?: boolean | undefined;
   model_labels?: string[] | undefined;
+  model_target?: "jarvis_custom" | "hey_jarvis" | "unknown" | undefined;
+  matches_standalone_jarvis?: boolean | undefined;
+  confirmation_frames?: number | undefined;
+  noise_floor_rms?: number | undefined;
+  last_audio_rms?: number | undefined;
+  last_snr_db?: number | undefined;
+  calibration_samples?: number | undefined;
+  secondary_verifier_active?: boolean | undefined;
   backbone_present?: boolean | undefined;
   custom_model_active?: boolean | undefined;
   custom_model_hint?: string | undefined;
@@ -39,6 +47,16 @@ export interface WakeWordStatusDto {
   available: boolean;
   reason: string;
   session?: VoiceSessionStateDto | null | undefined;
+}
+
+export interface WakeWordCalibrateDto {
+  ok: boolean;
+  status: string;
+  noise_floor_rms?: number | undefined;
+  sample_rms?: number | undefined;
+  calibration_samples?: number | undefined;
+  message?: string | undefined;
+  wake_word?: WakeWordStatusDto | undefined;
 }
 
 export interface WakeWordDetectDto {
@@ -52,6 +70,11 @@ export interface WakeWordDetectDto {
   detail?: string | undefined;
   frames_processed?: number | undefined;
   model_labels?: string[] | undefined;
+  audio_rms?: number | undefined;
+  snr_db?: number | undefined;
+  consecutive_hits?: number | undefined;
+  confirmation_frames?: number | undefined;
+  verified_by?: string | undefined;
   session?: VoiceSessionStateDto | null | undefined;
 }
 
@@ -383,6 +406,8 @@ export async function updateVoiceMode(
     wake_word_enabled?: boolean | undefined;
     follow_up_window_s?: number | undefined;
     wake_word_threshold?: number | undefined;
+    wake_word_confirmation_frames?: number | undefined;
+    wake_word_noise_floor?: number | undefined;
   },
 ): Promise<VoiceSessionStateDto> {
   const url = `${baseUrl(endpoint)}/mode`;
@@ -434,6 +459,29 @@ export async function verifyWakeWordModel(
     throw new Error(await readErrorMessage(response, "Verifica modello wake word non riuscita."));
   }
   return (await response.json()) as WakeWordStatusDto;
+}
+
+export async function calibrateWakeWordNoise(
+  endpoint: string,
+  pcm?: ArrayBuffer,
+  options?: { reset?: boolean | undefined; signal?: AbortSignal | undefined },
+): Promise<WakeWordCalibrateDto> {
+  const qs = options?.reset ? "?reset=true" : "";
+  const url = `${baseUrl(endpoint)}/wakeword/calibrate${qs}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      ...(options?.reset ? {} : { "Content-Type": "application/octet-stream" }),
+      ...buildBackendAuthHeaders(url),
+    },
+    ...(options?.reset ? {} : { body: pcm ?? new ArrayBuffer(0) }),
+    signal: options?.signal ?? AbortSignal.timeout(10000),
+    credentials: "omit",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Calibrazione rumore ambiente non riuscita."));
+  }
+  return (await response.json()) as WakeWordCalibrateDto;
 }
 
 export async function detectWakeWordChunk(

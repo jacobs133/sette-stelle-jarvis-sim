@@ -8,6 +8,7 @@ import type {
 } from "@/lib/jarvis/contracts";
 import {
   advanceVoiceSessionTurn,
+  calibrateWakeWordNoise,
   detectWakeWordChunk,
   fetchVoiceHealth,
   fetchWakeWordStatus,
@@ -64,6 +65,8 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     chunksSent: number;
     lastScore: number;
     peakScore: number;
+    lastAudioRms: number;
+    lastSnrDb: number;
     lastError: string;
     lastDetectedAt: string | null;
   }>({
@@ -72,6 +75,8 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     chunksSent: 0,
     lastScore: 0,
     peakScore: 0,
+    lastAudioRms: 0,
+    lastSnrDb: -60,
     lastError: "",
     lastDetectedAt: null,
   });
@@ -97,6 +102,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
   const wakeListenerRef = useRef<WakeWordListener | null>(null);
   const wakeDetectInFlightRef = useRef(false);
   const wakeAbortRef = useRef<AbortController | null>(null);
+  const wakePreRollRef = useRef<ArrayBuffer | null>(null);
   const playerRef = useRef<ProgressiveAudioPlayer | null>(null);
   const ttsQueueRef = useRef<string[]>([]);
   const ttsDrainingRef = useRef(false);
@@ -108,10 +114,14 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     wakeAbortRef.current?.abort();
     wakeAbortRef.current = null;
     wakeDetectInFlightRef.current = false;
+    wakePreRollRef.current = null;
     if (wakeListenerRef.current?.isListening) {
       await wakeListenerRef.current.stop();
     }
     setWakeListeningActive(false);
+    if (voiceStateRef.current === "idle") {
+      setMicLevel(0);
+    }
   }, []);
 
   if (!recorderRef.current && typeof window !== "undefined") {
@@ -186,6 +196,47 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
       throw error;
     }
   }, []);
+
+  const calibrateWakeWord = useCallback(
+    async (options?: { reset?: boolean }) => {
+      const current = settingsRef.current;
+      if (current.adapter !== "http" || current.offline) {
+        throw new Error("Collega il backend locale per calibrare la Wake Word.");
+      }
+      if (options?.reset) {
+        const res = await calibrateWakeWordNoise(current.endpoint, undefined, { reset: true });
+        if (res.wake_word) setWakeWordStatus(res.wake_word);
+        else await refreshWakeWordStatus();
+        return res;
+      }
+      // Ferma temporaneamente il listener continuo per non contendere il microfono.
+      const wasListening = Boolean(wakeListenerRef.current?.isListening);
+      await stopWakeWordListener();
+      const recorder = new VoiceRecorder();
+      try {
+        await recorder.start(
+          (lvl) => setMicLevel(lvl),
+          undefined,
+          2,
+          current.microphoneDeviceId || undefined,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        const sample = await recorder.stop();
+        const res = await calibrateWakeWordNoise(current.endpoint, sample.pcm);
+        if (res.wake_word) setWakeWordStatus(res.wake_word);
+        else await refreshWakeWordStatus();
+        return res;
+      } finally {
+        await recorder.cancel().catch(() => {});
+        setMicLevel(0);
+        if (wasListening) {
+          // L'effetto react riavvia il listener quando lo stato torna idle e available=true.
+          void refreshWakeWordStatus();
+        }
+      }
+    },
+    [refreshWakeWordStatus, stopWakeWordListener],
+  );
 
   const refreshVoiceHealth = useCallback(async () => {
     const current = settingsRef.current;
@@ -624,18 +675,36 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     void listener
       .start(
         (pcm, level, meta) => {
-          if (cancelled || wakeDetectInFlightRef.current || voiceStateRef.current !== "idle") {
+          if (cancelled || voiceStateRef.current !== "idle") {
             return;
           }
-          // Non tagliare consonanti silenziose (es. 'j'/'s' in Jarvis): salta solo silenzio digitale assoluto.
-          if (level < 0.0003) return;
+          setMicLevel(level);
+          if (wakeDetectInFlightRef.current) {
+            wakePreRollRef.current = pcm;
+            return;
+          }
+          // Non tagliare consonanti silenziose (es. 'j'/'s' in Jarvis): conserva 1 chunk di pre-roll.
+          if (level < 0.0003) {
+            wakePreRollRef.current = pcm;
+            return;
+          }
+
+          let payloadPcm = pcm;
+          const preRoll = wakePreRollRef.current;
+          wakePreRollRef.current = null;
+          if (preRoll && preRoll.byteLength > 0 && preRoll.byteLength <= 16000) {
+            const merged = new Uint8Array(preRoll.byteLength + pcm.byteLength);
+            merged.set(new Uint8Array(preRoll), 0);
+            merged.set(new Uint8Array(pcm), preRoll.byteLength);
+            payloadPcm = merged.buffer;
+          }
 
           wakeDetectInFlightRef.current = true;
           const abort = new AbortController();
           wakeAbortRef.current = abort;
           const endpoint = settingsRef.current.endpoint;
 
-          void detectWakeWordChunk(endpoint, pcm, 16000, abort.signal)
+          void detectWakeWordChunk(endpoint, payloadPcm, 16000, abort.signal)
             .then((res) => {
               if (cancelled || abort.signal.aborted) return;
               setWakeDiagnostics((prev) => ({
@@ -644,6 +713,8 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
                 chunksSent: prev.chunksSent + 1,
                 lastScore: res.score ?? prev.lastScore,
                 peakScore: Math.max(prev.peakScore, res.score ?? 0),
+                lastAudioRms: res.audio_rms ?? meta?.audioRms ?? prev.lastAudioRms,
+                lastSnrDb: res.snr_db ?? prev.lastSnrDb,
                 lastError:
                   res.reason && res.reason !== "cooldown" && res.reason !== "wake_word_detected"
                     ? res.reason
@@ -788,6 +859,7 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
     refreshVoiceHealth,
     refreshWakeWordStatus,
     verifyWakeWord,
+    calibrateWakeWord,
     clearVoiceError: () => {
       setVoiceError("");
       setWakeDiagnostics((prev) => (prev.lastError ? { ...prev, lastError: "" } : prev));

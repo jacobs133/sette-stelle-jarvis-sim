@@ -11,6 +11,7 @@ from typing import Any
 
 from app.security.path_guard import PathGuard, capture_file_identity, verify_file_identity
 from app.tools.base import ToolAdapter, ToolContext, ToolExecutionError, ToolResult, ToolSpec
+from app.tools.windows_paths import friendly_path_error, resolve_path_or_alias
 
 _MAX_READ_BYTES = 512 * 1024
 _MAX_LIST_ENTRIES = 500
@@ -25,9 +26,13 @@ def _require_path(args: Mapping[str, Any], key: str = "path") -> str:
 
 
 def _guard_path(path_guard: PathGuard, raw: str, *, mode: str, must_exist: bool = False) -> Path:
-    res = path_guard.validate(raw, mode=mode, must_exist=must_exist)  # type: ignore[arg-type]
+    resolved_candidate = resolve_path_or_alias(raw, path_guard)
+    res = path_guard.validate(resolved_candidate, mode=mode, must_exist=must_exist)  # type: ignore[arg-type]
     if not res.allowed or not res.canonical_path:
-        raise ToolExecutionError(f"Path Guard: {res.reason}", code=res.violation_code or "path_blocked")
+        raise ToolExecutionError(
+            friendly_path_error(res.violation_code, raw, fallback=res.reason),
+            code=res.violation_code or "path_blocked",
+        )
     return Path(res.canonical_path)
 
 

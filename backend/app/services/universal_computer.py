@@ -149,12 +149,16 @@ _DISCOVERY_SYSTEM_PROMPT = (
     '[{"tool": "<nome_esatto_nel_catalogo>", "args": {<parametri>}, "reason": "<obiettivo breve>"}]\n'
     "Regole obbligatorie:\n"
     "- Ragiona sull'obiettivo finale, non su singole parole chiave.\n"
+    "- Distingui SEMPRE tra: (a) aprire un sito (os.app_action open_url), (b) cercare informazioni sul web (web.search/web.fetch), "
+    "(c) cercare o avviare musica in Spotify (os.app_action spotify play/search/now_playing), "
+    "(d) aprire una cartella Windows (os.app_action explorer open_folder con alias es. 'download', 'desktop', 'documenti'), "
+    "(e) leggere file dentro una cartella (fs.list/fs.search/fs.read).\n"
     "- Usa SOLO nomi di tool presenti esattamente nel catalogo.\n"
     "- Preferisci sempre tool specifici LOW/MEDIUM (os.open_app, os.app_action, os.media_control, "
-    "os.screen_read, os.list_windows, os.list_apps, fs.search, fs.list, fs.read, system.read) "
+    "os.screen_read, os.list_windows, os.list_apps, fs.search, fs.list, fs.read, system.read, web.search, web.fetch) "
     "prima di tool HIGH (os.powershell, os.ui_automation, os.input_control, os.close_app, os.clipboard).\n"
-    "- Se la richiesta è puramente conversazionale, creativa o informativa senza necessità di agire sul PC, restituisci [].\n"
-    "- Se l'utente fa riferimento a un'app, file o azione citata nei turni precedenti, risolvi il riferimento usando il contesto.\n"
+    "- Se la richiesta è puramente conversazionale, creativa o informativa senza necessità di agire sul PC/web, restituisci [].\n"
+    "- Se l'utente fa riferimento a un'app, file, ricerca o brano citato nei turni precedenti, risolvi il riferimento usando il contesto.\n"
     "- Non inventare parametri non previsti dallo schema."
 )
 
@@ -194,28 +198,131 @@ class ReasoningContext:
 
 @dataclass(slots=True)
 class ExecutionOutcome:
-    """Esito verificabile di un singolo passaggio operativo."""
+    """Esito verificabile di un singolo passaggio operativo con separazione tra intenzione, esecuzione e verifica."""
 
     tool: str
     args: dict[str, Any]
-    status: str  # "succeeded" | "partial" | "failed" | "awaiting_approval" | "impossible"
+    status: str  # "completed" | "partially_completed" | "succeeded" | "partial" | "failed" | "awaiting_approval" | "unavailable" | "impossible"
     summary: str = ""
     error: str = ""
     attempt: int = 1
     adapted_from: str | None = None
     data: Any = None
     approval_id: str | None = None
+    stage: str = "action_executed"  # "intent_recognized" | "plan_generated" | "tool_invoked" | "action_executed" | "result_observed" | "task_verified"
+    verified: bool = False
+    evidence: str = ""
 
     def to_compact_dict(self) -> dict[str, Any]:
         return {
             "tool": self.tool,
             "args": self.args,
             "status": self.status,
+            "stage": self.stage,
+            "verified": self.verified,
+            "evidence": self.evidence[:200],
             "summary": self.summary[:240],
             "error": self.error[:240],
             "attempt": self.attempt,
             "adapted_from": self.adapted_from,
         }
+
+
+NON_IDEMPOTENT_NO_BLIND_RETRY_TOOLS: frozenset[str] = frozenset(
+    {
+        "fs.delete",
+        "fs.write",
+        "fs.move",
+        "fs.rename",
+        "fs.organize",
+        "os.input_control",
+        "os.clipboard",
+        "os.powershell",
+        "os.shell",
+        "os.close_app",
+        "system.process_kill",
+        "dev.git_commit",
+        "dev.git_push",
+    }
+)
+
+
+def can_safely_retry(tool_name: str, *, status: str = "", outcome_uncertain: bool = False) -> tuple[bool, str]:
+    """Impedisce il retry cieco di azioni non idempotenti o con esito incerto."""
+    name = (tool_name or "").strip().lower()
+    st = (status or "").strip().lower()
+    if st in {"awaiting_approval", "denied", "rate_limited", "kill_switch_active", "internet_disabled"}:
+        return False, f"Stato '{st}' non ritentabile automaticamente."
+    if name in NON_IDEMPOTENT_NO_BLIND_RETRY_TOOLS:
+        return False, f"Tool '{name}' non idempotente: vietato il retry cieco per evitare effetti collaterali doppi."
+    if outcome_uncertain:
+        return False, f"Esito incerto per '{name}': richiede nuova osservazione o conferma utente prima di ritentare."
+    return True, ""
+
+
+def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tuple[str, str, bool, str]:
+    """Valuta in modo indipendente se il risultato di un tool è davvero verificato.
+
+    Restituisce ``(status, stage, verified, evidence)`` distinguendo rigorosamente tra:
+    - ``completed`` (evidenza osservata del risultato reale),
+    - ``partially_completed`` (azione avviata ma risultato non ancora confermato),
+    - ``stale_context`` (UI cambiata rispetto all'osservazione iniziale),
+    - ``awaiting_approval`` (bloccata in attesa di conferma GUI),
+    - ``unavailable`` (funzionalità/risorsa/rete non disponibile),
+    - ``failed`` (errore reale).
+    """
+    def _get(obj: Any, key: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    raw_status = str(_get(result, "status", "") or "").strip().lower()
+    ok = bool(_get(result, "ok", False))
+    data = _get(result, "data", result if isinstance(result, dict) else None)
+    summary = str(_get(result, "summary", "") or "")
+    error = str(_get(result, "error", "") or "")
+
+    if raw_status == "awaiting_approval":
+        return "awaiting_approval", "tool_invoked", False, f"In attesa di approvazione GUI ({_get(result, 'approval_id', '')})."
+    if raw_status == "stale_context":
+        return "stale_context", "result_observed", False, error or summary or "Contesto UI cambiato prima dell'azione."
+    if raw_status in {"unavailable", "windows_only", "internet_disabled"}:
+        return "unavailable", "tool_invoked", False, error or summary
+    if raw_status == "partially_completed":
+        return "partially_completed", "action_executed", False, error or str(_get(data, "warning", "") or summary)
+    if not ok:
+        return "failed", "action_executed", False, error or summary
+
+    # Verifica basata su evidenza concreta in base al tipo di tool
+    if tool_name == "os.app_action":
+        app = str(args.get("app") or "").lower()
+        act = str(args.get("action") or "").lower()
+        if isinstance(data, dict):
+            if app == "spotify" and act in {"search", "play", "pause", "resume", "next", "prev", "now_playing"}:
+                if data.get("verified"):
+                    return "succeeded", "task_verified", True, f"Confermato da {data.get('source', 'spotify')}."
+                return "partially_completed", "action_executed", False, str(data.get("warning") or "Spotify aperto ma stato riproduzione non confermato.")
+            if app in {"chrome", "edge"} and act == "search":
+                # Aprire una pagina di ricerca nel browser NON equivale ad aver letto/estratto risultati
+                return "partially_completed", "action_executed", False, f"Browser avviato su {data.get('url', 'motore di ricerca')}; risultati non letti direttamente."
+            if app == "explorer" and act == "open_folder":
+                has_pid = bool(data.get("pid"))
+                return ("succeeded", "result_observed", has_pid, f"Esplora file avviato su {data.get('path', '')}.") if has_pid else ("partially_completed", "action_executed", False, "Apertura cartella richiesta senza conferma processo.")
+
+    if tool_name == "web.search" and isinstance(data, dict):
+        items = data.get("results") or []
+        if len(items) > 0 and data.get("verified", True):
+            return "succeeded", "task_verified", True, f"{len(items)} risultati reali da {data.get('provider', 'web')}."
+        return "failed", "result_observed", False, "Ricerca eseguita ma 0 risultati reali ottenuti."
+
+    if tool_name == "os.media_control" and isinstance(data, dict):
+        if args.get("action") == "set_volume" and data.get("ok"):
+            return "succeeded", "result_observed", True, f"Volume impostato al {data.get('level')}% ({data.get('method', 'os')})."
+        if data.get("verified") is True or "muted" in data:
+            return "succeeded", "result_observed", True, summary[:180] or "Stato audio confermato."
+        return "partially_completed", "action_executed", False, "Tasto media inviato senza lettura di conferma dello stato di riproduzione."
+
+    return "succeeded", "result_observed", True, summary[:180]
 
 
 @dataclass(slots=True)
@@ -226,6 +333,9 @@ class PlannedAction:
     args: dict[str, Any] = field(default_factory=dict)
     reason: str = ""
     source: str = "deterministic"
+    idempotent: bool = True
+    depends_on: list[str] = field(default_factory=list)
+    expected_context: str = ""
 
 
 def parse_volume_percent(text: str) -> int | None:

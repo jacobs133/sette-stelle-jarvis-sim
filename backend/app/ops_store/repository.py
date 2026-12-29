@@ -122,11 +122,33 @@ class OperationsStore:
                 """,
                 (now, current_instance_id),
             )
-            # Sicurezza: task rimasti in stato running dopo crash non vengono mai ri-eseguiti automaticamente.
+            # Sicurezza crash recovery: task con step non-idempotenti interrotti vanno in 'needs_review'
+            # (mai ri-eseguiti automaticamente); gli altri passano a 'paused'.
             self._conn.execute(
                 """
                 UPDATE tasks
-                SET status = 'paused', updated_at = ?, error = COALESCE(error, 'Interrotto da riavvio imprevisto del backend.')
+                SET status = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM task_steps
+                        WHERE task_steps.task_id = tasks.id
+                          AND task_steps.status = 'running'
+                          AND task_steps.idempotent = 0
+                    ) THEN 'needs_review'
+                    ELSE 'paused'
+                END,
+                updated_at = ?,
+                error = COALESCE(
+                    error,
+                    CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM task_steps
+                            WHERE task_steps.task_id = tasks.id
+                              AND task_steps.status = 'running'
+                              AND task_steps.idempotent = 0
+                        ) THEN 'Azione non idempotente interrotta da riavvio imprevisto: verifica manuale richiesta.'
+                        ELSE 'Interrotto da riavvio imprevisto del backend.'
+                    END
+                )
                 WHERE status = 'running'
                 """,
                 (now,),
@@ -1404,6 +1426,119 @@ class OperationsStore:
             row = self._conn.execute("SELECT * FROM proactive_events WHERE id = ?", (event_id,)).fetchone()
         return self._format_proactive_event(row) if row is not None else None
 
+    # --- Scheduled Items: timers, reminders, download watchers (v0.5.0) ---
+
+    @staticmethod
+    def _format_scheduled_item(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
+        raw = row["metadata_json"]
+        try:
+            meta = json.loads(raw) if isinstance(raw, str) else {}
+        except (TypeError, json.JSONDecodeError):
+            meta = {}
+        return {
+            "id": row["id"],
+            "kind": row["kind"],
+            "title": row["title"],
+            "message": row["message"],
+            "status": row["status"],
+            "due_at": row["due_at"],
+            "target_ref": row["target_ref"],
+            "metadata": meta if isinstance(meta, dict) else {},
+            "created_at": row["created_at"],
+            "triggered_at": row["triggered_at"],
+        }
+
+    def insert_scheduled_item(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        item_id = str(item.get("id") or uuid.uuid4())
+        now = str(item.get("created_at") or utc_now_iso())
+        safe_meta = _redact_metadata(dict(item.get("metadata") or {}))
+        row = {
+            "id": item_id,
+            "kind": str(item.get("kind") or "reminder").strip().lower(),
+            "title": redact_secrets(str(item["title"]))[:200],
+            "message": redact_secrets(str(item.get("message") or ""))[:1000],
+            "status": str(item.get("status") or "scheduled").strip().lower(),
+            "due_at": item.get("due_at"),
+            "target_ref": redact_secrets(str(item["target_ref"]))[:400] if item.get("target_ref") else None,
+            "metadata_json": json.dumps(safe_meta, ensure_ascii=False),
+            "created_at": now,
+            "triggered_at": item.get("triggered_at"),
+        }
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO scheduled_items
+                    (id, kind, title, message, status, due_at, target_ref, metadata_json, created_at, triggered_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["id"],
+                    row["kind"],
+                    row["title"],
+                    row["message"],
+                    row["status"],
+                    row["due_at"],
+                    row["target_ref"],
+                    row["metadata_json"],
+                    row["created_at"],
+                    row["triggered_at"],
+                ),
+            )
+            self._conn.commit()
+        return self._format_scheduled_item(row)
+
+    def list_scheduled_items(self, *, status: str | None = None, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(300, limit))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status.strip():
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if kind and kind.strip():
+            clauses.append("kind = ?")
+            params.append(kind.strip().lower())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM scheduled_items {where_sql} ORDER BY COALESCE(due_at, created_at) ASC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [self._format_scheduled_item(r) for r in rows]
+
+    def update_scheduled_item(
+        self,
+        item_id: str,
+        *,
+        status: str | None = None,
+        triggered_at: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status.strip().lower())
+        if triggered_at is not None:
+            sets.append("triggered_at = ?")
+            params.append(triggered_at)
+        if metadata is not None:
+            sets.append("metadata_json = ?")
+            params.append(json.dumps(_redact_metadata(dict(metadata)), ensure_ascii=False))
+        if not sets:
+            return None
+        params.append(item_id)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE scheduled_items SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
+            self._conn.commit()
+            if int(cur.rowcount or 0) == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM scheduled_items WHERE id = ?", (item_id,)).fetchone()
+        return self._format_scheduled_item(row) if row is not None else None
+
     def list_runtime_sessions(self, *, limit: int = 20) -> list[dict[str, Any]]:
         safe_limit = max(1, min(100, limit))
         with self._lock:
@@ -1441,6 +1576,7 @@ class OperationsStore:
                 "approvals": _count("approvals"),
                 "routing_history": _count("routing_history"),
                 "proactive_events": _count("proactive_events"),
+                "scheduled_items": _count("scheduled_items"),
                 "agent_messages": _count("agent_messages"),
                 "backup_count": len(backups),
             }
@@ -1547,6 +1683,22 @@ class NoOpOperationsStore:
         return []
 
     def mark_proactive_event_status(self, event_id: str, status: str) -> dict[str, Any] | None:
+        return None
+
+    def insert_scheduled_item(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        return dict(item)
+
+    def list_scheduled_items(self, *, status: str | None = None, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        return []
+
+    def update_scheduled_item(
+        self,
+        item_id: str,
+        *,
+        status: str | None = None,
+        triggered_at: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         return None
 
     def stats(self) -> dict[str, Any]:

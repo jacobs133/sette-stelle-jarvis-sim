@@ -202,7 +202,7 @@ class TestOrchestratorAndOpsV4(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ops, _pm, _ks, orch = self._setup_env(tmpdir)
             try:
-                self.assertEqual(OPERATIONS_SCHEMA_VERSION, 4)
+                self.assertEqual(OPERATIONS_SCHEMA_VERSION, 5)
                 created = orch.create_task(
                     title="Controllo parallelo PC",
                     goal="Leggi sistema e processi in parallelo poi verifica",

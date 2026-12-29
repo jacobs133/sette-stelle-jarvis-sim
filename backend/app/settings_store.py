@@ -114,6 +114,8 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "voice_max_audio_seconds": 30,
     "vad_threshold": 0.5,
     "wake_word_threshold": 0.35,
+    "wake_word_confirmation_frames": 2,
+    "wake_word_noise_floor": 0.008,
     "follow_up_window_s": 18.0,
     "autonomy_mode": "balanced",
     "chat_show_memory_hint": True,
@@ -376,6 +378,14 @@ def validate_app_settings(raw: dict[str, Any], *, base: dict[str, Any] | None = 
     if "wake_word_threshold" in raw:
         merged["wake_word_threshold"] = round(
             _clamp_float(raw["wake_word_threshold"], 0.15, 0.95, float(merged["wake_word_threshold"])), 2
+        )
+    if "wake_word_confirmation_frames" in raw:
+        merged["wake_word_confirmation_frames"] = _clamp_int(
+            raw["wake_word_confirmation_frames"], 1, 5, int(merged["wake_word_confirmation_frames"])
+        )
+    if "wake_word_noise_floor" in raw:
+        merged["wake_word_noise_floor"] = round(
+            _clamp_float(raw["wake_word_noise_floor"], 0.0, 0.25, float(merged["wake_word_noise_floor"])), 4
         )
     if "follow_up_window_s" in raw:
         merged["follow_up_window_s"] = round(

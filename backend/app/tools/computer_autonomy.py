@@ -29,6 +29,8 @@ from app.security.path_guard import PathGuard
 from app.tools.app_launcher import WindowsAppLauncher
 from app.tools.base import ToolAdapter, ToolAvailability, ToolContext, ToolExecutionError, ToolResult, ToolSpec
 from app.tools.lifecycle import KillSwitchController
+from app.tools.spotify_control import SpotifyController
+from app.tools.windows_paths import friendly_path_error, resolve_known_folder, resolve_path_or_alias
 
 _DEFAULT_ORGANIZE_CATEGORIES: dict[str, tuple[str, ...]] = {
     "Documenti": (".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".xls", ".xlsx", ".csv", ".ppt", ".pptx"),
@@ -101,9 +103,13 @@ def _sanitize_search_term(raw: str) -> str:
 
 
 def _require_allowed_path(path_guard: PathGuard, raw_path: str, *, mode: str = "read") -> Path:
-    res = path_guard.validate(raw_path, mode=mode)  # type: ignore[arg-type]
+    resolved_candidate = resolve_path_or_alias(raw_path, path_guard)
+    res = path_guard.validate(resolved_candidate, mode=mode)  # type: ignore[arg-type]
     if not res.allowed or not res.canonical_path:
-        raise ToolExecutionError(res.reason or "Percorso non autorizzato da PathGuard.", code=res.violation_code or "path_denied")
+        raise ToolExecutionError(
+            friendly_path_error(res.violation_code, raw_path, fallback=res.reason),
+            code=res.violation_code or "path_denied",
+        )
     return Path(res.canonical_path)
 
 
@@ -290,14 +296,20 @@ class ScreenUnderstandingTool(ToolAdapter):
 
 
 class InputControlTool(ToolAdapter):
-    """Controllo mouse e tastiera su Windows 11 (SEMPRE HIGH, abortabile dal Kill Switch)."""
+    """Controllo mouse e tastiera su Windows 11 (SEMPRE HIGH, abortabile dal Kill Switch con rilascio input)."""
 
-    def __init__(self, kill_switch: KillSwitchController) -> None:
+    _INPUT_ACTIONS = frozenset(
+        {"click", "double_click", "right_click", "scroll", "drag", "type_text", "hotkey", "select_all", "copy", "paste"}
+    )
+
+    def __init__(self, kill_switch: KillSwitchController, perception_engine: Any | None = None) -> None:
         self._ks = kill_switch
+        self._perception = perception_engine
+        self._ks.register_hook("input_control_release", lambda _reason: self.release_all_inputs())
         self._spec = ToolSpec(
             name="os.input_control",
             title="Controllo mouse e tastiera",
-            description="Esegue clic, scroll, drag, digitazione e scorciatoie su Windows 11 (sempre HIGH, richiede approvazione GUI).",
+            description="Esegue clic, scroll, drag, digitazione, scorciatoie e selezione/copia/incolla su Windows 11 (sempre HIGH, con rilascio tasti su Kill Switch e guardia contesto obsoleto).",
             category="os",
             read_only=False,
             idempotent=False,
@@ -308,7 +320,7 @@ class InputControlTool(ToolAdapter):
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["click", "double_click", "right_click", "scroll", "drag", "type_text", "hotkey"],
+                        "enum": sorted(self._INPUT_ACTIONS),
                     },
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
@@ -317,6 +329,8 @@ class InputControlTool(ToolAdapter):
                     "delta": {"type": "integer"},
                     "text": {"type": "string"},
                     "keys": {"type": "array", "items": {"type": "string"}},
+                    "expected_window": {"type": "string"},
+                    "expected_snapshot_hash": {"type": "string"},
                 },
             },
         )
@@ -324,6 +338,25 @@ class InputControlTool(ToolAdapter):
     @property
     def spec(self) -> ToolSpec:
         return self._spec
+
+    def release_all_inputs(self) -> dict[str, Any]:
+        """Rilascia pulsanti mouse e tasti modificatori per evitare input bloccati su arresto/errore."""
+        if sys.platform != "win32":
+            return {"released": False, "reason": "windows_only"}
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            MOUSEEVENTF_LEFTUP = 0x0004
+            MOUSEEVENTF_RIGHTUP = 0x0010
+            KEYEVENTF_KEYUP = 0x0002
+            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+            for vk in (0x11, 0x12, 0x10, 0x5B):  # Ctrl, Alt, Shift, Win
+                user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+            return {"released": True}
+        except Exception as exc:
+            return {"released": False, "reason": str(exc)[:120]}
 
     def availability(self) -> ToolAvailability:
         if sys.platform != "win32":
@@ -336,8 +369,7 @@ class InputControlTool(ToolAdapter):
 
     def validate_args(self, args: Mapping[str, Any]) -> None:
         action = str(args.get("action") or "").strip().lower()
-        allowed = {"click", "double_click", "right_click", "scroll", "drag", "type_text", "hotkey"}
-        if action not in allowed:
+        if action not in self._INPUT_ACTIONS:
             raise ToolExecutionError(f"Azione input non valida: {action}.", code="invalid_action")
         if action in {"click", "double_click", "right_click"}:
             if args.get("x") is None or args.get("y") is None:
@@ -356,6 +388,7 @@ class InputControlTool(ToolAdapter):
 
     async def execute(self, args: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         if self._ks.is_active:
+            self.release_all_inputs()
             return ToolResult(
                 ok=False,
                 tool_name=self.spec.name,
@@ -375,6 +408,8 @@ class InputControlTool(ToolAdapter):
             )
 
         action = str(args["action"]).strip().lower()
+        expected_window = str(args.get("expected_window") or "").strip() or None
+        expected_hash = str(args.get("expected_snapshot_hash") or "").strip() or None
 
         def _run() -> dict[str, Any]:
             import ctypes
@@ -388,89 +423,154 @@ class InputControlTool(ToolAdapter):
             MOUSEEVENTF_WHEEL = 0x0800
             KEYEVENTF_KEYUP = 0x0002
 
-            if action in {"click", "double_click", "right_click"}:
-                x, y = int(args["x"]), int(args["y"])
-                user32.SetCursorPos(x, y)
-                if action == "right_click":
-                    user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-                    user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-                else:
-                    clicks = 2 if action == "double_click" else 1
-                    for _ in range(clicks):
-                        user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                        if clicks == 2:
-                            time.sleep(0.06)
-                return {"action": action, "x": x, "y": y}
+            # Verifica anti-stale prima di qualsiasi azione mouse/tastiera.
+            if expected_window or expected_hash:
+                hwnd = user32.GetForegroundWindow()
+                buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, buf, 512)
+                curr_title = buf.value.strip()
+                latest_snap = getattr(self._perception, "latest", None) if self._perception is not None else None
+                curr_hash = getattr(latest_snap, "content_hash", None)
+                if self._perception is not None and hasattr(self._perception, "guard"):
+                    ok_ctx, reason = self._perception.guard.check(
+                        current_window_title=curr_title,
+                        current_snapshot_hash=curr_hash,
+                        expected_window=expected_window,
+                        expected_snapshot_hash=expected_hash,
+                    )
+                    if not ok_ctx:
+                        raise ToolExecutionError(reason, code="stale_context")
+                elif expected_window and expected_window.lower() not in curr_title.lower():
+                    raise ToolExecutionError(
+                        f"Finestra attiva cambiata: attesa '{expected_window}', trovata '{curr_title or '(nessuna)'}'.",
+                        code="stale_context",
+                    )
 
-            if action == "scroll":
-                delta = max(-2400, min(2400, int(args.get("delta") or -120)))
-                user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
-                return {"action": action, "delta": delta}
-
-            if action == "drag":
-                x, y, tx, ty = int(args["x"]), int(args["y"]), int(args["to_x"]), int(args["to_y"])
-                user32.SetCursorPos(x, y)
-                user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                steps = 12
-                for i in range(1, steps + 1):
-                    if self._ks.is_active:
-                        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                        raise ToolExecutionError("Drag interrotto dal Kill Switch.", code="kill_switch_active")
-                    nx = int(x + (tx - x) * (i / steps))
-                    ny = int(y + (ty - y) * (i / steps))
-                    user32.SetCursorPos(nx, ny)
-                    time.sleep(0.015)
-                user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                return {"action": action, "from": [x, y], "to": [tx, ty]}
-
-            if action == "hotkey":
-                vks: list[int] = []
-                for raw_key in args["keys"]:
-                    k = str(raw_key).strip().lower()
-                    if k in _HOTKEY_MAP:
-                        vks.append(_HOTKEY_MAP[k])
-                    elif len(k) == 1 and k.isascii() and (k.isalnum()):
-                        vks.append(ord(k.upper()))
+            pressed_vks: list[int] = []
+            try:
+                if action in {"click", "double_click", "right_click"}:
+                    x, y = int(args["x"]), int(args["y"])
+                    if self._perception is not None and hasattr(self._perception, "guard"):
+                        latest_snap = getattr(self._perception, "latest", None)
+                        ok_click, click_reason = self._perception.guard.record_click(
+                            str(getattr(latest_snap, "content_hash", "") or ""), x, y
+                        )
+                        if not ok_click:
+                            raise ToolExecutionError(click_reason, code="repeated_stale_click")
+                    user32.SetCursorPos(x, y)
+                    if action == "right_click":
+                        user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+                        user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
                     else:
-                        raise ToolExecutionError(f"Tasto non supportato: {raw_key}", code="unsupported_key")
-                for vk in vks:
-                    user32.keybd_event(vk, 0, 0, 0)
-                for vk in reversed(vks):
+                        clicks = 2 if action == "double_click" else 1
+                        for _ in range(clicks):
+                            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                            if clicks == 2:
+                                time.sleep(0.06)
+                    return {"action": action, "x": x, "y": y}
+
+                if action == "scroll":
+                    delta = max(-2400, min(2400, int(args.get("delta") or -120)))
+                    user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+                    return {"action": action, "delta": delta}
+
+                if action == "drag":
+                    x, y, tx, ty = int(args["x"]), int(args["y"]), int(args["to_x"]), int(args["to_y"])
+                    user32.SetCursorPos(x, y)
+                    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                    try:
+                        steps = 12
+                        for i in range(1, steps + 1):
+                            if self._ks.is_active:
+                                raise ToolExecutionError("Drag interrotto dal Kill Switch.", code="kill_switch_active")
+                            nx = int(x + (tx - x) * (i / steps))
+                            ny = int(y + (ty - y) * (i / steps))
+                            user32.SetCursorPos(nx, ny)
+                            time.sleep(0.015)
+                    finally:
+                        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    return {"action": action, "from": [x, y], "to": [tx, ty]}
+
+                if action in {"hotkey", "select_all", "copy", "paste"}:
+                    if action == "select_all":
+                        keys_list = ["ctrl", "a"]
+                    elif action == "copy":
+                        keys_list = ["ctrl", "c"]
+                    elif action == "paste":
+                        keys_list = ["ctrl", "v"]
+                    else:
+                        keys_list = [str(k) for k in args["keys"]]
+                    vks: list[int] = []
+                    for raw_key in keys_list:
+                        k = str(raw_key).strip().lower()
+                        if k in _HOTKEY_MAP:
+                            vks.append(_HOTKEY_MAP[k])
+                        elif len(k) == 1 and k.isascii() and k.isalnum():
+                            vks.append(ord(k.upper()))
+                        else:
+                            raise ToolExecutionError(f"Tasto non supportato: {raw_key}", code="unsupported_key")
+                    for vk in vks:
+                        user32.keybd_event(vk, 0, 0, 0)
+                        pressed_vks.append(vk)
+                    return {"action": action, "keys": keys_list}
+
+                # type_text via SendInput Unicode (nessuna esecuzione shell)
+                text = str(args["text"])
+                INPUT_KEYBOARD = 1
+                KEYEVENTF_UNICODE = 0x0004
+
+                class _KEYBDINPUT(ctypes.Structure):
+                    _fields_ = [
+                        ("wVk", ctypes.c_ushort),
+                        ("wScan", ctypes.c_ushort),
+                        ("dwFlags", ctypes.c_ulong),
+                        ("time", ctypes.c_ulong),
+                        ("dwExtraInfo", ctypes.c_void_p),
+                    ]
+
+                class _INPUT_UNION(ctypes.Union):
+                    _fields_ = [("ki", _KEYBDINPUT)]
+
+                class _INPUT(ctypes.Structure):
+                    _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
+
+                for ch in text:
+                    if self._ks.is_active:
+                        raise ToolExecutionError("Digitazione interrotta dal Kill Switch.", code="kill_switch_active")
+                    code = ord(ch)
+                    down = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, None)))
+                    up = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, None)))
+                    user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INPUT))
+                    user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INPUT))
+                return {"action": action, "length": len(text)}
+            finally:
+                for vk in reversed(pressed_vks):
                     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-                return {"action": action, "keys": [str(k) for k in args["keys"]]}
 
-            # type_text via SendInput Unicode (nessuna esecuzione shell)
-            text = str(args["text"])
-            INPUT_KEYBOARD = 1
-            KEYEVENTF_UNICODE = 0x0004
-
-            class _KEYBDINPUT(ctypes.Structure):
-                _fields_ = [
-                    ("wVk", ctypes.c_ushort),
-                    ("wScan", ctypes.c_ushort),
-                    ("dwFlags", ctypes.c_ulong),
-                    ("time", ctypes.c_ulong),
-                    ("dwExtraInfo", ctypes.c_void_p),
-                ]
-
-            class _INPUT_UNION(ctypes.Union):
-                _fields_ = [("ki", _KEYBDINPUT)]
-
-            class _INPUT(ctypes.Structure):
-                _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
-
-            for ch in text:
-                if self._ks.is_active:
-                    raise ToolExecutionError("Digitazione interrotta dal Kill Switch.", code="kill_switch_active")
-                code = ord(ch)
-                down = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, None)))
-                up = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, None)))
-                user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INPUT))
-                user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INPUT))
-            return {"action": action, "length": len(text)}
-
-        data = await asyncio.to_thread(_run)
+        try:
+            data = await asyncio.to_thread(_run)
+        except ToolExecutionError as exc:
+            if exc.code in {"stale_context", "repeated_stale_click"}:
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status="stale_context",
+                    summary=exc.message,
+                    error=exc.message,
+                    error_code=exc.code,
+                )
+            if exc.code == "kill_switch_active":
+                self.release_all_inputs()
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status="kill_switch_active",
+                    summary=exc.message,
+                    error=exc.message,
+                    error_code=exc.code,
+                )
+            raise
         return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Input '{action}' eseguito", data=data)
 
 
@@ -767,30 +867,34 @@ def _resolve_explorer_folder(raw_path: str, path_guard: PathGuard) -> Path:
     cleaned = raw_path.strip()
     if not cleaned:
         raise ToolExecutionError("Parametro 'path' obbligatorio per open_folder.", code="missing_path")
-    alias_key = cleaned.lower()
-    if alias_key in _EXPLORER_FOLDER_ALIASES:
-        home = Path.home()
-        for rel in _EXPLORER_FOLDER_ALIASES[alias_key]:
-            cand = home / rel
-            if cand.is_dir():
-                return cand
-        # Ritorna comunque il percorso standard previsto così l'esito è trasparente.
-        return home / _EXPLORER_FOLDER_ALIASES[alias_key][0]
+    known = resolve_known_folder(cleaned, must_exist=False)
+    if known is not None:
+        return known
     # Qualsiasi percorso esplicito deve superare rigorosamente PathGuard.
     return _require_allowed_path(path_guard, cleaned, mode="list")
 
 
-class AppActionTool(ToolAdapter):
-    """Azioni contestuali sicure su app comuni (Spotify, Chrome/Edge, Discord, Office, Explorer)."""
+_SPOTIFY_ACTIONS = frozenset({"open", "search", "play", "pause", "resume", "next", "prev", "now_playing"})
 
-    def __init__(self, path_guard: PathGuard, kill_switch: KillSwitchController, launcher: WindowsAppLauncher | None = None) -> None:
+
+class AppActionTool(ToolAdapter):
+    """Azioni contestuali sicure su app comuni (Spotify verificabile, Chrome/Edge, Discord, Office, Explorer)."""
+
+    def __init__(
+        self,
+        path_guard: PathGuard,
+        kill_switch: KillSwitchController,
+        launcher: WindowsAppLauncher | None = None,
+        spotify_controller: SpotifyController | None = None,
+    ) -> None:
         self._path_guard = path_guard
         self._ks = kill_switch
         self._launcher = launcher or WindowsAppLauncher()
+        self._spotify = spotify_controller or SpotifyController(launcher=self._launcher, kill_switch=self._ks)
         self._spec = ToolSpec(
             name="os.app_action",
             title="Azioni rapide su applicazioni",
-            description="Esegue azioni sicure: ricerca Spotify, apertura URL HTTPS o ricerca web su Chrome/Edge, bozza Discord (mai invio automatico), documenti Office autorizzati, apertura cartelle in Esplora file.",
+            description="Esegue azioni verificate: ricerca/play/pausa/skip/now_playing su Spotify, apertura URL HTTPS o ricerca web su Chrome/Edge, bozza Discord (mai invio automatico), documenti Office autorizzati, apertura cartelle in Esplora file.",
             category="os",
             read_only=False,
             idempotent=False,
@@ -832,8 +936,11 @@ class AppActionTool(ToolAdapter):
         action = str(args.get("action") or "").strip().lower()
         if app not in {"spotify", "chrome", "edge", "discord", "office", "explorer"}:
             raise ToolExecutionError("Applicazione non supportata per os.app_action.", code="unsupported_app")
-        if app == "spotify" and action not in {"open", "search"}:
-            raise ToolExecutionError("Azioni Spotify valide: open, search.", code="invalid_action")
+        if app == "spotify" and action not in _SPOTIFY_ACTIONS:
+            raise ToolExecutionError(
+                "Azioni Spotify valide: open, search, play, pause, resume, next, prev, now_playing.",
+                code="invalid_action",
+            )
         if app in {"chrome", "edge"} and action not in {"open", "open_url", "search"}:
             raise ToolExecutionError("Azioni browser valide: open, open_url, search.", code="invalid_action")
         if app == "discord" and action not in {"open", "draft_message"}:
@@ -900,21 +1007,71 @@ class AppActionTool(ToolAdapter):
                 data={"app": "explorer", "path": str(target), "pid": proc.pid},
             )
 
-        if app == "spotify" and action == "search":
-            term = _sanitize_search_term(str(args.get("query") or ""))
-            uri = f"spotify:search:{urllib.parse.quote(term)}"
-            if sys.platform != "win32":
+        if app == "spotify" and action in {"search", "play", "pause", "resume", "next", "prev", "now_playing"}:
+            if action == "now_playing":
+                np_res = await self._spotify.now_playing()
+                if np_res.get("ok"):
+                    title = str(np_res.get("title") or "brano sconosciuto")
+                    artist = str(np_res.get("artist") or "")
+                    state_lbl = "in riproduzione" if np_res.get("is_playing") else "in pausa"
+                    summary = f"Spotify ({state_lbl}): {title}" + (f" — {artist}" if artist else "")
+                    return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=summary, data=np_res)
                 return ToolResult(
                     ok=False,
                     tool_name=self.spec.name,
-                    status="unavailable",
-                    summary=f"Ricerca Spotify preparata ma apribile solo su Windows 11 ({uri}).",
-                    error="Eseguire su Windows 11 per aprire Spotify.",
-                    error_code="windows_only",
-                    data={"uri": uri, "query": term},
+                    status=str(np_res.get("status") or "unavailable"),
+                    summary=str(np_res.get("reason") or "Impossibile leggere il brano attivo su Spotify."),
+                    error=str(np_res.get("reason") or "spotify_unavailable"),
+                    error_code="spotify_unavailable",
+                    data=np_res,
                 )
-            os.startfile(uri)  # type: ignore[attr-defined]
-            return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"Aperta ricerca Spotify per '{term}'", data={"uri": uri, "query": term})
+
+            if action in {"pause", "resume", "next", "prev"} or (action == "play" and not _sanitize_search_term(str(args.get("query") or ""))):
+                ctrl_res = await self._spotify.control_playback(action)
+                if ctrl_res.get("verified"):
+                    np = ctrl_res.get("now_playing") or {}
+                    track_info = f" ({np.get('title')})" if isinstance(np, dict) and np.get("title") else ""
+                    return ToolResult(
+                        ok=True,
+                        tool_name=self.spec.name,
+                        status="succeeded",
+                        summary=f"Spotify '{action}' verificato{track_info}.",
+                        data=ctrl_res,
+                    )
+                status_out = "partially_completed" if ctrl_res.get("status") == "partially_completed" else str(ctrl_res.get("status") or "unavailable")
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status=status_out,
+                    summary=str(ctrl_res.get("warning") or ctrl_res.get("error") or f"Azione Spotify '{action}' non verificata."),
+                    error=str(ctrl_res.get("error") or ctrl_res.get("warning") or "spotify_unverified"),
+                    error_code="spotify_unverified",
+                    data=ctrl_res,
+                )
+
+            term = _sanitize_search_term(str(args.get("query") or ""))
+            auto_play = action == "play"
+            sp_res = await self._spotify.search_and_play(term, auto_play=auto_play)
+            if sp_res.get("verified"):
+                np = sp_res.get("now_playing") or sp_res.get("selected") or {}
+                title = str(np.get("title") or term) if isinstance(np, dict) else term
+                artist = str(np.get("artist") or "") if isinstance(np, dict) else ""
+                summary = (
+                    f"Riproduzione avviata e verificata su Spotify: {title}" + (f" — {artist}" if artist else "")
+                    if auto_play
+                    else f"Risultati Spotify verificati per '{term}': {title}"
+                )
+                return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=summary, data=sp_res)
+            status_out = "partially_completed" if sp_res.get("status") == "partially_completed" else str(sp_res.get("status") or "unavailable")
+            return ToolResult(
+                ok=False,
+                tool_name=self.spec.name,
+                status=status_out,
+                summary=str(sp_res.get("warning") or sp_res.get("error") or f"Spotify non ha confermato '{term}'."),
+                error=str(sp_res.get("error") or sp_res.get("warning") or "spotify_unverified"),
+                error_code="spotify_unverified",
+                data=sp_res,
+            )
 
         if app in {"chrome", "edge"} and action in {"open_url", "search"}:
             if action == "search":
@@ -1180,11 +1337,12 @@ def build_computer_autonomy_tools(
     path_guard: PathGuard,
     kill_switch: KillSwitchController,
     launcher: WindowsAppLauncher | None = None,
+    perception_engine: Any | None = None,
 ) -> list[ToolAdapter]:
     active_launcher = launcher or WindowsAppLauncher()
     return [
         ScreenUnderstandingTool(),
-        InputControlTool(kill_switch),
+        InputControlTool(kill_switch, perception_engine=perception_engine),
         ClipboardTool(),
         MediaControlTool(),
         AppActionTool(path_guard, kill_switch, active_launcher),

@@ -67,6 +67,7 @@ class IsolatedBrowserAdapter:
         self._page: Any = None
         self._current_url: str | None = None
         self._open = False
+        self._downloads: list[dict[str, Any]] = []
         self._lock = asyncio.Lock()
 
         if self._kill_switch is not None:
@@ -85,6 +86,14 @@ class IsolatedBrowserAdapter:
     @staticmethod
     def playwright_installed() -> bool:
         return importlib.util.find_spec("playwright") is not None
+
+    def _tab_count(self) -> int:
+        if not self._open or self._context is None:
+            return 0
+        try:
+            return len(self._context.pages)
+        except Exception:
+            return 1 if self._page is not None else 0
 
     def status(self) -> dict[str, Any]:
         browser_kind, browser_path = detect_installed_browser()
@@ -105,9 +114,12 @@ class IsolatedBrowserAdapter:
             "browser_kind": browser_kind,
             "browser_path": browser_path,
             "profile_dir": str(self._profile_dir) if self._profile_dir else None,
+            "downloads_dir": str(self._downloads_dir) if self._downloads_dir else None,
             "profile_isolated": True,
             "session_open": self._open,
             "current_url": self._current_url,
+            "tabs_count": self._tab_count(),
+            "downloads_count": len(self.list_downloads()),
         }
 
     async def open(self, *, headless: bool = False) -> dict[str, Any]:
@@ -138,24 +150,272 @@ class IsolatedBrowserAdapter:
             self._current_url = "about:blank"
             return {"ok": True, "status": "opened", "profile_dir": str(self._profile_dir), "headless": headless}
 
+    async def _dismiss_cookie_banners(self) -> None:
+        """Tenta best-effort di chiudere banner cookie comuni (IT/EN) rifiutando o proseguendo."""
+        if self._page is None:
+            return
+        selectors = (
+            "#W0wltc",  # Google "Rifiuta tutto"
+            "button:has-text('Rifiuta tutto')",
+            "button:has-text('Reject all')",
+            "#onetrust-reject-all-handler",
+            "#CybotCookiebotDialogBodyButtonDecline",
+            "button:has-text('Accetta tutto')",
+            "button:has-text('Accept all')",
+        )
+        for sel in selectors:
+            try:
+                loc = self._page.locator(sel).first
+                if await loc.is_visible(timeout=400):
+                    await loc.click(timeout=1200)
+                    return
+            except Exception:
+                continue
+
     async def navigate(self, url: str) -> dict[str, Any]:
         val = self._policy.validate_url(url)
         if not val.allowed or not val.normalized_url:
-            return {"ok": False, "status": "denied", "error": val.reason, "error_code": val.violation_code}
+            return {"ok": False, "verified": False, "status": "denied", "error": val.reason, "error_code": val.violation_code}
         if not self._open or self._page is None:
             opened = await self.open(headless=True)
             if not opened.get("ok"):
                 return opened
         async with self._lock:
             await self._page.goto(val.normalized_url, wait_until="domcontentloaded", timeout=20000)
+            await self._dismiss_cookie_banners()
             self._current_url = str(self._page.url)
             title = str(await self._page.title())
             text = str(await self._page.inner_text("body"))[:12000]
+            verified = bool(self._current_url.startswith(("https://", "http://")) and (title or text.strip()))
             return {
-                "ok": True,
+                "ok": verified,
+                "verified": verified,
                 "url": self._current_url,
                 "title": title,
                 "text_preview": text,
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+
+    async def search_web(self, query: str, *, engine: str = "duckduckgo", limit: int = 8) -> dict[str, Any]:
+        """Esegue una ricerca reale nel browser isolato, gestisce banner cookie ed estrae risultati verificati."""
+        import urllib.parse
+
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return {"ok": False, "verified": False, "status": "failed", "error": "Query vuota.", "results": []}
+        eng = (engine or "duckduckgo").strip().lower()
+        encoded = urllib.parse.quote_plus(clean_q)
+        if eng == "google":
+            target_url = f"https://www.google.com/search?q={encoded}&hl=it"
+        elif eng == "bing":
+            target_url = f"https://www.bing.com/search?q={encoded}"
+        else:
+            eng = "duckduckgo"
+            target_url = f"https://duckduckgo.com/?q={encoded}"
+
+        val = self._policy.validate_url(target_url)
+        if not val.allowed or not val.normalized_url:
+            return {"ok": False, "verified": False, "status": "denied", "error": val.reason, "results": []}
+        if not self._open or self._page is None:
+            opened = await self.open(headless=True)
+            if not opened.get("ok"):
+                return {**opened, "verified": False, "results": []}
+
+        async with self._lock:
+            await self._page.goto(val.normalized_url, wait_until="domcontentloaded", timeout=20000)
+            await self._dismiss_cookie_banners()
+            self._current_url = str(self._page.url)
+            try:
+                await self._page.wait_for_timeout(1200)
+            except Exception:
+                pass
+            raw_items = await self._page.evaluate(
+                """([maxItems, engineName]) => {
+                    const out = [];
+                    const seen = new Set();
+                    const push = (title, url, snippet) => {
+                        const t = (title || '').trim();
+                        const u = (url || '').trim();
+                        if (!t || !u || !u.startsWith('http') || seen.has(u)) return;
+                        seen.add(u);
+                        out.push({ title: t.slice(0, 200), url: u.slice(0, 500), snippet: (snippet || '').trim().slice(0, 400), engine: 'browser_' + engineName });
+                    };
+                    if (engineName === 'google') {
+                        document.querySelectorAll('div.g, div[data-sokoban-container]').forEach(el => {
+                            if (out.length >= maxItems) return;
+                            const a = el.querySelector('a[href^="http"]');
+                            const h3 = el.querySelector('h3');
+                            const sn = el.querySelector('div[data-sncf], div.VwiC3b');
+                            if (a && h3) push(h3.innerText, a.href, sn ? sn.innerText : '');
+                        });
+                    } else if (engineName === 'bing') {
+                        document.querySelectorAll('li.b_algo').forEach(el => {
+                            if (out.length >= maxItems) return;
+                            const a = el.querySelector('h2 a[href^="http"]');
+                            const sn = el.querySelector('.b_caption p, p');
+                            if (a) push(a.innerText, a.href, sn ? sn.innerText : '');
+                        });
+                    } else {
+                        document.querySelectorAll('article[data-testid="result"], .result').forEach(el => {
+                            if (out.length >= maxItems) return;
+                            const a = el.querySelector('a[data-testid="result-title-a"], a.result__a');
+                            const sn = el.querySelector('[data-result="snippet"], .result__snippet');
+                            if (a) push(a.innerText, a.href, sn ? sn.innerText : '');
+                        });
+                    }
+                    return out.slice(0, maxItems);
+                }""",
+                [max(1, min(15, limit)), eng],
+            )
+            items = raw_items if isinstance(raw_items, list) else []
+            verified = len(items) > 0
+            return {
+                "ok": verified,
+                "verified": verified,
+                "status": "completed" if verified else "no_results",
+                "provider": f"browser_{eng}",
+                "url": self._current_url,
+                "query": clean_q,
+                "count": len(items),
+                "results": items,
+                "error": "" if verified else f"Nessun risultato estratto dalla pagina {eng}.",
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+
+    def list_downloads(self) -> list[dict[str, Any]]:
+        """Restituisce i file realmente presenti nella cartella download isolata del browser."""
+        if self._downloads_dir is None or not self._downloads_dir.is_dir():
+            return list(self._downloads)
+        items: list[dict[str, Any]] = []
+        try:
+            for entry in sorted(self._downloads_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if not entry.is_file() or entry.is_symlink():
+                    continue
+                stat = entry.stat()
+                items.append(
+                    {
+                        "name": entry.name,
+                        "size_bytes": stat.st_size,
+                        "in_progress": entry.suffix.lower() in {".crdownload", ".part", ".tmp"},
+                        "modified_ts": round(stat.st_mtime, 2),
+                    }
+                )
+                if len(items) >= 30:
+                    break
+        except OSError:
+            return list(self._downloads)
+        return items
+
+    async def list_tabs(self) -> dict[str, Any]:
+        if not self._open or self._context is None:
+            return {"ok": True, "session_open": False, "tabs": []}
+        tabs: list[dict[str, Any]] = []
+        for idx, page in enumerate(list(self._context.pages)):
+            try:
+                title = str(await page.title())
+            except Exception:
+                title = ""
+            tabs.append(
+                {
+                    "index": idx,
+                    "url": str(getattr(page, "url", "") or ""),
+                    "title": title,
+                    "active": page is self._page,
+                }
+            )
+        return {"ok": True, "session_open": True, "tabs": tabs}
+
+    async def new_tab(self, url: str | None = None) -> dict[str, Any]:
+        if url:
+            val = self._policy.validate_url(url)
+            if not val.allowed or not val.normalized_url:
+                return {"ok": False, "status": "denied", "error": val.reason, "error_code": val.violation_code}
+            safe_url = val.normalized_url
+        else:
+            safe_url = None
+        if not self._open or self._context is None:
+            opened = await self.open(headless=True)
+            if not opened.get("ok"):
+                return opened
+        async with self._lock:
+            page = await self._context.new_page()
+            self._page = page
+            if safe_url:
+                await page.goto(safe_url, wait_until="domcontentloaded", timeout=20000)
+                await self._dismiss_cookie_banners()
+                self._current_url = str(page.url)
+            else:
+                self._current_url = "about:blank"
+            idx = max(0, len(self._context.pages) - 1)
+            return {"ok": True, "index": idx, "url": self._current_url, "tabs_count": len(self._context.pages)}
+
+    async def switch_tab(self, index: int) -> dict[str, Any]:
+        if not self._open or self._context is None:
+            return {"ok": False, "status": "unavailable", "error": "Sessione browser non aperta."}
+        async with self._lock:
+            pages = list(self._context.pages)
+            if not (0 <= index < len(pages)):
+                return {"ok": False, "status": "failed", "error": f"Indice scheda non valido: {index}."}
+            self._page = pages[index]
+            self._current_url = str(getattr(self._page, "url", "") or "")
+            try:
+                await self._page.bring_to_front()
+            except Exception:
+                pass
+            return {"ok": True, "index": index, "url": self._current_url}
+
+    async def close_tab(self, index: int) -> dict[str, Any]:
+        if not self._open or self._context is None:
+            return {"ok": False, "status": "unavailable", "error": "Sessione browser non aperta."}
+        async with self._lock:
+            pages = list(self._context.pages)
+            if not (0 <= index < len(pages)):
+                return {"ok": False, "status": "failed", "error": f"Indice scheda non valido: {index}."}
+            target = pages[index]
+            await target.close()
+            remaining = list(self._context.pages)
+            self._page = remaining[-1] if remaining else None
+            self._current_url = str(getattr(self._page, "url", "") or "") if self._page else None
+            return {"ok": True, "closed_index": index, "tabs_count": len(remaining), "current_url": self._current_url}
+
+    async def extract_structured_data(self) -> dict[str, Any]:
+        """Estrae titoli, link, tabelle e candidati prezzo reali dalla pagina attiva (tainted=web)."""
+        if not self._open or self._page is None:
+            return {"ok": False, "status": "unavailable", "error": "Sessione browser non aperta.", "tainted": True, "taint_sources": ["web"]}
+        from app.web.research_synthesizer import extract_price_candidates
+
+        async with self._lock:
+            payload = await self._page.evaluate(
+                """() => {
+                    const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
+                        .slice(0, 20)
+                        .map(el => (el.innerText || '').trim())
+                        .filter(Boolean);
+                    const links = Array.from(document.querySelectorAll('a[href^="https://"]'))
+                        .slice(0, 30)
+                        .map(a => ({ text: (a.innerText || '').trim().slice(0, 100), url: a.href.slice(0, 400) }))
+                        .filter(l => l.text);
+                    const tables = Array.from(document.querySelectorAll('table'))
+                        .slice(0, 5)
+                        .map(tbl => Array.from(tbl.querySelectorAll('tr')).slice(0, 20).map(tr =>
+                            Array.from(tr.querySelectorAll('th, td')).slice(0, 8).map(c => (c.innerText || '').trim().slice(0, 80))
+                        ));
+                    const bodyText = (document.body ? document.body.innerText : '').slice(0, 10000);
+                    return { title: document.title || '', url: location.href || '', headings, links, tables, bodyText };
+                }"""
+            )
+            body_text = str((payload or {}).get("bodyText") or "")
+            prices = extract_price_candidates(body_text, limit=12)
+            return {
+                "ok": True,
+                "url": str((payload or {}).get("url") or self._current_url or ""),
+                "title": str((payload or {}).get("title") or ""),
+                "headings": (payload or {}).get("headings") or [],
+                "links": (payload or {}).get("links") or [],
+                "tables": (payload or {}).get("tables") or [],
+                "price_candidates": prices,
                 "tainted": True,
                 "taint_sources": ["web"],
             }

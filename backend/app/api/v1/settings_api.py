@@ -70,10 +70,16 @@ def _apply_live_settings(request: Request, saved: dict[str, Any], patch: dict[st
     perm_mgr = getattr(request.app.state, "permission_manager", None)
     if perm_mgr is not None:
         sec = saved.get("security") if isinstance(saved.get("security"), dict) else {}
+        sec_patch = patch.get("security") if isinstance(patch.get("security"), dict) else {}
+        update_roots = (
+            list(sec.get("allowed_roots") or [])
+            if ("allowed_roots" in patch or "allowed_roots" in sec_patch)
+            else None
+        )
         perm_mgr.configure(
             internet_enabled=bool(sec.get("internet_enabled", saved.get("internet", False))),
             approval_ttl_seconds=int(sec.get("approval_ttl_seconds", 300)),
-            allowed_roots=list(sec.get("allowed_roots") or []),
+            allowed_roots=update_roots,
             default_confirmations=bool(saved.get("confirmations", True)),
             autonomy_mode=str(saved.get("autonomy_mode", "balanced")) if "autonomy_mode" in patch else None,
         )
@@ -89,9 +95,19 @@ def _apply_live_settings(request: Request, saved: dict[str, Any], patch: dict[st
         )
 
     ww = getattr(request.app.state, "wake_word_engine", None)
-    if ww is not None and "wake_word_threshold" in patch:
+    if ww is not None and any(
+        k in patch for k in ("wake_word_threshold", "wake_word_confirmation_frames", "wake_word_noise_floor")
+    ):
         try:
-            ww.configure(threshold=float(saved.get("wake_word_threshold", 0.35)))
+            ww.configure(
+                threshold=float(saved.get("wake_word_threshold", 0.35)) if "wake_word_threshold" in patch else None,
+                confirmation_frames=int(saved.get("wake_word_confirmation_frames", 2))
+                if "wake_word_confirmation_frames" in patch
+                else None,
+                noise_floor_rms=float(saved.get("wake_word_noise_floor", 0.008))
+                if "wake_word_noise_floor" in patch
+                else None,
+            )
         except (TypeError, ValueError):
             pass
 

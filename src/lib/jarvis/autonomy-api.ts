@@ -383,6 +383,8 @@ export interface ComputerStatusDto {
     playwright_installed?: boolean;
     session_open?: boolean;
     current_url?: string | null;
+    tabs_count?: number;
+    downloads_count?: number;
   };
   tools: Array<{
     name: string;
@@ -394,6 +396,8 @@ export interface ComputerStatusDto {
     reason: string;
   }>;
   pending_approvals: number;
+  perception_available?: boolean;
+  scheduled_count?: number;
 }
 
 export function computeTaskProgress(task: Pick<PersistentTaskDto, "status" | "steps">): number {
@@ -558,4 +562,28 @@ export function markAllProactiveRead(endpoint: string) {
   return authedJson<{ updated: number }>(endpoint, "/api/v1/proactive/events/read-all", {
     method: "POST",
   });
+}
+
+export interface ScheduledItemDto {
+  id: string;
+  kind: "timer" | "reminder" | "download_watch" | "task_monitor" | string;
+  title: string;
+  status: string;
+  due_at: string | null;
+  created_at: string;
+  fired_at: string | null;
+  payload?: Record<string, unknown>;
+}
+
+export function fetchScheduledItems(endpoint: string, status?: string, limit = 50) {
+  const qs = status ? `?status=${encodeURIComponent(status)}&limit=${limit}` : `?limit=${limit}`;
+  return authedJson<{ items: ScheduledItemDto[] }>(endpoint, `/api/v1/proactive/scheduled${qs}`);
+}
+
+export function cancelScheduledItem(endpoint: string, itemId: string) {
+  return authedJson<{ item: ScheduledItemDto }>(
+    endpoint,
+    `/api/v1/proactive/scheduled/${encodeURIComponent(itemId)}`,
+    { method: "DELETE" },
+  );
 }

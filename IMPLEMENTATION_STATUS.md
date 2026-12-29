@@ -1,7 +1,7 @@
 # JARVIS v0.4.0 — Stato di Implementazione (F1–F7)
 
-> Versione pubblica corrente: **`0.4.5`** (bump da **`0.4.4`** con *Universal Reasoning, Adaptive Computer Autonomy, Persistent Intelligence & Voice Sync Fix*).  
-> Ultimo aggiornamento: preparazione release **`v0.4.5`**.
+> Versione pubblica corrente: **`0.5.0`** (bump da **`0.4.6`** con *Capri-Inspired Advanced Intelligence & Universal Computer Autonomy* — implementazione clean-room indipendente).  
+> Ultimo aggiornamento: preparazione release **`v0.5.0`**.
 
 ## Legenda stati
 - **IMPLEMENTED**: codice sorgente scritto e integrato nel workspace.
@@ -140,6 +140,17 @@
 - **Permessi persistenti & persistenza atomica impostazioni/voce**: `DIRECT_USER_CHAT_ALLOWLIST` estesa ai read-only sicuri con `PathGuard` (`fs.list`, `fs.read`, `fs.search`, `fs.find_duplicates`, `dev.inspect`, `dev.git_status`, `dev.git_diff`); `autonomy_mode` (`conservative`/`balanced`/`autonomous`) e `persistent` grant solo `LOW`/`MEDIUM`/`user_ui` (mai `HIGH`, `shell`, `security`, `tainted`); validatori `wake_word_threshold` e `follow_up_window_s` in `settings_store.py`; `fsync` in `save_persisted_voice_config()`; fallback da `app_settings.json` se `voice.json` è assente o vuoto; preservazione microfono temporaneamente scollegato e campo `follow_up_window_s` in `voice-settings-panel.tsx`.
 - **Nuovi test**: `backend/tests/test_v045_reasoning_and_persistence.py`.
 - **Limiti noti**: nessun selettore UI ancora dedicato per `autonomy_mode` in `autonomy-panel.tsx`; qualità semantica con Ollama reale e test E2E su Windows 11 restano PENDING dopo push/tag `v0.4.5`.
+
+## Release `v0.4.6` — Universal Execution Reliability, Real Multi-Provider Search, Known Folders PathGuard, Verified Spotify Control & Wake Word Reliability
+- **Versione coerente `0.4.6`**: aggiornati `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `backend/pyproject.toml`, `backend/app/__init__.py`, `src/components/jarvis/shell.tsx`, `src/components/jarvis/agents.tsx`, `src/components/jarvis/tasks.tsx`, `src/lib/jarvis/store.tsx`, `.github/workflows/windows-release.yml`. Preservati intatti `vite.config.ts`, `bun.lock`, devDependencies `@lovable.dev/*`, migrazione DB v4 e release notes storiche.
+- **Documentazione release**: `docs/RELEASE_NOTES_v0.4.6.md`.
+- **Execution Engine verificato**: `ExecutionOutcome` esteso con `stage`, `verified`, `evidence`, `canonical_status` (`completed`/`partially_completed`/`failed`/`awaiting_approval`/`unavailable`) e `verify_tool_result()` in `universal_computer.py`; prompt anti-allucinazione e rimozione gergo interno in `chat.py` e `chat_actions.py`.
+- **Ricerca web reale multi-provider**: `search_provider.py` riscritto con catena `SearXNG -> DDG HTML -> DDG Lite -> Browser isolato Playwright -> Wikipedia API (it/en)`; mai `ok=True` su 0 risultati; `browser_adapter.py` con chiusura banner cookie e `search_web()`; `active_browser` collegato in `main.py`.
+- **Windows Known Folders & PathGuard pulito**: nuovo `windows_paths.py` (`SHGetKnownFolderPath` -> Registro `User Shell Folders` -> OneDrive/env -> `Path.home()`), radici utente sicure di default in `main.py`, fix clobber `allowed_roots=[]` in `settings_api.py`, errori italiani chiari senza leak `Path Guard` in `fs_tools.py` e `computer_autonomy.py`.
+- **Spotify Control verificabile**: nuovo `spotify_control.py` integrato in `AppActionTool` (Windows Media Session GSMTC + optional `SPOTIFY_ACCESS_TOKEN` Web API + `score_track_match()`); fallback URI desktop onesto (`partially_completed`/`verified=False` se non confermato).
+- **Wake Word «Jarvis» potenziata**: preprocessing PCM s16le (rimozione DC offset, normalizzazione solo parlato), calibrazione rumore ambiente persistita (`POST /voice/wakeword/calibrate`), conferma multi-frame (`wake_word_confirmation_frames`), trasparenza `model_target` (`hey_jarvis` vs `jarvis_custom`), hook `set_secondary_verifier()`, `echoCancellation`/`noiseSuppression`/`autoGainControl: false`, resampling anti-aliasing 2-tap + interpolazione lineare, pre-roll 1 chunk e meter segnale live in `voice-settings-panel.tsx`.
+- **Nuovi test**: `backend/tests/test_v046_reliability.py`.
+- **Limiti noti**: nessun modello italiano `jarvis.onnx` custom bundled; `SPOTIFY_ACCESS_TOKEN` opzionale; selettore UI `autonomy_mode` ancora assente; test E2E su Windows 11, Ollama reale, Spotify desktop e microfono fisico restano PENDING.
 
 ## Open Items & Toolchain Limits
 - Nessuna directory `.git` presente nel container: nessuna operazione di commit/push/tag/release GitHub è stata eseguita né simulata.

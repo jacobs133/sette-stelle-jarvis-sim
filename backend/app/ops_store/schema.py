@@ -14,7 +14,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-OPERATIONS_SCHEMA_VERSION = 4
+OPERATIONS_SCHEMA_VERSION = 5
 
 
 def utc_now_iso() -> str:
@@ -142,8 +142,46 @@ def apply_operations_migrations(
         )
         conn.commit()
 
+    if 5 not in applied:
+        if _has_existing_tables(conn):
+            backup_operations_db(
+                conn, db_path=db_path, label="pre_ops_v5", backup_dir=backup_dir
+            )
+        _apply_v5_monitoring_schema(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+            (5, utc_now_iso(), "Estensioni v0.5.0: scheduled_items (timer/promemoria/download watcher) e stage/evidence su task_steps"),
+        )
+        conn.commit()
+
     latest_row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
     return int(latest_row["v"] if isinstance(latest_row, sqlite3.Row) else latest_row[0] or 0)
+
+
+def _apply_v5_monitoring_schema(conn: sqlite3.Connection) -> None:
+    """Migrazione v5 non distruttiva per timer/promemoria persistenti, monitoraggio download e stage/evidence."""
+    _ensure_column(conn, "task_steps", "stage", "TEXT")
+    _ensure_column(conn, "task_steps", "evidence", "TEXT")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS scheduled_items (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('timer', 'reminder', 'download_watch', 'task_monitor')),
+            title TEXT NOT NULL,
+            message TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'triggered', 'cancelled', 'completed')),
+            due_at TEXT,
+            target_ref TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            triggered_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_scheduled_items_status_due
+            ON scheduled_items(status, due_at ASC);
+        """
+    )
 
 
 def _apply_v4_agent_orchestration_schema(conn: sqlite3.Connection) -> None:

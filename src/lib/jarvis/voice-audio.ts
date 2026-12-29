@@ -475,6 +475,7 @@ export class ProgressiveAudioPlayer {
 
 export interface WakeWordChunkMeta {
   level: number;
+  audioRms: number;
   sourceSampleRate: number;
   deviceLabel: string;
 }
@@ -482,7 +483,8 @@ export interface WakeWordChunkMeta {
 /**
  * Ascoltatore leggero in memoria per la Wake Word locale «Jarvis»:
  * campiona il microfono, ricampiona in modo continuo (fase preservata) a 16 kHz mono PCM s16le
- * ed emette chunk regolari. Nessun audio viene salvato su disco e le tracce vengono rilasciate su stop().
+ * con filtro passa-basso anti-aliasing e interpolazione lineare, ed emette chunk regolari.
+ * Nessun audio viene salvato su disco e le tracce vengono rilasciate su stop().
  */
 export class WakeWordListener {
   private stream: MediaStream | null = null;
@@ -494,6 +496,7 @@ export class WakeWordListener {
   private pendingSamples = 0;
   private resampleCarry: Float32Array = new Float32Array(0);
   private resamplePos = 0;
+  private prevLowpassSample = 0;
   private active = false;
   private _sampleRate = TARGET_SAMPLE_RATE;
   private _deviceLabel = "";
@@ -515,22 +518,37 @@ export class WakeWordListener {
     const total = this.resampleCarry.length + input.length;
     const merged = new Float32Array(total);
     merged.set(this.resampleCarry, 0);
-    merged.set(input, this.resampleCarry.length);
+
+    // Filtro anti-aliasing passa-basso a 2 tap (solo durante downsampling) prima dell'interpolazione lineare.
+    if (ratio > 1.05) {
+      let prev = this.prevLowpassSample;
+      for (let i = 0; i < input.length; i += 1) {
+        const cur = input[i] ?? 0;
+        const filtered = 0.5 * (prev + cur);
+        merged[this.resampleCarry.length + i] = filtered;
+        prev = cur;
+      }
+      this.prevLowpassSample = prev;
+    } else {
+      merged.set(input, this.resampleCarry.length);
+      if (input.length > 0) {
+        this.prevLowpassSample = input[input.length - 1] ?? 0;
+      }
+    }
 
     const outSamples: number[] = [];
     let pos = this.resamplePos;
-    while (pos + ratio <= merged.length) {
-      const start = Math.floor(pos);
-      const end = Math.min(merged.length, Math.max(start + 1, Math.floor(pos + ratio)));
-      let acc = 0;
-      for (let j = start; j < end; j += 1) {
-        acc += merged[j] ?? 0;
-      }
-      outSamples.push(Math.max(-1, Math.min(1, acc / (end - start))));
+    while (pos + 1 < merged.length) {
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = merged[idx] ?? 0;
+      const s1 = merged[idx + 1] ?? s0;
+      const interp = s0 + (s1 - s0) * frac;
+      outSamples.push(Math.max(-1, Math.min(1, interp)));
       pos += ratio;
     }
 
-    const consume = Math.floor(pos);
+    const consume = Math.max(0, Math.floor(pos));
     this.resampleCarry = merged.slice(consume);
     this.resamplePos = pos - consume;
 
@@ -556,9 +574,9 @@ export class WakeWordListener {
     const cleanedDeviceId = options?.deviceId?.trim();
     const preferredConstraints: MediaTrackConstraints = {
       channelCount: 1,
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: true,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: false,
     };
     if (cleanedDeviceId) {
       preferredConstraints.deviceId = { ideal: cleanedDeviceId };
@@ -599,6 +617,7 @@ export class WakeWordListener {
     this.pendingSamples = 0;
     this.resampleCarry = new Float32Array(0);
     this.resamplePos = 0;
+    this.prevLowpassSample = 0;
 
     processor.onaudioprocess = (event: AudioProcessingEvent) => {
       if (!this.active) return;
@@ -630,11 +649,13 @@ export class WakeWordListener {
         off += arr.length;
       }
 
-      const level = Math.min(1, Math.sqrt(sum / Math.max(1, totalLen)) * 4.5);
+      const audioRms = Math.sqrt(sum / Math.max(1, totalLen));
+      const level = Math.min(1, audioRms * 4.5);
       const pcm = this.resampleContinuous(merged, sampleRate);
       if (pcm.byteLength >= 640) {
         onChunk(pcm, level, {
           level,
+          audioRms,
           sourceSampleRate: sampleRate,
           deviceLabel: this._deviceLabel,
         });
@@ -659,6 +680,7 @@ export class WakeWordListener {
     this.pendingSamples = 0;
     this.resampleCarry = new Float32Array(0);
     this.resamplePos = 0;
+    this.prevLowpassSample = 0;
     try {
       this.processor?.disconnect();
       this.source?.disconnect();

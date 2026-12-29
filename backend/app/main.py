@@ -41,6 +41,7 @@ from app.services.chat_actions import ChatActionBridge
 from app.settings_store import AppSettingsStore
 from app.tools.app_launcher import WindowsAppLauncher
 from app.tools.computer_autonomy import build_computer_autonomy_tools
+from app.tools.computer_perception import ComputerPerceptionEngine
 from app.tools.dev_tools import build_dev_tools
 from app.tools.engine import ToolExecutionEngine
 from app.tools.fs_tools import build_fs_tools
@@ -177,8 +178,12 @@ def create_app(
             publish_event=False,
         )
 
+    from app.tools.windows_paths import default_user_allowed_roots
+
+    configured_roots = list(sec_cfg.get("allowed_roots") or [])
+    effective_roots = configured_roots if configured_roots else default_user_allowed_roots()
     active_path_guard = PathGuard(
-        allowed_roots=list(sec_cfg.get("allowed_roots") or []),
+        allowed_roots=effective_roots,
         denied_paths=default_protected_paths(active_settings.resolve_data_dir()),
     )
     active_permission_manager = PermissionManager(
@@ -275,15 +280,21 @@ def create_app(
     resolved_data_dir = active_settings.resolve_data_dir()
     active_hw_monitor = getattr(active_router, "_hardware_monitor", None) or LocalHardwareMonitor()
     active_app_launcher = WindowsAppLauncher()
+    active_perception = ComputerPerceptionEngine()
     active_tool_registry = ToolRegistry()
     for _tool in build_fs_tools(active_path_guard):
         active_tool_registry.register(_tool)
     for _tool in build_system_tools(active_hw_monitor, active_kill_switch, launcher=active_app_launcher):
         active_tool_registry.register(_tool)
-    for _tool in build_computer_autonomy_tools(active_path_guard, active_kill_switch, launcher=active_app_launcher):
+    for _tool in build_computer_autonomy_tools(
+        active_path_guard,
+        active_kill_switch,
+        launcher=active_app_launcher,
+        perception_engine=active_perception,
+    ):
         active_tool_registry.register(_tool)
     active_tool_registry.register(PowerShellTool(active_kill_switch))
-    active_tool_registry.register(WindowsUiAutomationTool())
+    active_tool_registry.register(WindowsUiAutomationTool(active_perception))
     for _tool in build_dev_tools(active_path_guard, active_kill_switch):
         active_tool_registry.register(_tool)
     for _tool in build_memory_tools(active_memory):
@@ -301,17 +312,21 @@ def create_app(
     # F4: Web Intelligence & Isolated Browser
     active_web_policy = WebPolicy()
     active_web_fetch = SafeWebFetchClient(policy=active_web_policy)
-    active_web_search = SearXNGSearchProvider(base_url=str(sec_cfg.get("searxng_url") or ""))
     active_browser = IsolatedBrowserAdapter(
         data_dir=resolved_data_dir,
         policy=active_web_policy,
         kill_switch=active_kill_switch,
+    )
+    active_web_search = SearXNGSearchProvider(
+        base_url=str(sec_cfg.get("searxng_url") or ""),
+        browser_adapter=active_browser,
     )
     active_action_bridge = ChatActionBridge(
         tool_engine=active_tool_engine,
         permission_manager=active_permission_manager,
         web_search_provider=active_web_search,
         web_fetch_client=active_web_fetch,
+        browser_adapter=active_browser,
         kill_switch=active_kill_switch,
         tool_registry=active_tool_registry,
         model_provider=active_provider,
@@ -332,10 +347,14 @@ def create_app(
     # F6: Wake Word locale CPU («Jarvis»), Turn Manager (3 modalità) & Proactivity
     wake_models_dir = (resolved_data_dir / "voice_models" / "wakeword") if resolved_data_dir is not None else None
     persisted_ww_threshold = float(consolidated_values.get("wake_word_threshold", 0.35))
+    persisted_ww_confirm_frames = int(consolidated_values.get("wake_word_confirmation_frames", 2))
+    persisted_ww_noise_floor = float(consolidated_values.get("wake_word_noise_floor", 0.008))
     persisted_follow_up_s = float(consolidated_values.get("follow_up_window_s", 18.0))
     active_wake_word = LocalWakeWordEngine(
         models_dir=wake_models_dir,
         threshold=persisted_ww_threshold,
+        confirmation_frames=persisted_ww_confirm_frames,
+        noise_floor_rms=persisted_ww_noise_floor,
     )
     active_turn_manager = VoiceTurnManager(
         mode=active_settings.voice_mode,
@@ -354,6 +373,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         retry_task: asyncio.Task[object] | None = None
+        scheduler_task: asyncio.Task[object] | None = None
         runtime_session_id = ""
         try:
             interrupted = await asyncio.to_thread(
@@ -399,6 +419,26 @@ def create_app(
                     )
 
             retry_task = asyncio.create_task(_startup_retry())
+
+        async def _proactive_scheduler_loop() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(15.0)
+                    if active_kill_switch.is_active:
+                        continue
+                    await asyncio.to_thread(
+                        active_proactive.poll_due_items,
+                        browser_adapter=active_browser,
+                    )
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    logger.warning(
+                        "Ciclo di verifica timer/monitoraggi proattivi non riuscito",
+                        extra={"event": "proactive_scheduler_error"},
+                    )
+
+        scheduler_task = asyncio.create_task(_proactive_scheduler_loop())
         try:
             yield
         finally:
@@ -407,6 +447,12 @@ def create_app(
                 {"instance_id": active_auth.instance_id},
             )
             active_event_bus.close()
+            if scheduler_task is not None and not scheduler_task.done():
+                scheduler_task.cancel()
+                try:
+                    await scheduler_task
+                except asyncio.CancelledError:
+                    pass
             if retry_task is not None and not retry_task.done():
                 retry_task.cancel()
             await active_browser.close()
@@ -452,6 +498,7 @@ def create_app(
     app.state.tool_registry = active_tool_registry
     app.state.tool_engine = active_tool_engine
     app.state.app_launcher = active_app_launcher
+    app.state.perception_engine = active_perception
     app.state.web_policy = active_web_policy
     app.state.web_fetch_client = active_web_fetch
     app.state.web_search_provider = active_web_search

@@ -49,6 +49,7 @@ export function VoiceSettingsPanel() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [verifyingWake, setVerifyingWake] = useState(false);
+  const [calibratingWake, setCalibratingWake] = useState(false);
   const [thresholdDraft, setThresholdDraft] = useState<number | null>(null);
   const [installingKey, setInstallingKey] = useState<string | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -214,6 +215,44 @@ export function VoiceSettingsPanel() {
     } catch (error) {
       toast.error(
         error instanceof Error ? error.message : "Errore aggiornamento soglia Wake Word.",
+      );
+    }
+  }
+
+  async function handleCalibrateNoise(reset = false) {
+    if (!backendReady) return;
+    setCalibratingWake(true);
+    try {
+      const res = await voice.calibrateWakeWord({ reset });
+      await loadAll();
+      if (res.ok) {
+        toast.success(
+          res.message ||
+            (reset ? "Calibrazione rumore ambiente ripristinata." : "Rumore ambiente calibrato."),
+        );
+      } else {
+        toast.error(res.message || "Calibrazione non riuscita.");
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Errore calibrazione rumore ambiente.");
+    } finally {
+      setCalibratingWake(false);
+    }
+  }
+
+  async function handleConfirmationFramesChange(frames: number) {
+    if (!backendReady) return;
+    const clamped = Math.max(1, Math.min(5, Math.round(frames)));
+    try {
+      const updated = await updateVoiceMode(settings.endpoint, {
+        wake_word_confirmation_frames: clamped,
+      });
+      setSessionState(updated);
+      await voice.refreshWakeWordStatus();
+      toast.success(`Frame di conferma Wake Word: ${clamped}`);
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Errore aggiornamento frame di conferma.",
       );
     }
   }
@@ -427,6 +466,30 @@ export function VoiceSettingsPanel() {
                       <button
                         type="button"
                         className="button outlined"
+                        disabled={calibratingWake || verifyingWake || saving}
+                        onClick={() => void handleCalibrateNoise(false)}
+                      >
+                        {calibratingWake ? (
+                          <>
+                            <Loader2 size={13} className="animate-spin" /> Calibrazione…
+                          </>
+                        ) : (
+                          "Calibra rumore ambiente"
+                        )}
+                      </button>
+                      {(sessionState.wake_word.calibration_samples ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          className="button outlined"
+                          disabled={calibratingWake || saving}
+                          onClick={() => void handleCalibrateNoise(true)}
+                        >
+                          Ripristina
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="button outlined"
                         disabled={verifyingWake || saving}
                         onClick={() => void handleVerifyWakeWord()}
                       >
@@ -440,6 +503,23 @@ export function VoiceSettingsPanel() {
                           </>
                         )}
                       </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="muted">Livello segnale microfono</span>
+                      <strong>
+                        {Math.round(voice.micLevel * 100)}%
+                        {voice.wakeDiagnostics.lastAudioRms > 0
+                          ? ` · RMS ${voice.wakeDiagnostics.lastAudioRms.toFixed(4)} · SNR ${voice.wakeDiagnostics.lastSnrDb.toFixed(1)} dB`
+                          : ""}
+                      </strong>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded bg-border/60">
+                      <div
+                        className="h-full bg-emerald-400 transition-all duration-75"
+                        style={{ width: `${Math.min(100, Math.round(voice.micLevel * 100))}%` }}
+                      />
                     </div>
                   </div>
                   <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
@@ -531,6 +611,20 @@ export function VoiceSettingsPanel() {
                         {sessionState.wake_word_enabled ? "ON" : "OFF"}
                       </strong>
                     </div>
+                    <div className="sm:col-span-2">
+                      <span className="muted">Target modello / rumore fondo: </span>
+                      <strong>
+                        {sessionState.wake_word.model_target === "jarvis_custom"
+                          ? "jarvis.onnx personalizzato"
+                          : sessionState.wake_word.model_target === "hey_jarvis"
+                            ? "hey_jarvis (non solo «Jarvis»)"
+                            : "n.d."}{" "}
+                        · RMS fondo {(sessionState.wake_word.noise_floor_rms ?? 0.008).toFixed(4)}
+                        {(sessionState.wake_word.calibration_samples ?? 0) > 0
+                          ? ` (calibrato ×${sessionState.wake_word.calibration_samples})`
+                          : " (predefinito)"}
+                      </strong>
+                    </div>
                   </div>
                   {(sessionState.wake_word.model_labels?.length ?? 0) > 0 && (
                     <p className="muted break-all text-[11px]">
@@ -569,8 +663,44 @@ export function VoiceSettingsPanel() {
                       }
                     />
                   </label>
+                  <label className="setting-field pt-1">
+                    Frame consecutivi di conferma anti-falsi-positivi ·{" "}
+                    {sessionState.wake_word.confirmation_frames ?? 2}
+                    <input
+                      type="range"
+                      aria-label="Frame consecutivi di conferma Wake Word"
+                      min="1"
+                      max="5"
+                      step="1"
+                      defaultValue={sessionState.wake_word.confirmation_frames ?? 2}
+                      key={`ww-confirm-${sessionState.wake_word.confirmation_frames ?? 2}`}
+                      onMouseUp={(e) =>
+                        void handleConfirmationFramesChange(
+                          Number((e.target as HTMLInputElement).value),
+                        )
+                      }
+                      onTouchEnd={(e) =>
+                        void handleConfirmationFramesChange(
+                          Number((e.target as HTMLInputElement).value),
+                        )
+                      }
+                      onKeyUp={(e) =>
+                        void handleConfirmationFramesChange(
+                          Number((e.target as HTMLInputElement).value),
+                        )
+                      }
+                    />
+                  </label>
                   {sessionState.wake_word.custom_model_hint && (
-                    <p className="muted text-[11px]">{sessionState.wake_word.custom_model_hint}</p>
+                    <p
+                      className={
+                        sessionState.wake_word.matches_standalone_jarvis
+                          ? "muted text-[11px]"
+                          : "text-amber-400 text-[11px]"
+                      }
+                    >
+                      {sessionState.wake_word.custom_model_hint}
+                    </p>
                   )}
                   <label className="setting-field pt-1">
                     Finestra conversazionale continua dopo «Jarvis» (secondi) ·{" "}
