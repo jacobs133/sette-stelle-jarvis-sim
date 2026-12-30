@@ -29,6 +29,7 @@ class VoiceTurnManager:
         mode: VoiceMode = "push_to_talk",
         voice_enabled: bool = True,
         mic_enabled: bool = True,
+        push_to_talk_enabled: bool = True,
         wake_word_enabled: bool = False,
         follow_up_window_s: float = 18.0,
         silence_end_ms: int = 900,
@@ -37,6 +38,7 @@ class VoiceTurnManager:
         self._mode: VoiceMode = mode
         self._voice_enabled = voice_enabled
         self._mic_enabled = mic_enabled
+        self._push_to_talk_enabled = bool(push_to_talk_enabled)
         self._wake_word_enabled = wake_word_enabled
         self._follow_up_window_s = max(5.0, min(120.0, float(follow_up_window_s)))
         self._silence_end_ms = max(300, min(5000, int(silence_end_ms)))
@@ -55,7 +57,8 @@ class VoiceTurnManager:
             self._active_until_ts = 0.0
             return
         if self._mode == "push_to_talk":
-            self._state = "idle"
+            # PTT e Wake Word restano indipendenti: se la Wake Word è attiva, lo stato riflette l'ascolto.
+            self._state = "wake_listening" if self._wake_word_enabled else "idle"
             self._active_until_ts = 0.0
         elif self._mode == "wake_word":
             self._state = "wake_listening" if self._wake_word_enabled else "idle"
@@ -70,6 +73,7 @@ class VoiceTurnManager:
         mode: VoiceMode | None = None,
         voice_enabled: bool | None = None,
         mic_enabled: bool | None = None,
+        push_to_talk_enabled: bool | None = None,
         wake_word_enabled: bool | None = None,
         follow_up_window_s: float | None = None,
         silence_end_ms: int | None = None,
@@ -83,6 +87,8 @@ class VoiceTurnManager:
                 self._voice_enabled = bool(voice_enabled)
             if mic_enabled is not None:
                 self._mic_enabled = bool(mic_enabled)
+            if push_to_talk_enabled is not None:
+                self._push_to_talk_enabled = bool(push_to_talk_enabled)
             if wake_word_enabled is not None:
                 self._wake_word_enabled = bool(wake_word_enabled)
             if follow_up_window_s is not None:
@@ -134,7 +140,7 @@ class VoiceTurnManager:
             elif ev == "barge_in":
                 # Interruzione utente mentre JARVIS sta parlando -> torna subito in ascolto.
                 self._state = "active_listening"
-                if self._mode == "wake_word":
+                if self._mode == "wake_word" or self._wake_word_enabled:
                     self._active_until_ts = time.monotonic() + self._follow_up_window_s
                 self._last_trigger = "barge_in"
             elif ev == "finish_speaking":
@@ -145,11 +151,15 @@ class VoiceTurnManager:
                     # Continuità multi-turno: NON serve ripetere «Jarvis» finché la finestra è attiva.
                     self._state = "active_listening"
                     self._active_until_ts = time.monotonic() + self._follow_up_window_s
+                elif self._wake_word_enabled:
+                    # Coesistenza PTT + Wake Word: dopo la risposta torna in ascolto wake word.
+                    self._state = "wake_listening"
+                    self._active_until_ts = 0.0
                 else:
                     self._state = "idle"
                     self._active_until_ts = 0.0
             elif ev == "idle_tick":
-                if self._mode == "wake_word" and self._state == "active_listening":
+                if (self._mode == "wake_word" or self._wake_word_enabled) and self._state == "active_listening":
                     if self._active_until_ts > 0 and time.monotonic() >= self._active_until_ts:
                         self._state = "wake_listening" if self._wake_word_enabled else "idle"
                         self._active_until_ts = 0.0
@@ -159,7 +169,7 @@ class VoiceTurnManager:
 
     def requires_wake_word_now(self) -> bool:
         with self._lock:
-            if self._mode != "wake_word":
+            if not (self._mode == "wake_word" or self._wake_word_enabled):
                 return False
             if self._state == "active_listening":
                 if self._active_until_ts == 0.0 or time.monotonic() < self._active_until_ts:
@@ -168,16 +178,19 @@ class VoiceTurnManager:
 
     def snapshot_locked(self) -> dict[str, Any]:
         remaining = 0.0
-        if self._mode == "wake_word" and self._state == "active_listening" and self._active_until_ts > 0:
+        if (self._mode == "wake_word" or self._wake_word_enabled) and self._state == "active_listening" and self._active_until_ts > 0:
             remaining = max(0.0, self._active_until_ts - time.monotonic())
         return {
             "mode": self._mode,
             "state": self._state,
             "voice_enabled": self._voice_enabled,
             "mic_enabled": self._mic_enabled,
+            "push_to_talk_enabled": self._push_to_talk_enabled,
             "wake_word_enabled": self._wake_word_enabled,
-            "ptt_always_available": bool(self._voice_enabled and self._mic_enabled),
-            "requires_wake_word_now": self._mode == "wake_word" and not (self._state == "active_listening" and remaining > 0),
+            "ptt_always_available": bool(
+                self._voice_enabled and self._mic_enabled and self._push_to_talk_enabled
+            ),
+            "requires_wake_word_now": (self._mode == "wake_word" or self._wake_word_enabled) and not (self._state == "active_listening" and remaining > 0),
             "follow_up_window_s": self._follow_up_window_s,
             "follow_up_remaining_s": round(remaining, 1),
             "silence_end_ms": self._silence_end_ms,

@@ -229,9 +229,11 @@ class ModelRouterService:
         input_mode: InputMode = "text",
         explicit_model_override: str | None = None,
         record_log: bool = True,
+        purpose_hint: str | None = None,
     ) -> RoutingDecision:
         """Esegue classificazione, rilevamento risorse, sync VRAM Ollama e selezione del modello."""
         cfg = self.config
+        norm_purpose = (purpose_hint or "").strip().lower()
         if explicit_model_override and explicit_model_override.strip():
             # Override per singola richiesta ha sempre priorità massima.
             cfg = RouterConfig(
@@ -243,6 +245,17 @@ class ModelRouterService:
                 stickiness_margin=cfg.stickiness_margin,
                 allow_manual_fallback=cfg.allow_manual_fallback,
                 voice_prefer_speed=cfg.voice_prefer_speed,
+            )
+        elif cfg.mode == "auto" and norm_purpose in {"fast", "classification", "extraction"}:
+            cfg = RouterConfig(
+                enabled=cfg.enabled,
+                mode="speed",
+                manual_model=cfg.manual_model,
+                speed_quality_bias=min(cfg.speed_quality_bias, 0.25),
+                keep_loaded_preference=cfg.keep_loaded_preference,
+                stickiness_margin=cfg.stickiness_margin,
+                allow_manual_fallback=cfg.allow_manual_fallback,
+                voice_prefer_speed=True,
             )
 
         task = classify_task(

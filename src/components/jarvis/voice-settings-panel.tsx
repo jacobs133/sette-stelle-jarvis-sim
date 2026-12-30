@@ -92,9 +92,10 @@ export function VoiceSettingsPanel() {
       setCatalog(cat);
       setSessionState(sess);
       setThresholdDraft(null);
-      // Allinea le preferenze vocali nel contesto senza riscrivere su disco o ricreare loadAll.
+      // Allinea tutte le preferenze vocali nel contesto senza riscrivere su disco o ricreare loadAll.
       setSettings((prev) => ({
         ...prev,
+        voiceEnabled: cfg.enabled,
         ttsVoice: cfg.tts_voice,
         voice: cfg.tts_voice,
         ttsSpeed: cfg.tts_speed ?? prev.ttsSpeed,
@@ -104,6 +105,27 @@ export function VoiceSettingsPanel() {
         vadThreshold: cfg.vad_threshold,
         voiceMaxAudioSeconds: cfg.max_audio_seconds ?? prev.voiceMaxAudioSeconds,
         microphoneDeviceId: cfg.microphone_device_id ?? prev.microphoneDeviceId,
+        sttModel: cfg.stt_model ?? prev.sttModel,
+        voiceDevice:
+          cfg.device === "cpu" || cfg.device === "cuda" || cfg.device === "auto"
+            ? cfg.device
+            : prev.voiceDevice,
+        ...(sess
+          ? {
+              micEnabled: sess.mic_enabled,
+              pushToTalkEnabled: sess.push_to_talk_enabled ?? prev.pushToTalkEnabled,
+              wakeWordEnabled: sess.wake_word_enabled,
+              followUpWindowS: sess.follow_up_window_s ?? prev.followUpWindowS,
+              ...(sess.wake_word
+                ? {
+                    wakeWordThreshold: sess.wake_word.threshold ?? prev.wakeWordThreshold,
+                    wakeWordConfirmationFrames:
+                      sess.wake_word.confirmation_frames ?? prev.wakeWordConfirmationFrames,
+                    wakeWordNoiseFloor: sess.wake_word.noise_floor_rms ?? prev.wakeWordNoiseFloor,
+                  }
+                : {}),
+            }
+          : {}),
       }));
     } catch (error) {
       setLoadError(
@@ -127,6 +149,14 @@ export function VoiceSettingsPanel() {
       const updated = await updateVoiceConfig(settings.endpoint, patch);
       setConfig(updated);
       const appPatch: Parameters<typeof updateSettings>[0] = {};
+      if (patch.enabled !== undefined) appPatch.voiceEnabled = updated.enabled;
+      if (patch.stt_model !== undefined) appPatch.sttModel = updated.stt_model;
+      if (
+        patch.device !== undefined &&
+        (updated.device === "cpu" || updated.device === "cuda" || updated.device === "auto")
+      ) {
+        appPatch.voiceDevice = updated.device;
+      }
       if (patch.tts_voice !== undefined) {
         appPatch.ttsVoice = updated.tts_voice;
         appPatch.voice = updated.tts_voice;
@@ -210,6 +240,7 @@ export function VoiceSettingsPanel() {
     try {
       const updated = await updateVoiceMode(settings.endpoint, { wake_word_threshold: clamped });
       setSessionState(updated);
+      setSettings((prev) => ({ ...prev, wakeWordThreshold: clamped }));
       await voice.refreshWakeWordStatus();
       toast.success(`Soglia Wake Word «Jarvis» impostata a ${clamped.toFixed(2)}`);
     } catch (error) {
@@ -248,6 +279,7 @@ export function VoiceSettingsPanel() {
         wake_word_confirmation_frames: clamped,
       });
       setSessionState(updated);
+      setSettings((prev) => ({ ...prev, wakeWordConfirmationFrames: clamped }));
       await voice.refreshWakeWordStatus();
       toast.success(`Frame di conferma Wake Word: ${clamped}`);
     } catch (error) {
@@ -257,10 +289,12 @@ export function VoiceSettingsPanel() {
     }
   }
 
+  const currentVoice = config?.tts_voice ?? settings.ttsVoice ?? "it_IT-paola-medium";
   const voiceChoices = Array.from(
     new Set([
       ...(config?.installed_voices ?? []),
       ...(catalog?.models.filter((m) => m.kind === "tts").map((m) => m.name) ?? []),
+      currentVoice,
       "it_IT-paola-medium",
       "it_IT-riccardo-x_low",
     ]),
@@ -273,6 +307,11 @@ export function VoiceSettingsPanel() {
   const currentMaxSec = config?.max_audio_seconds ?? settings.voiceMaxAudioSeconds;
   const currentMicId = config?.microphone_device_id ?? settings.microphoneDeviceId;
   const currentLang = config?.language ?? settings.voiceLanguage;
+  const currentDevice =
+    config?.device === "cpu" || config?.device === "cuda" || config?.device === "auto"
+      ? config.device
+      : settings.voiceDevice;
+  const currentSttModel = config?.stt_model ?? settings.sttModel ?? "small";
 
   return (
     <Panel
@@ -312,7 +351,7 @@ export function VoiceSettingsPanel() {
               </div>
               <Switch
                 aria-label="Attiva assistente vocale locale"
-                checked={config?.enabled ?? false}
+                checked={config?.enabled ?? settings.voiceEnabled}
                 disabled={saving || loading}
                 onCheckedChange={(enabled) => void applyUpdate({ enabled })}
               />
@@ -328,13 +367,14 @@ export function VoiceSettingsPanel() {
               </div>
               <Switch
                 aria-label="Consenti microfono locale"
-                checked={sessionState?.mic_enabled ?? true}
+                checked={sessionState?.mic_enabled ?? settings.micEnabled}
                 disabled={saving || loading}
                 onCheckedChange={(micEnabled) => {
                   setSaving(true);
                   void updateVoiceMode(settings.endpoint, { mic_enabled: micEnabled })
                     .then(async (updated) => {
                       setSessionState(updated);
+                      setSettings((prev) => ({ ...prev, micEnabled }));
                       if (micEnabled) voice.clearVoiceError();
                       await voice.refreshVoiceHealth();
                       toast.success(
@@ -346,6 +386,75 @@ export function VoiceSettingsPanel() {
                     .catch((err) => {
                       toast.error(
                         err instanceof Error ? err.message : "Errore aggiornamento microfono.",
+                      );
+                    })
+                    .finally(() => setSaving(false));
+                }}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <strong>Push-to-Talk</strong>
+                <p>
+                  Attivazione manuale con il pulsante microfono. Indipendente da Wake Word e
+                  utilizzabile contemporaneamente.
+                </p>
+              </div>
+              <Switch
+                aria-label="Push-to-Talk"
+                checked={sessionState?.push_to_talk_enabled ?? settings.pushToTalkEnabled}
+                disabled={saving || loading}
+                onCheckedChange={(pttEnabled) => {
+                  setSaving(true);
+                  void updateVoiceMode(settings.endpoint, { push_to_talk_enabled: pttEnabled })
+                    .then(async (updated) => {
+                      setSessionState(updated);
+                      setSettings((prev) => ({ ...prev, pushToTalkEnabled: pttEnabled }));
+                      await voice.refreshVoiceHealth();
+                      toast.success(
+                        pttEnabled ? "Push-to-Talk abilitato." : "Push-to-Talk disabilitato.",
+                      );
+                    })
+                    .catch((err) => {
+                      toast.error(
+                        err instanceof Error ? err.message : "Errore aggiornamento Push-to-Talk.",
+                      );
+                    })
+                    .finally(() => setSaving(false));
+                }}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <strong>Wake Word «Jarvis»</strong>
+                <p>
+                  Ascolto locale continuo della parola di attivazione. Resta indipendente da
+                  Push-to-Talk e viene ricordato a ogni riavvio.
+                </p>
+              </div>
+              <Switch
+                aria-label="Wake Word Jarvis"
+                checked={sessionState?.wake_word_enabled ?? settings.wakeWordEnabled}
+                disabled={saving || loading}
+                onCheckedChange={(wakeEnabled) => {
+                  setSaving(true);
+                  void updateVoiceMode(settings.endpoint, { wake_word_enabled: wakeEnabled })
+                    .then(async (updated) => {
+                      setSessionState(updated);
+                      setSettings((prev) => ({ ...prev, wakeWordEnabled: wakeEnabled }));
+                      if (wakeEnabled) voice.clearVoiceError();
+                      await voice.refreshVoiceHealth();
+                      toast.success(
+                        wakeEnabled
+                          ? "Wake Word «Jarvis» abilitata."
+                          : "Wake Word «Jarvis» disabilitata.",
+                      );
+                    })
+                    .catch((err) => {
+                      toast.error(
+                        err instanceof Error ? err.message : "Errore aggiornamento Wake Word.",
                       );
                     })
                     .finally(() => setSaving(false));
@@ -410,13 +519,16 @@ export function VoiceSettingsPanel() {
                       setSaving(true);
                       void updateVoiceMode(settings.endpoint, {
                         mode: nextMode,
-                        voice_enabled: config?.enabled,
-                        wake_word_enabled: nextMode === "wake_word",
+                        voice_enabled: config?.enabled ?? settings.voiceEnabled,
                       })
                         .then(async (updated) => {
                           setSessionState(updated);
                           setConfig((prev) => (prev ? { ...prev, mode: nextMode } : prev));
-                          void updateSettings({ voiceMode: nextMode });
+                          setSettings((prev) => ({
+                            ...prev,
+                            voiceMode: nextMode,
+                            wakeWordEnabled: updated.wake_word_enabled,
+                          }));
                           if (nextMode === "wake_word") voice.clearVoiceError();
                           await voice.refreshVoiceHealth();
                           toast.success(`Modalità vocale: ${item.label}`);
@@ -718,6 +830,7 @@ export function VoiceSettingsPanel() {
                         void updateVoiceMode(settings.endpoint, { follow_up_window_s: sec })
                           .then((updated) => {
                             setSessionState(updated);
+                            setSettings((prev) => ({ ...prev, followUpWindowS: sec }));
                             toast.success(`Finestra continua salvata: ${Math.round(sec)}s`);
                           })
                           .catch((err) => {
@@ -746,7 +859,7 @@ export function VoiceSettingsPanel() {
             <label className="setting-field">
               Modello Whisper (STT locale)
               <Select
-                value={config?.stt_model ?? "small"}
+                value={currentSttModel}
                 onValueChange={(value) => void applyUpdate({ stt_model: value })}
                 disabled={saving}
               >
@@ -766,7 +879,7 @@ export function VoiceSettingsPanel() {
             <label className="setting-field">
               Voce italiana Piper (TTS locale · genere e modello)
               <Select
-                value={config?.tts_voice ?? "it_IT-paola-medium"}
+                value={currentVoice}
                 onValueChange={(value) => void applyUpdate({ tts_voice: value })}
                 disabled={saving}
               >
@@ -933,7 +1046,7 @@ export function VoiceSettingsPanel() {
             <label className="setting-field">
               Dispositivo di calcolo (consigliato: cpu per lasciare la VRAM a Qwen)
               <Select
-                value={config?.device ?? "cpu"}
+                value={currentDevice}
                 onValueChange={(value) =>
                   void applyUpdate({ device: value as "cpu" | "cuda" | "auto" })
                 }

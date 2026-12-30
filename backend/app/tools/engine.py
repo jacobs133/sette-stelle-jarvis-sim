@@ -221,23 +221,48 @@ class ToolExecutionEngine:
             )
             return self._persist_and_emit(res, agent_id=agent_id, task_id=task_id, step_id=step_id, args_redacted=args_redacted)
 
-        # 5) Verifica autorizzazione deterministica tramite PermissionManager + PathGuard.
-        evaluation = self._permissions.evaluate(
-            PermissionRequest(
-                operation=clean_name,
-                target_summary=adapter.target_summary(safe_args),
-                target_path=adapter.target_path(safe_args),
-                actor=actor,
-                agent_id=agent_id,
-                task_id=task_id,
-                args_redacted=args_redacted,
+        # 5) Verifica autorizzazione deterministica tramite PermissionManager + PathGuard (fail-closed).
+        try:
+            evaluation = self._permissions.evaluate(
+                PermissionRequest(
+                    operation=clean_name,
+                    target_summary=adapter.target_summary(safe_args),
+                    target_path=adapter.target_path(safe_args),
+                    actor=actor,
+                    agent_id=agent_id,
+                    task_id=task_id,
+                    args_redacted=args_redacted,
+                    tainted=tainted,
+                    taint_sources=taint_sources,
+                    claimed_risk=claimed_risk,
+                    approval_id=approval_id,
+                    reason=reason,
+                )
+            )
+        except Exception as exc:
+            err_msg = f"Errore valutazione permessi (fail-closed): {type(exc).__name__}"
+            res = ToolResult(
+                ok=False,
+                tool_name=clean_name,
+                status="denied",
+                summary=err_msg,
+                error=redact_secrets(str(exc))[:300] or err_msg,
+                error_code="permission_evaluation_error",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                risk_level="high",
                 tainted=tainted,
                 taint_sources=taint_sources,
-                claimed_risk=claimed_risk,
-                approval_id=approval_id,
-                reason=reason,
             )
-        )
+            self._audit.record(
+                event_type="permission.evaluation_failed",
+                outcome="denied",
+                actor=actor,
+                severity="critical",
+                task_id=task_id,
+                target_summary=clean_name,
+                metadata={"error_type": type(exc).__name__, "agent_id": agent_id},
+            )
+            return self._persist_and_emit(res, agent_id=agent_id, task_id=task_id, step_id=step_id, args_redacted=args_redacted)
 
         if not evaluation.allowed:
             status = "awaiting_approval" if evaluation.requires_ui_confirmation else "denied"
@@ -258,9 +283,25 @@ class ToolExecutionEngine:
             )
             return self._persist_and_emit(res, agent_id=agent_id, task_id=task_id, step_id=step_id, args_redacted=args_redacted)
 
-        # 6) Esecuzione isolata con timeout e cancel event legato al Kill Switch.
+        # 6) Esecuzione isolata con timeout e race immediata contro il cancel event del Kill Switch.
         effective_timeout = max(1.0, min(300.0, float(timeout_s or adapter.spec.default_timeout_s)))
         cancel_ev = self._kill_switch.create_cancel_event()
+        if cancel_ev.is_set() or self._kill_switch.is_active:
+            self._kill_switch.release_cancel_event(cancel_ev)
+            res = ToolResult(
+                ok=False,
+                tool_name=clean_name,
+                status="kill_switch_active",
+                summary="Esecuzione bloccata prima dell'avvio: Kill Switch globale attivo.",
+                error="Disattiva manualmente il Kill Switch dalla UI per riprendere le operazioni.",
+                error_code="kill_switch_active",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                risk_level=evaluation.effective_risk,
+                canonical_path=evaluation.canonical_path,
+                cancelled=True,
+            )
+            return self._persist_and_emit(res, agent_id=agent_id, task_id=task_id, step_id=step_id, args_redacted=args_redacted)
+
         ctx = ToolContext(
             actor=actor,
             agent_id=agent_id,
@@ -273,19 +314,74 @@ class ToolExecutionEngine:
             cancel_event=cancel_ev,
             timeout_s=effective_timeout,
         )
+
+        async def _cleanup_inputs() -> None:
+            release_fn = getattr(adapter, "release_all_inputs", None)
+            if callable(release_fn):
+                try:
+                    maybe = release_fn()
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
+                except Exception:
+                    pass
+
+        exec_task: asyncio.Task[ToolResult] | None = None
+        cancel_task: asyncio.Task[bool] | None = None
         try:
-            result = await asyncio.wait_for(adapter.execute(safe_args, ctx), timeout=effective_timeout)
-            result.duration_ms = int((time.perf_counter() - started) * 1000)
-            result.risk_level = evaluation.effective_risk
-            result.canonical_path = result.canonical_path or evaluation.canonical_path
-            if adapter.spec.produces_taint:
-                merged_sources = tuple(dict.fromkeys([*result.taint_sources, *adapter.spec.produces_taint, *taint_sources]))
-                result.tainted = True
-                result.taint_sources = merged_sources
-            elif tainted:
-                result.tainted = True
-                result.taint_sources = tuple(dict.fromkeys([*result.taint_sources, *taint_sources]))
+            exec_task = asyncio.create_task(adapter.execute(safe_args, ctx))
+            cancel_task = asyncio.create_task(cancel_ev.wait())
+            done, pending = await asyncio.wait(
+                {exec_task, cancel_task},
+                timeout=effective_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if not done:
+                await _cleanup_inputs()
+                result = ToolResult(
+                    ok=False,
+                    tool_name=clean_name,
+                    status="timeout",
+                    summary=f"Timeout dopo {effective_timeout:.1f}s.",
+                    error=f"Il tool '{clean_name}' ha superato il limite di {effective_timeout:.1f}s.",
+                    error_code="tool_timeout",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    risk_level=evaluation.effective_risk,
+                    canonical_path=evaluation.canonical_path,
+                    cancelled=True,
+                )
+            elif cancel_task in done and (exec_task not in done or cancel_ev.is_set()):
+                await _cleanup_inputs()
+                result = ToolResult(
+                    ok=False,
+                    tool_name=clean_name,
+                    status="kill_switch_active",
+                    summary="Esecuzione interrotta dal Kill Switch globale.",
+                    error="Kill Switch attivato durante l'esecuzione del tool.",
+                    error_code="kill_switch_active",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    risk_level=evaluation.effective_risk,
+                    canonical_path=evaluation.canonical_path,
+                    cancelled=True,
+                )
+            else:
+                result = exec_task.result()
+                result.duration_ms = int((time.perf_counter() - started) * 1000)
+                result.risk_level = evaluation.effective_risk
+                result.canonical_path = result.canonical_path or evaluation.canonical_path
+                if adapter.spec.produces_taint:
+                    merged_sources = tuple(dict.fromkeys([*result.taint_sources, *adapter.spec.produces_taint, *taint_sources]))
+                    result.tainted = True
+                    result.taint_sources = merged_sources
+                elif tainted:
+                    result.tainted = True
+                    result.taint_sources = tuple(dict.fromkeys([*result.taint_sources, *taint_sources]))
         except asyncio.TimeoutError:
+            await _cleanup_inputs()
             result = ToolResult(
                 ok=False,
                 tool_name=clean_name,
@@ -299,6 +395,11 @@ class ToolExecutionEngine:
                 cancelled=True,
             )
         except asyncio.CancelledError:
+            await _cleanup_inputs()
+            if exec_task is not None and not exec_task.done():
+                exec_task.cancel()
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
             result = ToolResult(
                 ok=False,
                 tool_name=clean_name,
@@ -324,6 +425,7 @@ class ToolExecutionEngine:
                 canonical_path=evaluation.canonical_path,
             )
         except Exception as exc:
+            await _cleanup_inputs()
             result = ToolResult(
                 ok=False,
                 tool_name=clean_name,

@@ -82,7 +82,8 @@ _MULTISTEP_KEYWORDS = re.compile(
     r"\b(piano completo|pianifica|roadmap|fasi|prima .* poi|passo 1|step 1|"
     r"progetta e implementa|checklist|workflow|procedura completa|dall'inizio alla fine|"
     r"elenco numerato|guida completa|configura tutto|migra|migrazione|step-by-step|end-to-end|"
-    r"passo dopo passo|inoltre.*poi|infine)\b",
+    r"passo dopo passo|inoltre.*poi|infine|e poi|dopo aver|recupera|riprova con|"
+    r"alternativa|automatizza|organizza e|verifica che)\b",
     re.IGNORECASE,
 )
 

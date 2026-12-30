@@ -194,6 +194,45 @@ class ReasoningContext:
     allowed_roots: list[str] = field(default_factory=list)
     recent_tools: list[str] = field(default_factory=list)
     system_hints: dict[str, Any] = field(default_factory=dict)
+    experience_hints: str = ""
+    avoided_strategies: list[dict[str, Any]] = field(default_factory=list)
+
+
+def build_cognitive_stage_trace(
+    *,
+    goal: str,
+    intent_understood: bool = True,
+    context_loaded: bool = False,
+    missing_info: list[str] | None = None,
+    planned_actions: list[Any] | None = None,
+    outcomes: list[Any] | None = None,
+    permission_blocked: bool = False,
+    final_status: str = "none",
+) -> dict[str, Any]:
+    """Traccia compatta degli 11 stadi cognitivi reali per diagnostica e verifica."""
+    executed_tools = [getattr(o, "tool", "") for o in (outcomes or ()) if getattr(o, "tool", "")]
+    verified_all = bool(outcomes) and all(bool(getattr(o, "verified", False)) for o in (outcomes or ()))
+    recovered = any(getattr(o, "adapted_from", None) for o in (outcomes or ()))
+    return {
+        "goal": (goal or "")[:240],
+        "stages": {
+            "1_request_understanding": "ok" if intent_understood else "unclear",
+            "2_context_memory": "loaded" if context_loaded else "empty",
+            "3_goal_identification": "ok" if bool((goal or "").strip()) else "missing",
+            "4_missing_info_check": "missing" if (missing_info or []) else "complete",
+            "5_planning": f"{len(planned_actions or ())} azioni" if planned_actions else "direct_or_chat",
+            "6_tool_selection": executed_tools[:8],
+            "7_risk_permissions": "awaiting_or_blocked" if permission_blocked else "checked",
+            "8_execution": "executed" if executed_tools else "skipped",
+            "9_observation": "observed" if outcomes else "none",
+            "10_verification_correction": (
+                "verified_after_recovery" if (verified_all and recovered)
+                else ("verified" if verified_all else ("unverified_or_failed" if outcomes else "not_applicable"))
+            ),
+            "11_final_response_status": final_status,
+        },
+        "missing_info": list(missing_info or ()),
+    }
 
 
 @dataclass(slots=True)
@@ -404,16 +443,49 @@ def can_safely_retry(tool_name: str, *, status: str = "", outcome_uncertain: boo
     return True, ""
 
 
+def canonicalize_execution_status(status: str) -> str:
+    """Normalizza qualunque stato operativo in uno stato canonico onesto."""
+    st = (status or "").strip().lower()
+    mapping = {
+        "planned": "planned",
+        "pending": "planned",
+        "awaiting_approval": "awaiting_permission",
+        "awaiting_permission": "awaiting_permission",
+        "waiting_approval": "awaiting_permission",
+        "running": "running",
+        "completed": "succeeded",
+        "succeeded": "succeeded",
+        "ok": "succeeded",
+        "failed": "failed",
+        "denied": "failed",
+        "timeout": "failed",
+        "rate_limited": "failed",
+        "partial": "partially_completed",
+        "partially_completed": "partially_completed",
+        "draft_only": "partially_completed",
+        "stale_context": "needs_review",
+        "needs_review": "needs_review",
+        "unavailable": "needs_review",
+        "impossible": "needs_review",
+        "windows_only": "needs_review",
+        "internet_disabled": "needs_review",
+        "cancelled": "cancelled",
+        "kill_switch_active": "cancelled",
+    }
+    return mapping.get(st, "needs_review")
+
+
 def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tuple[str, str, bool, str]:
     """Valuta in modo indipendente se il risultato di un tool è davvero verificato.
 
     Restituisce ``(status, stage, verified, evidence)`` distinguendo rigorosamente tra:
-    - ``completed`` (evidenza osservata del risultato reale),
-    - ``partially_completed`` (azione avviata ma risultato non ancora confermato),
+    - ``succeeded`` (evidenza osservata del risultato reale),
+    - ``partially_completed`` (azione avviata ma risultato non ancora confermato o sola bozza),
     - ``stale_context`` (UI cambiata rispetto all'osservazione iniziale),
     - ``awaiting_approval`` (bloccata in attesa di conferma GUI),
+    - ``cancelled`` (interrotta da Kill Switch o cancellazione esplicita),
     - ``unavailable`` (funzionalità/risorsa/rete non disponibile),
-    - ``failed`` (errore reale).
+    - ``failed`` (errore reale o permesso negato).
     """
     def _get(obj: Any, key: str, default: Any = None) -> Any:
         if isinstance(obj, dict):
@@ -422,12 +494,18 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tup
 
     raw_status = str(_get(result, "status", "") or "").strip().lower()
     ok = bool(_get(result, "ok", False))
+    cancelled = bool(_get(result, "cancelled", False))
     data = _get(result, "data", result if isinstance(result, dict) else None)
     summary = str(_get(result, "summary", "") or "")
     error = str(_get(result, "error", "") or "")
+    canonical_path = _get(result, "canonical_path", None)
 
+    if cancelled or raw_status in {"cancelled", "kill_switch_active"}:
+        return "cancelled", "cancelled", False, error or summary or "Operazione interrotta."
     if raw_status == "awaiting_approval":
         return "awaiting_approval", "tool_invoked", False, f"In attesa di approvazione GUI ({_get(result, 'approval_id', '')})."
+    if raw_status == "denied":
+        return "failed", "permission_denied", False, error or summary or "Operazione negata dal Permission Manager."
     if raw_status == "stale_context":
         return "stale_context", "result_observed", False, error or summary or "Contesto UI cambiato prima dell'azione."
     if raw_status in {"unavailable", "windows_only", "internet_disabled"}:
@@ -438,10 +516,81 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tup
         return "failed", "action_executed", False, error or summary
 
     # Verifica basata su evidenza concreta in base al tipo di tool
+    if tool_name == "os.open_app":
+        if isinstance(data, dict) and data.get("verified") is True:
+            pid = data.get("pid")
+            target = data.get("app") or args.get("app") or "applicazione"
+            ev = f"Avvio confermato per {target}" + (f" (PID {pid})." if pid else ".")
+            return "succeeded", "task_verified", True, ev
+        return "partially_completed", "action_executed", False, "Avvio richiesto senza conferma osservata del processo o della finestra."
+
+    if tool_name == "os.close_app":
+        if isinstance(data, dict):
+            closed_count = int(data.get("closed_count") or 0)
+            if closed_count > 0:
+                return "succeeded", "task_verified", True, f"Chiusi {closed_count} processi."
+            return "failed", "result_observed", False, "Nessun processo trovato o chiuso."
+        return "partially_completed", "action_executed", False, "Chiusura richiesta senza conteggio processi verificato."
+
+    if tool_name in {"fs.write", "fs.mkdir"}:
+        if isinstance(data, dict):
+            path_ev = data.get("path") or canonical_path or args.get("path")
+            has_bytes = data.get("bytes_written") is not None or data.get("size_bytes") is not None
+            has_created = bool(data.get("created") or data.get("exists") or data.get("written") or path_ev)
+            if path_ev and (tool_name == "fs.mkdir" or has_bytes or has_created):
+                extra = f" ({data.get('bytes_written')} byte)" if data.get("bytes_written") is not None else ""
+                return "succeeded", "task_verified", True, f"Confermato su percorso {path_ev}{extra}."
+        if canonical_path:
+            return "succeeded", "result_observed", True, f"Confermato su percorso {canonical_path}."
+        return "partially_completed", "action_executed", False, "Operazione filesystem segnalata senza conferma del percorso."
+
+    if tool_name == "fs.read":
+        if isinstance(data, dict):
+            has_content = any(
+                k in data and data.get(k) is not None
+                for k in ("content", "text", "preview", "excerpt", "lines")
+            )
+            if has_content:
+                return "succeeded", "task_verified", True, summary[:180] or "Contenuto file letto correttamente."
+        return "partially_completed", "action_executed", False, "Lettura file senza contenuto verificabile restituito."
+
+    if tool_name == "os.ui_automation":
+        if isinstance(data, dict):
+            act = str(args.get("action") or "").lower()
+            if act in {"list_ui_elements", "list_windows", "active_window", "get_bounds"}:
+                return "succeeded", "result_observed", True, summary[:180] or "Stato UI acquisito."
+            if data.get("verified") is False or data.get("foreground_verified") is False or data.get("focused") is False:
+                return "partially_completed", "action_executed", False, str(data.get("warning") or "Azione UI eseguita ma stato finale non confermato.")
+            if any(data.get(k) is True for k in ("verified", "foreground_verified", "focused")):
+                return "succeeded", "task_verified", True, summary[:180] or "Azione UI verificata."
+        return "partially_completed", "action_executed", False, "Azione UI eseguita senza evidenza di verifica."
+
+    if tool_name == "os.input_control":
+        if isinstance(data, dict):
+            act = str(args.get("action") or "").lower()
+            if act == "type_text":
+                txt_len = len(str(args.get("text") or ""))
+                events_sent = int(data.get("events_sent") or 0)
+                if data.get("verified") is True or (txt_len > 0 and events_sent >= txt_len * 2):
+                    return "succeeded", "task_verified", True, f"Digitazione inviata ({events_sent} eventi tastiera)."
+                return "partially_completed", "action_executed", False, f"Digitazione non verificata (events_sent={events_sent}, attesi>={txt_len * 2})."
+            if data.get("verified") is True:
+                return "succeeded", "task_verified", True, summary[:180] or "Input verificato."
+            if data.get("verified") is False:
+                return "partially_completed", "action_executed", False, str(data.get("warning") or "Input inviato senza verifica.")
+        return "partially_completed", "action_executed", False, "Input inviato senza conferma osservata."
+
     if tool_name == "os.app_action":
         app = str(args.get("app") or "").lower()
         act = str(args.get("action") or "").lower()
         if isinstance(data, dict):
+            if data.get("draft_only") is True or (app == "discord" and act == "draft_message"):
+                return "partially_completed", "action_executed", False, "Bozza preparata (invio non eseguito automaticamente)."
+            if app == "office" and act == "open_document":
+                doc_path = data.get("path") or args.get("path")
+                if doc_path and data.get("verified", True):
+                    return "succeeded", "task_verified", True, f"Documento Office aperto: {doc_path}."
+                return "partially_completed", "action_executed", False, "Apertura documento Office senza conferma del percorso."
             if app == "spotify" and act in {"search", "play", "pause", "resume", "next", "prev", "now_playing"}:
                 if data.get("verified"):
                     return "succeeded", "task_verified", True, f"Confermato da {data.get('source', 'spotify')}."
@@ -459,6 +608,26 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tup
             return "succeeded", "task_verified", True, f"{len(items)} risultati reali da {data.get('provider', 'web')}."
         return "failed", "result_observed", False, "Ricerca eseguita ma 0 risultati reali ottenuti."
 
+    if tool_name.startswith("browser."):
+        if isinstance(data, dict):
+            if tool_name in {"browser.open", "browser.close", "browser.list_tabs", "browser.list_downloads", "browser.page_state", "browser.accessibility", "browser.extract", "browser.screenshot", "browser.scroll", "browser.new_tab", "browser.switch_tab", "browser.close_tab"}:
+                if data.get("verified") is False:
+                    return "partially_completed", "action_executed", False, str(data.get("error") or summary or "Stato browser non completamente verificato.")
+                return "succeeded", "result_observed", True, summary[:180] or f"{tool_name} completato (dati web non fidati)."
+            if tool_name == "browser.search":
+                items = data.get("results") or []
+                if len(items) > 0 and data.get("verified", True):
+                    return "succeeded", "task_verified", True, f"{len(items)} risultati reali dal browser isolato (tainted=web)."
+                return "failed", "result_observed", False, "Ricerca browser eseguita ma 0 risultati reali ottenuti."
+            if tool_name == "browser.navigate":
+                if data.get("verified") is True:
+                    return "succeeded", "task_verified", True, f"Navigazione verificata su {data.get('url', '')} (tainted=web)."
+                return "partially_completed", "action_executed", False, "Navigazione avviata ma contenuto non confermato."
+            if tool_name in {"browser.click", "browser.fill", "browser.download", "browser.interact"}:
+                if data.get("verified") is False:
+                    return "partially_completed", "action_executed", False, "Azione browser eseguita ma esito non confermato."
+                return "succeeded", "result_observed", True, summary[:180] or f"{tool_name} eseguito."
+
     if tool_name == "os.media_control" and isinstance(data, dict):
         if args.get("action") == "set_volume" and data.get("ok"):
             return "succeeded", "result_observed", True, f"Volume impostato al {data.get('level')}% ({data.get('method', 'os')})."
@@ -467,6 +636,83 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tup
         return "partially_completed", "action_executed", False, "Tasto media inviato senza lettura di conferma dello stato di riproduzione."
 
     return "succeeded", "result_observed", True, summary[:180]
+
+
+_COMPLETION_CLAIM_RE = re.compile(
+    r"\b(?:ho\s+(?:aperto|creato|chiuso|avviato|scritto|salvato|eliminato|cancellato|scaricato|"
+    r"clicca?to|digitato|impostato|modificato|spostato|rinominato|copiato|riprodotto|messo\s+in\s+pausa|"
+    r"fatto|eseguito|completato|navigato|trovato|letto)|"
+    r"(?:operazione|azione|task|richiesta)\s+(?:completat[ao]|eseguit[ao]|riuscita)|"
+    r"è\s+stato\s+(?:aperto|creato|chiuso|avviato|scritto|salvato|eliminato|eseguito|completato)|"
+    r"i\s+(?:opened|created|closed|started|wrote|saved|deleted|downloaded|clicked|typed|set|completed|executed))\b",
+    re.IGNORECASE,
+)
+
+_HONEST_DISCLAIMER_RE = re.compile(
+    r"\b(?:non\s+(?:sono\s+riuscito|riesco|è\s+stato\s+possibile|posso|è\s+stata?\s+eseguit|è\s+stata?\s+completat|è\s+confermat|verificat)|"
+    r"in\s+attesa\s+di\s+(?:approvazione|conferma)|"
+    r"approvazione\s+gui|"
+    r"kill\s+switch|"
+    r"non\s+disponibile|"
+    r"parzialmente|"
+    r"bozza\s+preparata)\b",
+    re.IGNORECASE,
+)
+
+
+def build_honest_guard_note(reply: str, action_ctx: Any, *, user_message: str = "") -> str:
+    """Rileva dichiarazioni di completamento non supportate dagli esiti reali del backend."""
+    text = (reply or "").strip()
+    if not text or not _COMPLETION_CLAIM_RE.search(text):
+        return ""
+    if _HONEST_DISCLAIMER_RE.search(text):
+        return ""
+
+    outcomes = list(getattr(action_ctx, "outcomes", None) or []) if action_ctx is not None else []
+    blocks = list(getattr(action_ctx, "blocks", None) or []) if action_ctx is not None else []
+    has_kill_switch_block = any("kill switch" in str(b).lower() for b in blocks)
+
+    if has_kill_switch_block:
+        return (
+            "\n\n[Nota di verifica] Il Kill Switch globale era attivo: "
+            "nessuna azione reale sul computer o sul web è stata eseguita."
+        )
+
+    problematic = [
+        o for o in outcomes
+        if str(getattr(o, "status", "")).lower() not in {"succeeded", "completed"}
+        or not bool(getattr(o, "verified", False))
+    ]
+    if problematic:
+        parts = []
+        for o in problematic[:4]:
+            tool = getattr(o, "tool", "azione")
+            st = str(getattr(o, "status", "unknown"))
+            ev = str(getattr(o, "evidence", "") or getattr(o, "error", "") or "").strip()
+            detail = f" ({ev[:140]})" if ev else ""
+            parts.append(f"`{tool}`: {st}{detail}")
+        return (
+            "\n\n[Nota di verifica] Alcune azioni non risultano completate o verificate dal backend: "
+            + "; ".join(parts)
+            + ". Considera effettivamente eseguite solo le operazioni confermate."
+        )
+
+    # Nessun tool eseguito ma il modello sostiene di aver compiuto un'azione sul computer
+    if not outcomes and action_ctx is not None and looks_like_computer_request(user_message):
+        return (
+            "\n\n[Nota di verifica] Nessuna azione reale sul computer è stata invocata o confermata dal backend "
+            "per questa richiesta: la frase precedente è solo una risposta testuale del modello."
+        )
+    return ""
+
+
+def apply_honest_execution_guard(reply: str, action_ctx: Any, *, user_message: str = "") -> str:
+    """Appende una correzione onesta se la risposta del modello dichiara un successo non verificato."""
+    note = build_honest_guard_note(reply, action_ctx, user_message=user_message)
+    if not note:
+        return reply
+    return (reply or "").rstrip() + note
+
 
 
 @dataclass(slots=True)
@@ -784,6 +1030,13 @@ class UniversalComputerPlanner:
                     prompt_parts.append("Contesto conversazionale recente:\n" + "\n".join(recent))
             if context.memory_summary.strip():
                 prompt_parts.append(f"Preferenze/ricordi rilevanti:\n{context.memory_summary.strip()[:500]}")
+            if context.experience_hints.strip():
+                prompt_parts.append(context.experience_hints.strip()[:900])
+            if context.avoided_strategies:
+                prompt_parts.append(
+                    "Strategie da evitare se esiste un'alternativa sicura (fallimenti ripetuti osservati):\n"
+                    + json.dumps(context.avoided_strategies[:5], ensure_ascii=False)[:500]
+                )
             if context.allowed_roots:
                 prompt_parts.append(
                     "Cartelle autorizzate in PathGuard:\n" + ", ".join(context.allowed_roots[:8])
@@ -836,6 +1089,7 @@ class UniversalComputerPlanner:
         registry: Any | None,
         provider: Any | None,
         tried_keys: set[tuple[str, str]] | None = None,
+        experience_hints: str = "",
     ) -> list[PlannedAction]:
         """Ragionamento adattivo: analizza un fallimento reale e propone al massimo 1 strategia alternativa."""
         if registry is None or provider is None or not hasattr(provider, "generate"):
@@ -855,11 +1109,12 @@ class UniversalComputerPlanner:
         if isinstance(tool_data, dict) and tool_data:
             safe_preview = json.dumps(tool_data, ensure_ascii=False)[:900]
             payload_hint = f"\nDati/suggerimenti restituiti dal tool:\n{safe_preview}"
+        exp_block = f"\n\n{experience_hints.strip()[:700]}" if experience_hints.strip() else ""
 
         user_prompt = (
             f"Obiettivo utente:\n{goal_text.strip()[:500]}\n\n"
             f"Tentativo fallito:\n{json.dumps({'tool': failed_action.tool, 'args': failed_action.args, 'error': error_summary[:300]}, ensure_ascii=False)}"
-            f"{payload_hint}\n\n"
+            f"{payload_hint}{exp_block}\n\n"
             f"Catalogo tool reali:\n{json.dumps(catalog, ensure_ascii=False)}"
         )
         req = _build_generation_request(_RECOVERY_SYSTEM_PROMPT, user_prompt)

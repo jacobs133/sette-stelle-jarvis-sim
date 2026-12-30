@@ -16,6 +16,7 @@ from app.routing.hardware import LocalHardwareMonitor
 from app.tools.app_launcher import WindowsAppLauncher
 from app.tools.base import ToolAdapter, ToolAvailability, ToolContext, ToolExecutionError, ToolResult, ToolSpec
 from app.tools.lifecycle import KillSwitchController
+from app.tools.win32_helpers import normalize_ps_json_list, run_powershell_utf8
 
 _DEFAULT_LAUNCHER = WindowsAppLauncher()
 
@@ -259,39 +260,24 @@ class ListWindowsTool(ToolAdapter):
         def _run() -> dict[str, Any]:
             windows: list[dict[str, Any]] = []
             if sys.platform == "win32":
-                import json
-
                 ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
                 if not ps:
                     raise ToolExecutionError("PowerShell non disponibile per leggere le finestre aperte.", code="powershell_missing")
-                res = subprocess.run(
-                    [
-                        ps,
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object Id, ProcessName, MainWindowTitle | ConvertTo-Json -Compress",
-                    ],
-                    capture_output=True,
-                    text=True,
+                res = run_powershell_utf8(
+                    ps,
+                    "Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object Id, ProcessName, MainWindowTitle | ConvertTo-Json -Compress",
                     timeout=6,
-                    check=False,
                 )
                 if res.returncode != 0:
                     raise ToolExecutionError(res.stderr.strip() or "Errore lettura finestre Windows.", code="list_windows_failed")
-                raw_out = (res.stdout or "").strip()
-                if raw_out:
-                    parsed = json.loads(raw_out)
-                    items = parsed if isinstance(parsed, list) else [parsed]
-                    for it in items:
-                        if isinstance(it, dict):
-                            windows.append(
-                                {
-                                    "pid": int(it.get("Id") or 0),
-                                    "process": str(it.get("ProcessName") or ""),
-                                    "title": str(it.get("MainWindowTitle") or ""),
-                                }
-                            )
+                for it in normalize_ps_json_list(res.stdout or ""):
+                    windows.append(
+                        {
+                            "pid": int(it.get("Id") or 0),
+                            "process": str(it.get("ProcessName") or ""),
+                            "title": str(it.get("MainWindowTitle") or ""),
+                        }
+                    )
                 return {"source": "powershell_non_admin", "count": len(windows[:limit]), "windows": windows[:limit]}
 
             # Fallback honest cross-platform via wmctrl se presente
@@ -396,6 +382,15 @@ class OpenAppTool(ToolAdapter):
             details += " · era già in esecuzione"
         if not verified:
             details += " · verifica processo non confermata"
+            return ToolResult(
+                ok=False,
+                tool_name=self.spec.name,
+                status="partially_completed",
+                summary=details,
+                error=f"Avvio di '{label}' richiesto ma non confermato tramite PID o finestra attiva.",
+                error_code="launch_unverified",
+                data=result,
+            )
         return ToolResult(
             ok=True,
             tool_name=self.spec.name,
@@ -459,6 +454,8 @@ class CloseAppTool(ToolAdapter):
                         ["tasklist", "/FI", f"IMAGENAME eq {img}", "/FO", "CSV", "/NH"],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=4,
                         check=False,
                     )
@@ -477,6 +474,8 @@ class CloseAppTool(ToolAdapter):
                             ["taskkill", "/PID", str(pid_val)],
                             capture_output=True,
                             text=True,
+                            encoding="utf-8",
+                            errors="replace",
                             timeout=5,
                             check=False,
                         )
@@ -488,10 +487,12 @@ class CloseAppTool(ToolAdapter):
         data = await asyncio.to_thread(_run)
         if data["closed_count"] == 0:
             return ToolResult(
-                ok=True,
+                ok=False,
                 tool_name=self.spec.name,
-                status="succeeded",
-                summary=f"Nessun processo attivo trovato per '{app}'.",
+                status="failed",
+                summary=f"Nessun processo attivo trovato o chiuso per '{app}'.",
+                error=f"Nessuna istanza attiva di '{app}' trovata da chiudere.",
+                error_code="process_not_found",
                 data=data,
             )
         return ToolResult(

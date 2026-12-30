@@ -167,9 +167,24 @@ export function SettingsPage() {
     if (debounceRef.current) clearTimeout(debounceRef.current);
     setSaving(true);
     try {
+      // Non sovrascrivere le impostazioni vocali gestite dal pannello Voce con un draft potenzialmente obsoleto.
       const outcome = await saveAllSettings({
-        ...draft,
+        ...settings,
+        endpoint: draft.endpoint,
+        adapter: draft.adapter,
+        offline: draft.offline,
         internet: draft.offline ? false : draft.internet,
+        theme: draft.theme,
+        model: draft.model,
+        provider: draft.provider,
+        temperature: draft.temperature,
+        context: draft.context,
+        retention: draft.retention,
+        logging: draft.logging,
+        confirmations: draft.confirmations,
+        startup: draft.startup,
+        chatShowMemoryHint: draft.chatShowMemoryHint,
+        chatHistoryWindow: draft.chatHistoryWindow,
       });
       if (outcome.error) {
         toast.error(`Errore salvataggio su disco: ${outcome.error}`);

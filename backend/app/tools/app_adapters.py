@@ -110,7 +110,7 @@ def build_default_app_adapter_registry() -> ApplicationAdapterRegistry:
             app_id="browser",
             display_name="Chrome / Edge",
             category="browser",
-            supported_actions=("open_url", "search", "new_tab", "switch_tab", "close_tab", "extract", "accessibility_tree", "scroll"),
+            supported_actions=("open_url", "search", "new_tab", "switch_tab", "close_tab", "extract", "accessibility_tree", "scroll", "download"),
             verification_strategy="Verifica URL effettivo, titolo pagina e risultati estratti; aprire solo la pagina di ricerca è partially_completed.",
             safety_notes="Solo URL HTTPS pubblici validati da WebPolicy anti-SSRF; profilo isolato Playwright e taint web.",
             platform="cross_platform",

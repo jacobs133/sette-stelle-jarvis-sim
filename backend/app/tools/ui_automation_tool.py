@@ -9,6 +9,13 @@ from typing import Any
 
 from app.tools.base import ToolAdapter, ToolAvailability, ToolContext, ToolExecutionError, ToolResult, ToolSpec
 from app.tools.computer_perception import ComputerPerceptionEngine
+from app.tools.win32_helpers import (
+    enable_dpi_awareness,
+    get_monitor_info_for_window,
+    normalize_ps_json_object,
+    run_powershell_utf8,
+    verify_foreground_window,
+)
 
 _ALLOWED_UIA_ACTIONS = frozenset(
     {
@@ -141,10 +148,8 @@ class WindowsUiAutomationTool(ToolAdapter):
             )
 
         def _run_uia_ps() -> dict[str, Any]:
-            import json
             import os
             import shutil
-            import subprocess
 
             ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
             if not ps:
@@ -160,6 +165,17 @@ class WindowsUiAutomationTool(ToolAdapter):
             }
             script = r"""
 Add-Type -AssemblyName UIAutomationClient | Out-Null
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class JarvisUiaWin32 {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+}
+"@ -ErrorAction SilentlyContinue | Out-Null
+  [void][JarvisUiaWin32]::SetProcessDpiAwarenessContext([IntPtr](-4))
+} catch {}
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $target = $null
 if ($env:JARVIS_UIA_TITLE) {
@@ -170,11 +186,30 @@ if ($env:JARVIS_UIA_TITLE) {
     }
   }
 } else {
-  $target = [System.Windows.Automation.AutomationElement]::FocusedElement
+  try {
+    $fg = [JarvisUiaWin32]::GetForegroundWindow()
+    if ($fg -ne [IntPtr]::Zero) {
+      $target = [System.Windows.Automation.AutomationElement]::FromHandle($fg)
+    }
+  } catch {}
+  if (-not $target) {
+    try {
+      $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+      if ($focused) {
+        $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+        $cur = $focused
+        while ($cur -and $cur -ne $root) {
+          $parent = $walker.GetParent($cur)
+          if (-not $parent -or $parent -eq $root) { $target = $cur; break }
+          $cur = $parent
+        }
+        if (-not $target) { $target = $focused }
+      }
+    } catch {}
+  }
 }
 if (-not $target) { throw "Finestra non trovata per UI Automation." }
 $els = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
   $maxEl = [int]$env:JARVIS_UIA_MAX
   $out = @()
@@ -193,6 +228,8 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
         control_type = [string]$c.ControlType.ProgrammaticName
         automation_id = [string]$c.AutomationId
         enabled = [bool]$c.IsEnabled
+        visible = (-not [bool]$c.IsOffscreen)
+        is_password = [bool]$c.IsPassword
         focused = [bool]$c.HasKeyboardFocus
         bounds = $bounds
       }
@@ -209,52 +246,55 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
     }
   }
   if (-not $found) { throw "Elemento UI non trovato: $($env:JARVIS_UIA_NAME)" }
-  $r = $found.Current.BoundingRectangle
+  $fc = $found.Current
+  $isEnabled = [bool]$fc.IsEnabled
+  $isVisible = (-not [bool]$fc.IsOffscreen)
+  $isPassword = [bool]$fc.IsPassword
+  $r = $fc.BoundingRectangle
   $bounds = $null
   if ($r -and -not [double]::IsInfinity($r.Left) -and $r.Width -gt 0 -and $r.Height -gt 0) {
     $bounds = @{ left = [int]$r.Left; top = [int]$r.Top; right = [int]($r.Left + $r.Width); bottom = [int]($r.Top + $r.Height); width = [int]$r.Width; height = [int]$r.Height }
   }
   if ($env:JARVIS_UIA_ACTION -eq "get_bounds") {
-    @{ found = $true; name = [string]$found.Current.Name; control_type = [string]$found.Current.ControlType.ProgrammaticName; enabled = [bool]$found.Current.IsEnabled; focused = [bool]$found.Current.HasKeyboardFocus; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
-  } elseif ($env:JARVIS_UIA_ACTION -eq "focus_element") {
-    $found.SetFocus()
-    @{ focused = $true; name = [string]$found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
-  } elseif ($env:JARVIS_UIA_ACTION -eq "set_value") {
-    $vp = $null
-    if ($found.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-      $vp.SetValue([string]$env:JARVIS_UIA_VALUE)
-      @{ updated = $true; method = "ValuePattern"; name = [string]$found.Current.Name } | ConvertTo-Json -Compress
-    } else {
-      throw "L'elemento non espone ValuePattern per impostare il testo."
-    }
+    @{ found = $true; name = [string]$fc.Name; control_type = [string]$fc.ControlType.ProgrammaticName; enabled = $isEnabled; visible = $isVisible; is_password = $isPassword; focused = [bool]$fc.HasKeyboardFocus; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
   } else {
-    $pattern = $null
-    if ($found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-      $pattern.Invoke()
-      @{ clicked = $true; method = "InvokePattern"; name = $found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
-    } elseif ($found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
-      $pattern.Select()
-      @{ clicked = $true; method = "SelectionItemPattern"; name = $found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
-    } elseif ($found.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
-      $pattern.Toggle()
-      @{ clicked = $true; method = "TogglePattern"; name = $found.Current.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+    if (-not $isEnabled) { throw "Elemento UI disabilitato: $($fc.Name)" }
+    if (-not $isVisible) { throw "Elemento UI fuori schermo o nascosto: $($fc.Name)" }
+    if ($env:JARVIS_UIA_ACTION -eq "set_value" -and $isPassword) { throw "Scrittura bloccata su campo password protetto." }
+    if ($env:JARVIS_UIA_ACTION -eq "focus_element") {
+      $found.SetFocus()
+      @{ focused = [bool]$found.Current.HasKeyboardFocus; name = [string]$fc.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+    } elseif ($env:JARVIS_UIA_ACTION -eq "set_value") {
+      $vp = $null
+      if ($found.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+        $vp.SetValue([string]$env:JARVIS_UIA_VALUE)
+        $verified = ([string]$vp.Current.Value -eq [string]$env:JARVIS_UIA_VALUE)
+        @{ updated = $true; verified = $verified; method = "ValuePattern"; name = [string]$fc.Name } | ConvertTo-Json -Compress
+      } else {
+        throw "L'elemento non espone ValuePattern per impostare il testo."
+      }
     } else {
-      throw "L'elemento non espone un pattern Invoke/Select/Toggle accessibile."
+      $pattern = $null
+      if ($found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+        @{ clicked = $true; verified = $true; method = "InvokePattern"; name = [string]$fc.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+      } elseif ($found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+        $pattern.Select()
+        @{ clicked = $true; verified = $true; method = "SelectionItemPattern"; name = [string]$fc.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+      } elseif ($found.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Toggle()
+        @{ clicked = $true; verified = $true; method = "TogglePattern"; name = [string]$fc.Name; bounds = $bounds } | ConvertTo-Json -Compress -Depth 4
+      } else {
+        throw "L'elemento non espone un pattern Invoke/Select/Toggle accessibile."
+      }
     }
   }
 }
 """
-            res = subprocess.run(
-                [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                env=env,
-                check=False,
-            )
+            res = run_powershell_utf8(ps, script, env=env, timeout=10)
             if res.returncode != 0:
                 raise ToolExecutionError((res.stderr or res.stdout or "Errore UI Automation.").strip(), code="uia_failed")
-            return json.loads((res.stdout or "{}").strip() or "{}")
+            return normalize_ps_json_object(res.stdout or "")
 
         def _run() -> dict[str, Any]:
             if action in {"list_ui_elements", "click_element", "get_bounds", "focus_element", "set_value"}:
@@ -263,6 +303,7 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
             import ctypes
             from ctypes import wintypes
 
+            enable_dpi_awareness()
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
             windows: list[dict[str, Any]] = []
             title_low = title_filter.lower()
@@ -271,7 +312,14 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
                 hwnd = user32.GetForegroundWindow()
                 buf = ctypes.create_unicode_buffer(512)
                 user32.GetWindowTextW(hwnd, buf, 512)
-                return {"action": action, "hwnd": int(hwnd), "title": buf.value}
+                mon_info = get_monitor_info_for_window(int(hwnd)) if hwnd else None
+                return {
+                    "action": action,
+                    "hwnd": int(hwnd),
+                    "title": buf.value,
+                    "dpi_scaling": mon_info["dpi_scaling"] if mon_info else 1.0,
+                    "monitor": mon_info,
+                }
 
             @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)  # type: ignore[attr-defined]
             def _enum(hwnd: int, _lparam: int) -> bool:
@@ -299,29 +347,31 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
 
             if action == "minimize_window":
                 user32.ShowWindow(hwnd, SW_MINIMIZE)
+                return {"action": action, "window": match, "verified": bool(user32.IsIconic(hwnd))}
             elif action == "maximize_window":
                 user32.ShowWindow(hwnd, SW_MAXIMIZE)
+                return {"action": action, "window": match, "verified": bool(user32.IsZoomed(hwnd))}
             elif action == "snap_window":
                 pos = str(args.get("position") or "").strip().lower()
                 if pos == "maximize":
                     user32.ShowWindow(hwnd, SW_MAXIMIZE)
-                    return {"action": action, "position": pos, "window": match}
+                    return {"action": action, "position": pos, "window": match, "verified": bool(user32.IsZoomed(hwnd))}
                 if pos == "restore":
                     user32.ShowWindow(hwnd, SW_RESTORE)
                     user32.SetForegroundWindow(hwnd)
-                    return {"action": action, "position": pos, "window": match}
-                # Area di lavoro del monitor corrente (supporta coordinate negative).
-                work_x, work_y = 0, 0
-                work_w = int(user32.GetSystemMetrics(0))
-                work_h = int(user32.GetSystemMetrics(1))
-                latest_snap = getattr(self._perception, "latest", None)
-                monitors = getattr(latest_snap, "monitors", None) or []
-                if monitors:
-                    wa = monitors[0].get("work_area") or monitors[0]
-                    work_x = int(wa.get("left", work_x))
-                    work_y = int(wa.get("top", work_y))
-                    work_w = int(wa.get("width", work_w))
-                    work_h = int(wa.get("height", work_h))
+                    fg_ok = verify_foreground_window(user32, hwnd)
+                    return {"action": action, "position": pos, "window": match, "foreground_verified": fg_ok, "verified": True}
+                # Area di lavoro del monitor reale che contiene hwnd (multi-monitor + DPI safe).
+                mon_info = get_monitor_info_for_window(hwnd)
+                if mon_info is not None:
+                    work_x = int(mon_info["left"])
+                    work_y = int(mon_info["top"])
+                    work_w = int(mon_info["width"])
+                    work_h = int(mon_info["height"])
+                else:
+                    work_x, work_y = 0, 0
+                    work_w = int(user32.GetSystemMetrics(0))
+                    work_h = int(user32.GetSystemMetrics(1))
                 x, y, w, h = work_x, work_y, work_w, work_h
                 if pos == "left":
                     w = work_w // 2
@@ -334,13 +384,23 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
                     h = work_h // 2
                     y = work_y + h
                 user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW)
+                moved_ok = bool(user32.SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW))
                 user32.SetForegroundWindow(hwnd)
-                return {"action": action, "position": pos, "bounds": {"left": x, "top": y, "width": w, "height": h}, "window": match}
+                fg_ok = verify_foreground_window(user32, hwnd)
+                return {
+                    "action": action,
+                    "position": pos,
+                    "bounds": {"left": x, "top": y, "width": w, "height": h},
+                    "window": match,
+                    "moved_ok": moved_ok,
+                    "foreground_verified": fg_ok,
+                    "verified": moved_ok,
+                    "dpi_scaling": mon_info["dpi_scaling"] if mon_info else 1.0,
+                }
             elif action == "move_to_monitor":
                 mon_idx = int(args["monitor_index"])
                 monitors_list: list[dict[str, Any]] = []
-                # Enumera i monitor reali via EnumDisplayMonitors (supporta coordinate negative).
+
                 class _MONITORINFO(ctypes.Structure):
                     _fields_ = [
                         ("cbSize", wintypes.DWORD),
@@ -377,29 +437,64 @@ if ($env:JARVIS_UIA_ACTION -eq "list_ui_elements") {
                 cur_w = max(200, min(target_mon["width"], int(win_rect.right - win_rect.left)))
                 cur_h = max(150, min(target_mon["height"], int(win_rect.bottom - win_rect.top)))
                 user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetWindowPos(
-                    hwnd,
-                    0,
-                    target_mon["left"],
-                    target_mon["top"],
-                    cur_w,
-                    cur_h,
-                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                moved_ok = bool(
+                    user32.SetWindowPos(
+                        hwnd,
+                        0,
+                        target_mon["left"],
+                        target_mon["top"],
+                        cur_w,
+                        cur_h,
+                        SWP_NOZORDER | SWP_SHOWWINDOW,
+                    )
                 )
                 user32.SetForegroundWindow(hwnd)
+                fg_ok = verify_foreground_window(user32, hwnd)
                 return {
                     "action": action,
                     "monitor_index": mon_idx,
                     "bounds": {"left": target_mon["left"], "top": target_mon["top"], "width": cur_w, "height": cur_h},
                     "window": match,
+                    "moved_ok": moved_ok,
+                    "foreground_verified": fg_ok,
+                    "verified": moved_ok,
                 }
-            elif action == "restore_window":
+            elif action in {"restore_window", "focus_window"}:
                 user32.ShowWindow(hwnd, SW_RESTORE)
                 user32.SetForegroundWindow(hwnd)
-            else:
-                user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
+                fg_ok = verify_foreground_window(user32, hwnd)
+                return {"action": action, "window": match, "foreground_verified": fg_ok, "verified": fg_ok}
             return {"action": action, "window": match}
 
         data = await asyncio.to_thread(_run)
+        if action in {"focus_window", "restore_window"} and data.get("verified") is False:
+            return ToolResult(
+                ok=False,
+                tool_name=self.spec.name,
+                status="partially_completed",
+                summary=f"Finestra '{title_filter}' ripristinata ma Windows non ha confermato il primo piano.",
+                error="SetForegroundWindow non confermato da GetForegroundWindow.",
+                error_code="foreground_unverified",
+                data=data,
+            )
+        if action == "focus_element" and data.get("focused") is False:
+            return ToolResult(
+                ok=False,
+                tool_name=self.spec.name,
+                status="partially_completed",
+                summary=f"Focus richiesto su '{element_name}' ma non confermato.",
+                error="HasKeyboardFocus rimasto False dopo SetFocus.",
+                error_code="focus_unverified",
+                data=data,
+            )
+        if action == "set_value" and data.get("verified") is False:
+            return ToolResult(
+                ok=False,
+                tool_name=self.spec.name,
+                status="partially_completed",
+                summary=f"Valore inviato a '{element_name}' ma non confermato alla rilettura.",
+                error="Il valore riletto non coincide con quello impostato.",
+                error_code="value_unverified",
+                data=data,
+            )
         return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=f"UI Automation ({action}) completata", data=data)

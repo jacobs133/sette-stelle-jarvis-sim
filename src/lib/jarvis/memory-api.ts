@@ -424,3 +424,156 @@ export function retryExtractions(
     signal: AbortSignal.timeout(30000),
   });
 }
+
+export type ExperienceKind =
+  "error" | "success" | "correction" | "preference_rule" | "workaround" | "proposal";
+
+export type ExperienceScopeType =
+  "permanent" | "preference" | "situational" | "occasional" | "unverified";
+
+export interface ExperienceRecordDto {
+  id: string;
+  kind: ExperienceKind;
+  situation: string;
+  goal: string;
+  actions: string[];
+  tools_used: string[];
+  outcome_status: string;
+  observed_result: string;
+  error_summary: string;
+  identified_cause: string;
+  solution: string;
+  component: string;
+  confidence: number;
+  evidence_count: number;
+  success_count: number;
+  failure_count: number;
+  environment_scope: string;
+  limitations: string;
+  scope_type: ExperienceScopeType;
+  epistemic_status: string;
+  sensitivity: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  score?: number | null | undefined;
+  match_reason?: string | null | undefined;
+}
+
+export interface StrategyStatsDto {
+  tool_name: string;
+  context_key: string;
+  environment_scope: string;
+  success_count: number;
+  failure_count: number;
+  reliability: number;
+  last_error: string;
+  preferred_alternative: string;
+  updated_at: string;
+}
+
+export interface ImprovementProposalDto {
+  id: string;
+  category: string;
+  title: string;
+  description: string;
+  rationale: string;
+  source_experience_id: string | null;
+  risk_level: string;
+  status: string;
+  auto_applicable: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExperienceStatsDto {
+  total_active: number;
+  by_kind: Record<string, number>;
+  strategy_entries: number;
+  pending_proposals: number;
+  fts5_enabled: boolean;
+  auto_modify_enabled: boolean;
+}
+
+export const EXPERIENCE_KIND_LABELS: Record<ExperienceKind, string> = {
+  error: "Errore osservato",
+  success: "Successo verificato",
+  correction: "Correzione utente",
+  preference_rule: "Preferenza operativa",
+  workaround: "Soluzione alternativa",
+  proposal: "Proposta",
+};
+
+export const EXPERIENCE_SCOPE_LABELS: Record<ExperienceScopeType, string> = {
+  permanent: "Permanente",
+  preference: "Preferenza",
+  situational: "Situazionale",
+  occasional: "Occasionale",
+  unverified: "Da verificare",
+};
+
+export function fetchExperiences(
+  endpoint: string,
+  params: {
+    q?: string | undefined;
+    kind?: ExperienceKind | undefined;
+    limit?: number | undefined;
+  } = {},
+): Promise<ExperienceRecordDto[]> {
+  const qs = new URLSearchParams();
+  if (params.q) qs.set("q", params.q);
+  if (params.kind) qs.set("kind", params.kind);
+  qs.set("limit", String(params.limit ?? 100));
+  return requestJson<ExperienceRecordDto[]>(endpoint, `/experiences?${qs.toString()}`);
+}
+
+export function fetchExperienceStats(endpoint: string): Promise<ExperienceStatsDto> {
+  return requestJson<ExperienceStatsDto>(endpoint, "/experiences/stats");
+}
+
+export function fetchStrategyStats(endpoint: string): Promise<StrategyStatsDto[]> {
+  return requestJson<StrategyStatsDto[]>(endpoint, "/experiences/strategies");
+}
+
+export function updateExperienceItem(
+  endpoint: string,
+  id: string,
+  patch: {
+    solution?: string | undefined;
+    limitations?: string | undefined;
+    identified_cause?: string | undefined;
+    scope_type?: ExperienceScopeType | undefined;
+    status?: string | undefined;
+  },
+): Promise<ExperienceRecordDto> {
+  return requestJson<ExperienceRecordDto>(endpoint, `/experiences/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteExperienceItem(
+  endpoint: string,
+  id: string,
+): Promise<{ deleted: boolean; id: string }> {
+  return requestJson<{ deleted: boolean; id: string }>(
+    endpoint,
+    `/experiences/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function fetchImprovementProposals(endpoint: string): Promise<ImprovementProposalDto[]> {
+  return requestJson<ImprovementProposalDto[]>(endpoint, "/experiences/proposals");
+}
+
+export function deleteImprovementProposal(
+  endpoint: string,
+  propId: string,
+): Promise<{ deleted: boolean; id: string }> {
+  return requestJson<{ deleted: boolean; id: string }>(
+    endpoint,
+    `/experiences/proposals/${encodeURIComponent(propId)}`,
+    { method: "DELETE" },
+  );
+}

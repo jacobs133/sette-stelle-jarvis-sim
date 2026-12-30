@@ -144,51 +144,58 @@ function useJarvisState() {
   );
 
   // Unica istanza GLOBALE di useVoiceAssistant: Wake Word, microfono e TTS non si interrompono cambiando pagina.
-  const voice = useVoiceAssistant(settings, {
-    getConversationContext: () => {
-      const current =
-        conversationsRef.current.find((c) => c.id === activeConversationRef.current) ??
-        conversationsRef.current[0];
-      if (!current) return null;
-      const win = settingsRef.current.chatHistoryWindow;
-      const allMessages = current.messages.filter((m) => m.content.trim().length > 0);
-      const selected = win > 0 ? allMessages.slice(-win) : allMessages;
-      return {
-        conversationId: current.id,
-        history: selected.map((m) => ({ role: m.role, content: m.content })),
-      };
+  const voiceRuntimeReady = isTauriDesktop()
+    ? backendSessionReady && settingsLoaded
+    : settingsLoaded;
+  const voice = useVoiceAssistant(
+    settings,
+    {
+      getConversationContext: () => {
+        const current =
+          conversationsRef.current.find((c) => c.id === activeConversationRef.current) ??
+          conversationsRef.current[0];
+        if (!current) return null;
+        const win = settingsRef.current.chatHistoryWindow;
+        const allMessages = current.messages.filter((m) => m.content.trim().length > 0);
+        const selected = win > 0 ? allMessages.slice(-win) : allMessages;
+        return {
+          conversationId: current.id,
+          history: selected.map((m) => ({ role: m.role, content: m.content })),
+        };
+      },
+      onUserTranscript: (conversationId, text) => {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId && c.messages.length === 0
+              ? { ...c, title: text.slice(0, 35) }
+              : c,
+          ),
+        );
+        upsertMessage(conversationId, {
+          id: crypto.randomUUID(),
+          role: "user",
+          content: text,
+          time: new Date().toISOString(),
+        });
+      },
+      onAssistantStart: (conversationId, messageId) => {
+        upsertMessage(conversationId, {
+          id: messageId,
+          role: "assistant",
+          content: "",
+          time: new Date().toISOString(),
+        });
+      },
+      onAssistantUpdate: (conversationId, messageId, content) => {
+        patchMessage(conversationId, messageId, { content });
+      },
+      onAssistantMeta: (conversationId, messageId, modelMeta) => {
+        patchMessage(conversationId, messageId, { modelMeta });
+      },
+      onCoreState: setCore,
     },
-    onUserTranscript: (conversationId, text) => {
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === conversationId && c.messages.length === 0
-            ? { ...c, title: text.slice(0, 35) }
-            : c,
-        ),
-      );
-      upsertMessage(conversationId, {
-        id: crypto.randomUUID(),
-        role: "user",
-        content: text,
-        time: new Date().toISOString(),
-      });
-    },
-    onAssistantStart: (conversationId, messageId) => {
-      upsertMessage(conversationId, {
-        id: messageId,
-        role: "assistant",
-        content: "",
-        time: new Date().toISOString(),
-      });
-    },
-    onAssistantUpdate: (conversationId, messageId, content) => {
-      patchMessage(conversationId, messageId, { content });
-    },
-    onAssistantMeta: (conversationId, messageId, modelMeta) => {
-      patchMessage(conversationId, messageId, { modelMeta });
-    },
-    onCoreState: setCore,
-  });
+    voiceRuntimeReady,
+  );
 
   const stopChatStream = useCallback((conversationId?: string) => {
     if (conversationId) {
@@ -793,7 +800,7 @@ function useJarvisState() {
   );
 
   const appUpdater = useAppUpdater(
-    desktopStatus?.appVersion ?? "0.5.1",
+    desktopStatus?.appVersion ?? "0.5.2",
     desktopStatus?.updaterReady ?? false,
     desktopStatus !== null,
   );

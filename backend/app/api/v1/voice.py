@@ -105,8 +105,7 @@ async def update_voice_config(
     if tm is not None:
         state = tm.configure(
             mode=res.mode if payload.mode in {"push_to_talk", "wake_word", "continuous"} else None,
-            voice_enabled=bool(res.enabled),
-            wake_word_enabled=True if payload.mode == "wake_word" else None,
+            voice_enabled=bool(res.enabled) if payload.enabled is not None else None,
         )
         bus = getattr(request.app.state, "event_bus", None)
         if bus is not None:
@@ -254,6 +253,7 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
     mode = body.get("mode")
     voice_enabled = body.get("voice_enabled")
     mic_enabled = body.get("mic_enabled")
+    push_to_talk_enabled = body.get("push_to_talk_enabled")
     wake_word_enabled = body.get("wake_word_enabled")
     follow_up_window_s = body.get("follow_up_window_s")
     threshold = body.get("wake_word_threshold")
@@ -272,12 +272,21 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
             cfg_kwargs["noise_floor_rms"] = max(0.001, min(0.25, float(noise_floor_rms)))
         ww.configure(**cfg_kwargs)
 
+    vs_update_kwargs: dict[str, object] = {}
     if mode in {"push_to_talk", "wake_word", "continuous"}:
-        await vs.update_config(VoiceConfigUpdateRequest(mode=mode))
+        vs_update_kwargs["mode"] = mode
+    if voice_enabled is not None:
+        vs_update_kwargs["enabled"] = bool(voice_enabled)
+    if vs_update_kwargs:
+        await vs.update_config(VoiceConfigUpdateRequest(**vs_update_kwargs))
 
     settings_patch: dict[str, object] = {}
+    if voice_enabled is not None:
+        settings_patch["voice"] = bool(voice_enabled)
     if mic_enabled is not None:
         settings_patch["microphone"] = bool(mic_enabled)
+    if push_to_talk_enabled is not None:
+        settings_patch["push_to_talk"] = bool(push_to_talk_enabled)
     if threshold is not None:
         settings_patch["wake_word_threshold"] = max(0.15, min(0.95, float(threshold)))
     if confirmation_frames is not None:
@@ -294,7 +303,9 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
         store = getattr(request.app.state, "app_settings_store", None)
         if store is not None and hasattr(store, "save"):
             try:
-                store.save(settings_patch)
+                saved_settings = store.save(settings_patch)
+                if hasattr(vs, "sync_from_app_settings") and not vs_update_kwargs:
+                    await vs.sync_from_app_settings(saved_settings, settings_patch)
             except RuntimeError:
                 pass
 
@@ -319,6 +330,7 @@ async def set_voice_mode(request: Request) -> dict[str, object]:
             mode=mode if mode in {"push_to_talk", "wake_word", "continuous"} else None,
             voice_enabled=resolved_voice_enabled,
             mic_enabled=bool(mic_enabled) if mic_enabled is not None else None,
+            push_to_talk_enabled=bool(push_to_talk_enabled) if push_to_talk_enabled is not None else None,
             wake_word_enabled=resolved_wake_word_enabled,
             follow_up_window_s=float(follow_up_window_s) if follow_up_window_s is not None else None,
         )

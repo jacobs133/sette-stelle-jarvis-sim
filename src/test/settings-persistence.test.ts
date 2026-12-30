@@ -17,6 +17,17 @@ describe("settings persistence & unlimited message streaming", () => {
       adapter: "demo",
       temperature: 0.4,
       context: 32768,
+      voiceMode: "wake_word",
+      voiceEnabled: true,
+      micEnabled: true,
+      pushToTalkEnabled: true,
+      wakeWordEnabled: true,
+      wakeWordThreshold: 0.42,
+      wakeWordConfirmationFrames: 3,
+      wakeWordNoiseFloor: 0.012,
+      followUpWindowS: 24,
+      sttModel: "medium",
+      voiceDevice: "cuda",
       ttsVoice: "it_IT-riccardo-x_low",
       ttsSpeed: 1.2,
       ttsVolume: 0.8,
@@ -30,6 +41,16 @@ describe("settings persistence & unlimited message streaming", () => {
 
     expect(backendPayload["theme"]).toBe("light");
     expect(backendPayload["adapter"]).toBe("mock");
+    expect(backendPayload["voice_mode"]).toBe("wake_word");
+    expect(backendPayload["voice"]).toBe(true);
+    expect(backendPayload["microphone"]).toBe(true);
+    expect(backendPayload["push_to_talk"]).toBe(true);
+    expect(backendPayload["wake_word"]).toBe(true);
+    expect(backendPayload["wake_word_threshold"]).toBe(0.42);
+    expect(backendPayload["wake_word_confirmation_frames"]).toBe(3);
+    expect(backendPayload["wake_word_noise_floor"]).toBe(0.012);
+    expect(backendPayload["follow_up_window_s"]).toBe(24);
+    expect(backendPayload["voice_engine"]).toEqual({ stt_model: "medium", device: "cuda" });
     expect(backendPayload["tts_voice"]).toBe("it_IT-riccardo-x_low");
     expect(backendPayload["tts_speed"]).toBe(1.2);
     expect(backendPayload["tts_volume"]).toBe(0.8);
@@ -43,6 +64,17 @@ describe("settings persistence & unlimited message streaming", () => {
     const roundTrip = mapBackendSettingsToFrontend(backendPayload);
     expect(roundTrip.theme).toBe("chiaro");
     expect(roundTrip.adapter).toBe("demo");
+    expect(roundTrip.voiceMode).toBe("wake_word");
+    expect(roundTrip.voiceEnabled).toBe(true);
+    expect(roundTrip.micEnabled).toBe(true);
+    expect(roundTrip.pushToTalkEnabled).toBe(true);
+    expect(roundTrip.wakeWordEnabled).toBe(true);
+    expect(roundTrip.wakeWordThreshold).toBe(0.42);
+    expect(roundTrip.wakeWordConfirmationFrames).toBe(3);
+    expect(roundTrip.wakeWordNoiseFloor).toBe(0.012);
+    expect(roundTrip.followUpWindowS).toBe(24);
+    expect(roundTrip.sttModel).toBe("medium");
+    expect(roundTrip.voiceDevice).toBe("cuda");
     expect(roundTrip.ttsVoice).toBe("it_IT-riccardo-x_low");
     expect(roundTrip.ttsSpeed).toBe(1.2);
     expect(roundTrip.ttsVolume).toBe(0.8);

@@ -8,8 +8,10 @@ verifica integrità ed export/import JSON.
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 from app.memory.base import ALL_MEMORY_KINDS, MemoryKind, MemoryRecord, MemoryStatus
+from app.memory.experience_store import ALL_EXPERIENCE_KINDS, ALL_SCOPE_TYPES
 from app.memory.sqlite_manager import SQLiteMemoryManager
 from app.schemas.memory import (
     MemoryCreateRequest,
@@ -427,3 +429,171 @@ async def delete_stored_conversation(conversation_id: str, request: Request) -> 
     if not manager.conversations.delete_conversation(conversation_id):
         raise HTTPException(status_code=404, detail="Conversazione non trovata.")
     return {"deleted": True, "id": conversation_id}
+
+
+# --- Esperienze operative e apprendimento continuo (v0.5.2) ---
+
+
+class ExperienceCreateRequest(BaseModel):
+    kind: str = Field(default="workaround", max_length=32)
+    situation: str = Field(default="", max_length=1000)
+    goal: str = Field(..., min_length=2, max_length=600)
+    solution: str = Field(default="", max_length=800)
+    error_summary: str = Field(default="", max_length=800)
+    identified_cause: str = Field(default="", max_length=600)
+    component: str = Field(default="general", max_length=80)
+    environment_scope: str = Field(default="windows_local", max_length=80)
+    limitations: str = Field(default="", max_length=500)
+    scope_type: str = Field(default="situational", max_length=32)
+    tools_used: list[str] = Field(default_factory=list, max_length=15)
+
+
+class ExperienceUpdateRequest(BaseModel):
+    solution: str | None = Field(default=None, max_length=800)
+    limitations: str | None = Field(default=None, max_length=500)
+    identified_cause: str | None = Field(default=None, max_length=600)
+    scope_type: str | None = Field(default=None, max_length=32)
+    status: str | None = Field(default=None, max_length=32)
+
+
+class ExperienceFeedbackRequest(BaseModel):
+    text: str = Field(..., min_length=2, max_length=1000)
+    goal_context: str = Field(default="", max_length=400)
+    related_tool: str = Field(default="", max_length=120)
+    environment_scope: str = Field(default="windows_local", max_length=80)
+    override_scope_type: str | None = Field(default=None, max_length=32)
+
+
+@router.get("/experiences/stats")
+async def get_experience_stats(request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    return manager.experiences.get_stats()
+
+
+@router.get("/experiences/strategies")
+async def list_experience_strategies(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict[str, object]]:
+    manager = _get_manager(request)
+    return [s.to_dict() for s in manager.experiences.list_strategy_stats(limit=limit)]
+
+
+@router.get("/experiences/proposals")
+async def list_improvement_proposals(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict[str, object]]:
+    manager = _get_manager(request)
+    return manager.experiences.list_proposals(limit=limit)
+
+
+@router.delete("/experiences/proposals/{prop_id}")
+async def delete_improvement_proposal(prop_id: str, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    if not manager.experiences.delete_proposal(prop_id):
+        raise HTTPException(status_code=404, detail="Proposta non trovata.")
+    return {"deleted": True, "id": prop_id}
+
+
+@router.get("/experiences")
+async def list_experiences(
+    request: Request,
+    q: str = Query(default=""),
+    kind: str | None = Query(default=None),
+    include_archived: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> list[dict[str, object]]:
+    manager = _get_manager(request)
+    if kind is not None and kind not in ALL_EXPERIENCE_KINDS:
+        raise HTTPException(status_code=400, detail="Tipo esperienza non valido.")
+    if q.strip() and kind is None:
+        items = manager.experiences.retrieve_relevant(q.strip(), limit=min(limit, 50), min_similarity=0.14)
+        if items:
+            return [r.to_dict() for r in items]
+    return [
+        r.to_dict()
+        for r in manager.experiences.list_experiences(
+            kind=kind,
+            search=q.strip() or None,
+            include_archived=include_archived,
+            limit=limit,
+        )
+    ]
+
+
+@router.post("/experiences")
+async def create_experience(payload: ExperienceCreateRequest, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    safe_kind = payload.kind if payload.kind in ALL_EXPERIENCE_KINDS else "workaround"
+    safe_scope = payload.scope_type if payload.scope_type in ALL_SCOPE_TYPES else "situational"
+    rec = manager.experiences.record_experience(
+        kind=safe_kind,  # type: ignore[arg-type]
+        situation=payload.situation or payload.goal,
+        goal=payload.goal,
+        tools_used=tuple(payload.tools_used),
+        outcome_status="user_recorded",
+        solution=payload.solution,
+        error_summary=payload.error_summary,
+        identified_cause=payload.identified_cause,
+        component=payload.component,
+        environment_scope=payload.environment_scope,
+        limitations=payload.limitations,
+        scope_type=safe_scope,  # type: ignore[arg-type]
+        epistemic_status="user_correction",
+    )
+    if rec is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Esperienza bloccata: contiene credenziali o dati sensibili ristretti.",
+        )
+    return rec.to_dict()
+
+
+@router.post("/experiences/feedback")
+async def submit_experience_feedback(
+    payload: ExperienceFeedbackRequest,
+    request: Request,
+) -> dict[str, object]:
+    manager = _get_manager(request)
+    override = payload.override_scope_type if payload.override_scope_type in ALL_SCOPE_TYPES else None
+    return manager.experiences.record_user_feedback(
+        payload.text,
+        goal_context=payload.goal_context,
+        related_tool=payload.related_tool,
+        environment_scope=payload.environment_scope,
+        override_scope_type=override,  # type: ignore[arg-type]
+    )
+
+
+@router.patch("/experiences/{exp_id}")
+async def update_experience(
+    exp_id: str,
+    payload: ExperienceUpdateRequest,
+    request: Request,
+) -> dict[str, object]:
+    manager = _get_manager(request)
+    scope = payload.scope_type if payload.scope_type in ALL_SCOPE_TYPES else None
+    status = payload.status if payload.status in ("active", "superseded", "archived", "deleted") else None
+    try:
+        updated = manager.experiences.update_experience(
+            exp_id,
+            solution=payload.solution,
+            limitations=payload.limitations,
+            identified_cause=payload.identified_cause,
+            scope_type=scope,  # type: ignore[arg-type]
+            status=status,  # type: ignore[arg-type]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Esperienza non trovata.")
+    return updated.to_dict()
+
+
+@router.delete("/experiences/{exp_id}")
+async def delete_experience(exp_id: str, request: Request) -> dict[str, object]:
+    manager = _get_manager(request)
+    if not manager.experiences.delete_experience(exp_id):
+        raise HTTPException(status_code=404, detail="Esperienza non trovata.")
+    return {"deleted": True, "id": exp_id}

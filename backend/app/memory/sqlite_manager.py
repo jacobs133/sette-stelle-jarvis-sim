@@ -38,6 +38,7 @@ from app.memory.base import (
     SensitivityLevel,
 )
 from app.memory.conversations import ConversationStore
+from app.memory.experience_store import ExperienceStore
 from app.memory.embeddings import (
     CompositeEmbeddingProvider,
     cosine_similarity,
@@ -210,6 +211,11 @@ class SQLiteMemoryManager(MemoryManager):
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         configure_sqlite_connection(self._conn)
         self._has_fts5 = apply_memory_migrations(self._conn, db_path=self._db_path)
+        self._experiences = ExperienceStore(
+            conn=self._conn,
+            lock=self._lock,
+            has_fts5=self._has_fts5,
+        )
 
         self._embedder = CompositeEmbeddingProvider(
             ollama_url=ollama_url,
@@ -233,6 +239,10 @@ class SQLiteMemoryManager(MemoryManager):
     @property
     def conversations(self) -> ConversationStore:
         return self._conversations
+
+    @property
+    def experiences(self) -> ExperienceStore:
+        return self._experiences
 
     @property
     def has_fts5(self) -> bool:
@@ -1720,6 +1730,7 @@ class SQLiteMemoryManager(MemoryManager):
             "integrity": self.check_integrity(),
             "backup_count": len(self.list_backups()),
             "extraction_stats": self._conversations.get_extraction_stats(),
+            "experience_stats": self._experiences.get_stats(),
         }
 
     def export_data(self, *, include_conversations: bool = True) -> dict[str, object]:
@@ -1733,6 +1744,7 @@ class SQLiteMemoryManager(MemoryManager):
             "policy": self.get_policy(),
             "memories": memories,
             "links": links,
+            "experiences_export": self._experiences.export_all(),
         }
         if include_conversations:
             payload["conversations_export"] = self._conversations.export_all()
@@ -1838,8 +1850,14 @@ class SQLiteMemoryManager(MemoryManager):
         if isinstance(conv_export, dict):
             imported_messages = self._conversations.import_all(conv_export, replace=replace)
 
+        imported_experiences = 0
+        exp_export = payload.get("experiences_export")
+        if isinstance(exp_export, dict):
+            imported_experiences = self._experiences.import_all(exp_export, replace=replace)
+
         return {
             "imported_memories": imported_memories,
             "imported_links": imported_links,
             "imported_messages": imported_messages,
+            "imported_experiences": imported_experiences,
         }

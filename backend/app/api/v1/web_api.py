@@ -238,9 +238,12 @@ async def browser_action(payload: BrowserActionRequest, request: Request) -> dic
 
 @router.post("/browser/screenshot")
 async def browser_screenshot(request: Request) -> dict[str, Any]:
-    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    pm, ks, _fetcher, _searcher, browser = _deps(request)
     if ks.is_active:
         return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    ev = pm.evaluate(PermissionRequest(operation="browser.screenshot", target_summary="browser:screenshot", actor="user_ui", agent_id="user_ui", create_approval_if_needed=False))
+    if not ev.allowed:
+        return {"ok": False, "status": "denied", "error": ev.reason, "violation_code": ev.violation_code}
     return await browser.screenshot()
 
 
@@ -339,9 +342,12 @@ class BrowserAccessibilityRequest(BaseModel):
 
 @router.get("/browser/state")
 async def browser_page_state(request: Request) -> dict[str, Any]:
-    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    pm, ks, _fetcher, _searcher, browser = _deps(request)
     if ks.is_active:
         return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    ev = pm.evaluate(PermissionRequest(operation="browser.page_state", target_summary="browser:state", actor="user_ui", agent_id="user_ui", create_approval_if_needed=False))
+    if not ev.allowed:
+        return {"ok": False, "status": "denied", "error": ev.reason, "violation_code": ev.violation_code}
     return await browser.page_state()
 
 
@@ -354,32 +360,73 @@ async def browser_history(request: Request, limit: int = 20) -> dict[str, Any]:
 
 @router.post("/browser/accessibility")
 async def browser_accessibility(payload: BrowserAccessibilityRequest, request: Request) -> dict[str, Any]:
-    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    pm, ks, _fetcher, _searcher, browser = _deps(request)
     if ks.is_active:
         return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    ev = pm.evaluate(PermissionRequest(operation="browser.accessibility", target_summary="browser:accessibility", actor="user_ui", agent_id="user_ui", create_approval_if_needed=False))
+    if not ev.allowed:
+        return {"ok": False, "status": "denied", "error": ev.reason, "violation_code": ev.violation_code}
     return await browser.accessibility_tree(max_nodes=payload.max_nodes)
 
 
 @router.post("/browser/scroll")
 async def browser_scroll(payload: BrowserScrollRequest, request: Request) -> dict[str, Any]:
-    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    pm, ks, _fetcher, _searcher, browser = _deps(request)
     if ks.is_active:
         return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    ev = pm.evaluate(PermissionRequest(operation="browser.scroll", target_summary=f"browser:scroll:{payload.direction}", actor="user_ui", agent_id="user_ui", create_approval_if_needed=False))
+    if not ev.allowed:
+        return {"ok": False, "status": "denied", "error": ev.reason, "violation_code": ev.violation_code}
     return await browser.scroll(direction=payload.direction, amount=payload.amount)
 
 
 @router.post("/browser/extract")
 async def browser_extract(request: Request) -> dict[str, Any]:
-    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    pm, ks, _fetcher, _searcher, browser = _deps(request)
     if ks.is_active:
         return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    ev = pm.evaluate(PermissionRequest(operation="browser.extract", target_summary="browser:extract", actor="user_ui", agent_id="user_ui", create_approval_if_needed=False))
+    if not ev.allowed:
+        return {"ok": False, "status": "denied", "error": ev.reason, "violation_code": ev.violation_code}
     return await browser.extract_structured_data()
+
+
+class BrowserDownloadRequest(BaseModel):
+    selector: str = Field(..., min_length=1, max_length=240)
+    timeout_ms: int = Field(default=20000, ge=1000, le=120000)
+    approval_id: str | None = Field(default=None, max_length=120)
 
 
 @router.get("/browser/downloads")
 async def browser_downloads(request: Request) -> dict[str, Any]:
     _pm, _ks, _fetcher, _searcher, browser = _deps(request)
     return {"ok": True, "downloads": browser.list_downloads()}
+
+
+@router.post("/browser/download")
+async def browser_download(payload: BrowserDownloadRequest, request: Request) -> dict[str, Any]:
+    pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    ev = pm.evaluate(
+        PermissionRequest(
+            operation="browser.download",
+            target_summary=payload.selector[:200],
+            actor="user_ui",
+            agent_id="user_ui",
+            approval_id=payload.approval_id,
+        )
+    )
+    if not ev.allowed:
+        return {
+            "ok": False,
+            "status": "awaiting_approval" if ev.requires_ui_confirmation else "denied",
+            "error": ev.reason,
+            "approval_id": ev.approval_id,
+            "requires_ui_confirmation": ev.requires_ui_confirmation,
+            "violation_code": ev.violation_code,
+        }
+    return await browser.download(selector=payload.selector, timeout_ms=payload.timeout_ms)
 
 
 @router.post("/browser/close")

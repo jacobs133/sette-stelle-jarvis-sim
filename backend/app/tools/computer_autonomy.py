@@ -26,10 +26,12 @@ from typing import Any
 
 from app.security.auth import redact_secrets
 from app.security.path_guard import PathGuard
+from app.tools.app_adapters import ApplicationAdapterRegistry, build_default_app_adapter_registry
 from app.tools.app_launcher import WindowsAppLauncher
 from app.tools.base import ToolAdapter, ToolAvailability, ToolContext, ToolExecutionError, ToolResult, ToolSpec
 from app.tools.lifecycle import KillSwitchController
 from app.tools.spotify_control import SpotifyController
+from app.tools.win32_helpers import build_win32_input_types, enable_dpi_awareness, run_powershell_utf8
 from app.tools.windows_paths import friendly_path_error, resolve_known_folder, resolve_path_or_alias
 
 _DEFAULT_ORGANIZE_CATEGORIES: dict[str, tuple[str, ...]] = {
@@ -257,14 +259,7 @@ class ScreenUnderstandingTool(ToolAdapter):
                             with tempfile.TemporaryDirectory(prefix="jarvis_ocr_") as tmpdir:
                                 img_path = os.path.join(tmpdir, "screen.png")
                                 env = {**os.environ, "JARVIS_OCR_IMG": img_path}
-                                res = subprocess.run(
-                                    [ps, "-NoProfile", "-NonInteractive", "-Command", ps_script],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=12,
-                                    env=env,
-                                    check=False,
-                                )
+                                res = run_powershell_utf8(ps, ps_script, env=env, timeout=12)
                                 if res.returncode == 0:
                                     text = (res.stdout or "").strip()
                                     data["ocr_available"] = True
@@ -488,6 +483,7 @@ class InputControlTool(ToolAdapter):
             import ctypes
             import time
 
+            enable_dpi_awareness()
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
             MOUSEEVENTF_LEFTDOWN = 0x0002
             MOUSEEVENTF_LEFTUP = 0x0004
@@ -524,15 +520,17 @@ class InputControlTool(ToolAdapter):
                 if action == "move":
                     x, y = int(args["x"]), int(args["y"])
                     _validate_virtual_point(user32, x, y)
-                    user32.SetCursorPos(x, y)
-                    return {"action": action, "x": x, "y": y}
+                    if not user32.SetCursorPos(x, y):
+                        raise ToolExecutionError(f"SetCursorPos fallito verso ({x}, {y}).", code="cursor_move_failed")
+                    return {"action": action, "x": x, "y": y, "verified": True}
 
                 if action in {"mouse_down", "mouse_up"}:
                     btn = str(args.get("button") or "left").strip().lower()
                     if args.get("x") is not None and args.get("y") is not None:
                         x, y = int(args["x"]), int(args["y"])
                         _validate_virtual_point(user32, x, y)
-                        user32.SetCursorPos(x, y)
+                        if not user32.SetCursorPos(x, y):
+                            raise ToolExecutionError(f"SetCursorPos fallito verso ({x}, {y}).", code="cursor_move_failed")
                     if action == "mouse_down":
                         ev = MOUSEEVENTF_RIGHTDOWN if btn == "right" else MOUSEEVENTF_LEFTDOWN
                         self._track_held_mouse(btn, True)
@@ -553,7 +551,8 @@ class InputControlTool(ToolAdapter):
                         )
                         if not ok_click:
                             raise ToolExecutionError(click_reason, code="repeated_stale_click")
-                    user32.SetCursorPos(x, y)
+                    if not user32.SetCursorPos(x, y):
+                        raise ToolExecutionError(f"SetCursorPos fallito verso ({x}, {y}).", code="cursor_move_failed")
                     if action == "right_click":
                         self._track_held_mouse("right", True)
                         try:
@@ -624,25 +623,12 @@ class InputControlTool(ToolAdapter):
                         pressed_vks.append(vk)
                     return {"action": action, "keys": keys_list}
 
-                # type_text via SendInput Unicode (nessuna esecuzione shell)
+                # type_text via SendInput Unicode con struct INPUT completa x64 (40 byte con MOUSEINPUT).
                 text = str(args["text"])
                 INPUT_KEYBOARD = 1
                 KEYEVENTF_UNICODE = 0x0004
-
-                class _KEYBDINPUT(ctypes.Structure):
-                    _fields_ = [
-                        ("wVk", ctypes.c_ushort),
-                        ("wScan", ctypes.c_ushort),
-                        ("dwFlags", ctypes.c_ulong),
-                        ("time", ctypes.c_ulong),
-                        ("dwExtraInfo", ctypes.c_void_p),
-                    ]
-
-                class _INPUT_UNION(ctypes.Union):
-                    _fields_ = [("ki", _KEYBDINPUT)]
-
-                class _INPUT(ctypes.Structure):
-                    _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
+                _MOUSEINPUT, _KEYBDINPUT, _HARDWAREINPUT, _INPUT_UNION, _INPUT = build_win32_input_types(ctypes)
+                sent_events = 0
 
                 for ch in text:
                     if self._ks.is_active:
@@ -650,9 +636,25 @@ class InputControlTool(ToolAdapter):
                     code = ord(ch)
                     down = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, None)))
                     up = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, None)))
-                    user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INPUT))
-                    user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INPUT))
-                return {"action": action, "length": len(text)}
+                    if user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INPUT)) != 1:
+                        raise ToolExecutionError(
+                            "SendInput rifiutato da Windows (possibile finestra elevata/UIPI o sessione bloccata).",
+                            code="send_input_rejected",
+                        )
+                    sent_events += 1
+                    if user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INPUT)) != 1:
+                        raise ToolExecutionError(
+                            "SendInput (key up) rifiutato da Windows.",
+                            code="send_input_rejected",
+                        )
+                    sent_events += 1
+                return {
+                    "action": action,
+                    "length": len(text),
+                    "events_sent": sent_events,
+                    "input_struct_size": ctypes.sizeof(_INPUT),
+                    "verified": sent_events == len(text) * 2,
+                }
             finally:
                 for vk in reversed(pressed_vks):
                     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
@@ -746,13 +748,7 @@ class ClipboardTool(ToolAdapter):
             if not ps:
                 raise ToolExecutionError("PowerShell non disponibile per gestire gli appunti.", code="powershell_missing")
             if action == "read":
-                res = subprocess.run(
-                    [ps, "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"],
-                    capture_output=True,
-                    text=True,
-                    timeout=4,
-                    check=False,
-                )
+                res = run_powershell_utf8(ps, "Get-Clipboard -Raw", timeout=4)
                 raw = (res.stdout or "")[:8000]
                 redacted = redact_secrets(raw)
                 return {
@@ -763,14 +759,7 @@ class ClipboardTool(ToolAdapter):
                 }
             # Scrittura sicura tramite variabile d'ambiente: nessun escaping shell.
             env = {**os.environ, "JARVIS_CLIP_TEXT": str(args.get("text") or "")}
-            res = subprocess.run(
-                [ps, "-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value $env:JARVIS_CLIP_TEXT"],
-                capture_output=True,
-                text=True,
-                timeout=4,
-                env=env,
-                check=False,
-            )
+            res = run_powershell_utf8(ps, "Set-Clipboard -Value $env:JARVIS_CLIP_TEXT", env=env, timeout=4)
             if res.returncode != 0:
                 raise ToolExecutionError(res.stderr.strip() or "Impossibile scrivere negli appunti.", code="clipboard_write_failed")
             return {"action": "write", "length": len(str(args.get("text") or ""))}
@@ -898,14 +887,7 @@ class MediaControlTool(ToolAdapter):
                         "[JarvisVol]::Set([float]$lvl)"
                     )
                     env = {**os.environ, "JARVIS_VOL_LEVEL": str(level)}
-                    res = subprocess.run(
-                        [ps, "-NoProfile", "-NonInteractive", "-Command", ps_code],
-                        capture_output=True,
-                        text=True,
-                        timeout=8,
-                        env=env,
-                        check=False,
-                    )
+                    res = run_powershell_utf8(ps, ps_code, env=env, timeout=8)
                     if res.returncode == 0:
                         return {"ok": True, "action": "set_volume", "level": level, "method": "powershell_core_audio"}
                     return {
@@ -978,10 +960,9 @@ def _resolve_explorer_folder(raw_path: str, path_guard: PathGuard) -> Path:
     if not cleaned:
         raise ToolExecutionError("Parametro 'path' obbligatorio per open_folder.", code="missing_path")
     known = resolve_known_folder(cleaned, must_exist=False)
-    if known is not None:
-        return known
-    # Qualsiasi percorso esplicito deve superare rigorosamente PathGuard.
-    return _require_allowed_path(path_guard, cleaned, mode="list")
+    candidate = str(known) if known is not None else cleaned
+    # Anche le cartelle note (Download/Desktop/Documenti/...) devono rispettare PathGuard.
+    return _require_allowed_path(path_guard, candidate, mode="list")
 
 
 _SPOTIFY_ACTIONS = frozenset({"open", "search", "play", "pause", "resume", "next", "prev", "now_playing"})
@@ -996,11 +977,13 @@ class AppActionTool(ToolAdapter):
         kill_switch: KillSwitchController,
         launcher: WindowsAppLauncher | None = None,
         spotify_controller: SpotifyController | None = None,
+        app_adapters: ApplicationAdapterRegistry | None = None,
     ) -> None:
         self._path_guard = path_guard
         self._ks = kill_switch
         self._launcher = launcher or WindowsAppLauncher()
         self._spotify = spotify_controller or SpotifyController(launcher=self._launcher, kill_switch=self._ks)
+        self._app_adapters = app_adapters or build_default_app_adapter_registry()
         self._spec = ToolSpec(
             name="os.app_action",
             title="Azioni rapide su applicazioni",
@@ -1046,6 +1029,18 @@ class AppActionTool(ToolAdapter):
         action = str(args.get("action") or "").strip().lower()
         if app not in {"spotify", "chrome", "edge", "discord", "office", "explorer"}:
             raise ToolExecutionError("Applicazione non supportata per os.app_action.", code="unsupported_app")
+        adapter_spec = self._app_adapters.resolve_by_name(app)
+        if adapter_spec is not None and adapter_spec.draft_only and action in {"send", "send_message", "post_message"}:
+            raise ToolExecutionError(
+                f"{adapter_spec.display_name} è configurato in modalità solo bozza: invio automatico bloccato.",
+                code="draft_only_blocked",
+            )
+        if adapter_spec is not None and action not in {"open"} and action not in adapter_spec.supported_actions:
+            if not (adapter_spec.app_id == "browser" and action in {"open", "open_url", "search"}):
+                raise ToolExecutionError(
+                    f"Azione '{action}' non supportata dall'adattatore {adapter_spec.display_name}.",
+                    code="invalid_action",
+                )
         if app == "spotify" and action not in _SPOTIFY_ACTIONS:
             raise ToolExecutionError(
                 "Azioni Spotify valide: open, search, play, pause, resume, next, prev, now_playing.",
@@ -1448,6 +1443,7 @@ def build_computer_autonomy_tools(
     kill_switch: KillSwitchController,
     launcher: WindowsAppLauncher | None = None,
     perception_engine: Any | None = None,
+    app_adapters: ApplicationAdapterRegistry | None = None,
 ) -> list[ToolAdapter]:
     active_launcher = launcher or WindowsAppLauncher()
     return [
@@ -1455,7 +1451,7 @@ def build_computer_autonomy_tools(
         InputControlTool(kill_switch, perception_engine=perception_engine),
         ClipboardTool(),
         MediaControlTool(),
-        AppActionTool(path_guard, kill_switch, active_launcher),
+        AppActionTool(path_guard, kill_switch, active_launcher, app_adapters=app_adapters),
         FindDuplicatesTool(path_guard),
         FileOrganizeTool(path_guard),
     ]

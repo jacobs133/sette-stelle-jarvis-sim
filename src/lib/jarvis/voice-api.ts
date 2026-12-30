@@ -83,6 +83,7 @@ export interface VoiceSessionStateDto {
   state: "idle" | "wake_listening" | "active_listening" | "processing" | "speaking" | "muted";
   voice_enabled: boolean;
   mic_enabled: boolean;
+  push_to_talk_enabled?: boolean | undefined;
   wake_word_enabled: boolean;
   ptt_always_available: boolean;
   requires_wake_word_now: boolean;
@@ -403,6 +404,7 @@ export async function updateVoiceMode(
     mode?: VoiceModeType | undefined;
     voice_enabled?: boolean | undefined;
     mic_enabled?: boolean | undefined;
+    push_to_talk_enabled?: boolean | undefined;
     wake_word_enabled?: boolean | undefined;
     follow_up_window_s?: number | undefined;
     wake_word_threshold?: number | undefined;

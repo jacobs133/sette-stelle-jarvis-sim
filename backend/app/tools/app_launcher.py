@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from app.tools.lifecycle import KillSwitchController
+from app.tools.win32_helpers import normalize_ps_json_list, run_powershell_utf8
 
 _ALIAS_MAP: dict[str, str] = {
     "google chrome": "chrome",
@@ -236,6 +237,8 @@ def _find_running_pids(hint: str) -> list[int]:
                 ["tasklist", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
                 check=False,
             )
@@ -442,23 +445,14 @@ class WindowsAppLauncher:
             ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
             if not ps:
                 return
-            res = subprocess.run(
-                [
-                    ps,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress",
-                ],
-                capture_output=True,
-                text=True,
+            res = run_powershell_utf8(
+                ps,
+                "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress",
                 timeout=6,
-                check=False,
             )
             if res.returncode != 0 or not (res.stdout or "").strip():
                 return
-            raw = json.loads(res.stdout)
-            entries = raw if isinstance(raw, list) else [raw]
+            entries = normalize_ps_json_list(res.stdout or "")
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue

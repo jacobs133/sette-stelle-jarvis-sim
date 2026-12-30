@@ -50,7 +50,11 @@ export const VOICE_STATE_LABELS: Record<VoiceUiState, string> = {
   error: "Errore microfono o audio",
 };
 
-export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallbacks) {
+export function useVoiceAssistant(
+  settings: Settings,
+  callbacks: VoiceTurnCallbacks,
+  runtimeReady = true,
+) {
   const [voiceState, setVoiceState] = useState<VoiceUiState>("idle");
   const [micLevel, setMicLevel] = useState(0);
   const [voiceError, setVoiceError] = useState("");
@@ -259,12 +263,16 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
   }, [refreshWakeWordStatus]);
 
   useEffect(() => {
+    if (!runtimeReady) return;
     void refreshVoiceHealth();
   }, [
+    runtimeReady,
     settings.adapter,
     settings.offline,
     settings.endpoint,
     settings.voiceMode,
+    settings.voiceEnabled,
+    settings.wakeWordEnabled,
     refreshVoiceHealth,
   ]);
 
@@ -653,13 +661,16 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
 
   // Loop continuo leggero in memoria per la Wake Word locale «Jarvis» (CPU backend).
   useEffect(() => {
-    const wakeWordActive =
-      wakeWordStatus?.session?.wake_word_enabled ?? settings.voiceMode === "wake_word";
+    const wakeWordActive = wakeWordStatus?.session?.wake_word_enabled ?? settings.wakeWordEnabled;
+    const voiceEnabled = voiceHealth?.enabled ?? settings.voiceEnabled;
+    const micEnabled = wakeWordStatus?.session?.mic_enabled ?? settings.micEnabled;
     const shouldListen =
+      runtimeReady &&
       settings.adapter === "http" &&
       !settings.offline &&
       wakeWordActive &&
-      voiceHealth?.enabled !== false &&
+      voiceEnabled &&
+      micEnabled &&
       wakeWordStatus?.available === true &&
       voiceState === "idle" &&
       !followUpActive &&
@@ -796,15 +807,20 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
   }, [
     followUpActive,
     killSwitchPaused,
+    runtimeReady,
     settings.adapter,
+    settings.micEnabled,
     settings.microphoneDeviceId,
     settings.offline,
+    settings.voiceEnabled,
     settings.voiceMode,
+    settings.wakeWordEnabled,
     startFreshListening,
     stopWakeWordListener,
     voiceHealth?.enabled,
     voiceState,
     wakeWordStatus?.available,
+    wakeWordStatus?.session?.mic_enabled,
     wakeWordStatus?.session?.wake_word_enabled,
   ]);
 
@@ -813,6 +829,10 @@ export function useVoiceAssistant(settings: Settings, callbacks: VoiceTurnCallba
    * SEMPRE disponibile in tutte e 3 le modalità (PTT, Wake Word, Continua).
    */
   const togglePushToTalk = useCallback(async () => {
+    if (!settingsRef.current.pushToTalkEnabled) {
+      setVoiceError("Push-to-Talk disattivato nelle impostazioni Voce.");
+      return;
+    }
     const state = voiceStateRef.current;
     if (state === "listening") {
       const turnId = activeTurnIdRef.current ?? crypto.randomUUID();

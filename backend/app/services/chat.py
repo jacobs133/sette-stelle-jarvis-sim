@@ -35,6 +35,10 @@ from app.providers.base import GenerationRequest, ModelProvider, ProviderMessage
 from app.routing.base import RoutingDecision, TASK_CATEGORY_LABELS
 from app.routing.service import ModelRouterService
 from app.schemas.chat import ChatRequest, ChatResponse, RoutingMeta
+from app.services.universal_computer import (
+    apply_honest_execution_guard,
+    build_honest_guard_note,
+)
 
 logger = logging.getLogger("jarvis.chat")
 
@@ -141,17 +145,17 @@ class ChatService:
     def attach_action_bridge(self, action_bridge: object) -> None:
         self._action_bridge = action_bridge
 
-    async def _run_action_bridge(
+    async def _run_action_bridge_with_context(
         self,
         message: str,
         conversation_id: str,
         *,
         history: object | None = None,
         memory_context: MemoryContext | None = None,
-    ) -> str:
+    ) -> tuple[str, object | None]:
         bridge = self._action_bridge
         if bridge is None or not hasattr(bridge, "run_for_message"):
-            return ""
+            return "", None
         mem_summary = memory_context.format_for_prompt()[:600] if memory_context is not None else ""
         try:
             try:
@@ -164,13 +168,71 @@ class ChatService:
             except TypeError:
                 # Compatibilità con bridge/mock precedenti che accettano solo (message, conversation_id).
                 ctx = await bridge.run_for_message(message, conversation_id=conversation_id)
-            return ctx.format_for_prompt()
+            return ctx.format_for_prompt(), ctx
         except Exception as exc:
             logger.warning(
                 "ChatActionBridge errore non bloccante",
                 extra={"event": "chat_action_bridge_error", "error": str(exc)},
             )
+            return "", None
+
+    def _process_learning_context(self, message: str, *, history: object | None = None) -> str:
+        """Gestisce correzioni utente e richiama esperienze operative rilevanti in sola lettura."""
+        store = getattr(self._memory, "experiences", None)
+        if store is None:
             return ""
+        blocks: list[str] = []
+        last_goal = ""
+        if isinstance(history, list):
+            for item in reversed(history):
+                role = item.get("role") if isinstance(item, dict) else getattr(item, "role", "")
+                content = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
+                if role == "user" and str(content or "").strip():
+                    last_goal = str(content).strip()[:240]
+                    break
+        if hasattr(store, "record_user_feedback"):
+            try:
+                fb = store.record_user_feedback(message, goal_context=last_goal)
+                if fb.get("needs_clarification") and fb.get("clarification_question"):
+                    blocks.append(
+                        "[NOTA DI APPRENDIMENTO — CHIARIMENTO NECESSARIO]\n"
+                        "L'utente ha segnalato un errore o un'ipotesi in modo incompleto o ambiguo. "
+                        "NON salvare ancora regole permanenti e chiedi un breve chiarimento: "
+                        f"{fb['clarification_question']}"
+                    )
+                elif fb.get("recorded") and isinstance(fb.get("classification"), dict):
+                    scope_lbl = fb["classification"].get("scope_type", "situational")
+                    blocks.append(
+                        "[NOTA DI APPRENDIMENTO]\n"
+                        f"Feedback utente registrato localmente nell'archivio esperienze (ambito: {scope_lbl})."
+                    )
+            except Exception:
+                pass
+        if hasattr(store, "retrieve_relevant") and hasattr(store, "format_for_prompt"):
+            try:
+                rel = store.retrieve_relevant(message, limit=4)
+                formatted = store.format_for_prompt(rel, max_chars=950)
+                if formatted:
+                    blocks.append(formatted)
+            except Exception:
+                pass
+        return "\n\n".join(blocks)
+
+    async def _run_action_bridge(
+        self,
+        message: str,
+        conversation_id: str,
+        *,
+        history: object | None = None,
+        memory_context: MemoryContext | None = None,
+    ) -> str:
+        block, _ = await self._run_action_bridge_with_context(
+            message,
+            conversation_id,
+            history=history,
+            memory_context=memory_context,
+        )
+        return block
 
     async def _acquire_chat_lease(self, *, model_name: str, input_mode: str, owner: str) -> str | None:
         coord = self._leases
@@ -463,12 +525,17 @@ class ChatService:
             )
         )
 
-        action_context_block = await self._run_action_bridge(
+        learning_block = self._process_learning_context(request.message, history=request.history)
+        action_context_block, action_ctx = await self._run_action_bridge_with_context(
             request.message,
             conversation_id,
             history=request.history,
             memory_context=memory_context,
         )
+        if learning_block:
+            action_context_block = (
+                f"{action_context_block}\n\n{learning_block}" if action_context_block else learning_block
+            )
 
         decision, candidates = await self._decide_routing(request, memory_context)
         routing_meta: RoutingMeta | None = None
@@ -549,6 +616,12 @@ class ChatService:
                 fallback_reason=fallback_reason,
             )
 
+        final_reply = apply_honest_execution_guard(
+            result.text,
+            action_ctx,
+            user_message=request.message,
+        )
+
         # Ingestione del turno completato (idempotente sull'archivio, esegue estrazione segmentata).
         await self._memory.record_turn(
             MemoryTurnEvent(
@@ -556,7 +629,7 @@ class ChatService:
                 user_message_id=user_message_id,
                 user_content=request.message,
                 assistant_message_id=assistant_message_id,
-                assistant_content=result.text,
+                assistant_content=final_reply,
                 occurred_at=datetime.now(timezone.utc),
                 project_id=request.project_id,
                 provider=result.provider,
@@ -583,7 +656,7 @@ class ChatService:
             conversation_id=conversation_id,
             message_id=assistant_message_id,
             role="assistant",
-            reply=result.text,
+            reply=final_reply,
             provider=result.provider,
             model=result.model,
             duration_ms=result.duration_ms,
@@ -636,12 +709,17 @@ class ChatService:
             )
         )
 
-        action_context_block = await self._run_action_bridge(
+        learning_block = self._process_learning_context(request.message, history=request.history)
+        action_context_block, action_ctx = await self._run_action_bridge_with_context(
             request.message,
             conversation_id,
             history=request.history,
             memory_context=memory_context,
         )
+        if learning_block:
+            action_context_block = (
+                f"{action_context_block}\n\n{learning_block}" if action_context_block else learning_block
+            )
 
         decision, candidates = await self._decide_routing(request, memory_context)
         selected_model = decision.selected_model if decision is not None else default_model_label
@@ -850,6 +928,14 @@ class ChatService:
 
             if completed and collected:
                 full_reply = "".join(collected)
+                guard_note = build_honest_guard_note(
+                    full_reply,
+                    action_ctx,
+                    user_message=request.message,
+                )
+                if guard_note:
+                    full_reply = full_reply.rstrip() + guard_note
+                    yield guard_note
                 await self._memory.record_turn(
                     MemoryTurnEvent(
                         conversation_id=conversation_id,

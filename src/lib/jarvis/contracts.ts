@@ -50,6 +50,16 @@ export interface Settings {
   startup: boolean;
   voiceLanguage: string;
   voiceMode: "push_to_talk" | "wake_word" | "continuous";
+  voiceEnabled: boolean;
+  micEnabled: boolean;
+  pushToTalkEnabled: boolean;
+  wakeWordEnabled: boolean;
+  wakeWordThreshold: number;
+  wakeWordConfirmationFrames: number;
+  wakeWordNoiseFloor: number;
+  followUpWindowS: number;
+  sttModel: string;
+  voiceDevice: "cpu" | "cuda" | "auto";
   ttsVoice: string;
   ttsSpeed: number;
   ttsVolume: number;

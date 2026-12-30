@@ -72,12 +72,54 @@ def _health_to_response(health: VoiceComponentHealth) -> VoiceComponentHealthRes
     )
 
 
-def apply_persisted_voice_config(settings: Settings) -> Settings:
-    """Applica le preferenze vocali salvate in ``<data_dir>/settings/voice.json`` se presenti."""
-    config_path = settings.resolve_voice_config_path()
-    persisted = load_persisted_voice_config(config_path)
-    if not persisted:
-        return settings
+def _parse_iso_timestamp(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _extract_voice_updates_from_app_settings(values: dict[str, object]) -> dict[str, object]:
+    updates: dict[str, object] = {}
+    if isinstance(values.get("voice"), bool):
+        updates["voice_enabled"] = values["voice"]
+    vm = values.get("voice_mode")
+    if vm in {"push_to_talk", "wake_word", "continuous"}:
+        updates["voice_mode"] = vm
+    for flat_src, settings_dst in (
+        ("voice_language", "voice_language"),
+        ("tts_voice", "voice_tts_voice"),
+        ("tts_speed", "voice_tts_speed"),
+        ("tts_volume", "voice_tts_volume"),
+        ("microphone_device_id", "voice_microphone_device_id"),
+        ("voice_max_audio_seconds", "voice_max_audio_seconds"),
+        ("vad_threshold", "voice_vad_threshold"),
+    ):
+        if flat_src in values and values[flat_src] is not None:
+            updates[settings_dst] = values[flat_src]
+    ve = values.get("voice_engine")
+    if isinstance(ve, dict):
+        for src_k, dst_k in (
+            ("stt_provider", "voice_stt_provider"),
+            ("tts_provider", "voice_tts_provider"),
+            ("vad_provider", "voice_vad_provider"),
+            ("stt_model", "voice_stt_model"),
+            ("device", "voice_device"),
+        ):
+            if ve.get(src_k):
+                updates[dst_k] = ve[src_k]
+    return updates
+
+
+def _extract_voice_updates_from_legacy_dict(persisted: dict[str, object]) -> dict[str, object]:
     updates: dict[str, object] = {}
     key_map = {
         "enabled": "voice_enabled",
@@ -98,10 +140,88 @@ def apply_persisted_voice_config(settings: Settings) -> Settings:
     for src, dest in key_map.items():
         if src in persisted and persisted[src] is not None:
             updates[dest] = persisted[src]
+    return updates
+
+
+def apply_persisted_voice_config(settings: Settings) -> Settings:
+    """Applica le preferenze vocali salvate in ``<data_dir>/settings/voice.json`` se presenti."""
+    config_path = settings.resolve_voice_config_path()
+    persisted = load_persisted_voice_config(config_path)
+    if not persisted:
+        return settings
+    updates = _extract_voice_updates_from_legacy_dict(persisted)
     if not updates:
         return settings
     try:
         return settings.model_copy(update=updates)
+    except Exception:
+        return settings
+
+
+def resolve_startup_voice_settings(
+    settings: Settings,
+    consolidated_values: dict[str, object],
+    *,
+    app_settings_path: object | None = None,
+) -> Settings:
+    """Riconcilia ``app_settings.json`` e ``voice.json`` scegliendo la fonte più recente senza perdere provider reali."""
+    config_path = settings.resolve_voice_config_path()
+    voice_raw = load_persisted_voice_config(config_path)
+    legacy_updates = _extract_voice_updates_from_legacy_dict(voice_raw) if voice_raw else {}
+    app_updates = _extract_voice_updates_from_app_settings(consolidated_values)
+
+    app_has_file = False
+    if app_settings_path is not None and hasattr(app_settings_path, "is_file"):
+        try:
+            app_has_file = bool(app_settings_path.is_file())
+        except OSError:
+            app_has_file = False
+
+    if not legacy_updates and not app_has_file:
+        return settings
+    if not legacy_updates:
+        merged = dict(app_updates)
+    elif not app_has_file:
+        merged = dict(legacy_updates)
+    else:
+        app_ts = _parse_iso_timestamp(consolidated_values.get("updated_at"))
+        voice_ts = _parse_iso_timestamp(voice_raw.get("updated_at"))
+        if voice_ts is None and config_path is not None:
+            try:
+                voice_ts = config_path.stat().st_mtime
+            except OSError:
+                voice_ts = None
+        if app_ts is None and app_settings_path is not None and hasattr(app_settings_path, "stat"):
+            try:
+                app_ts = app_settings_path.stat().st_mtime
+            except OSError:
+                app_ts = None
+
+        app_is_newer = app_ts is not None and (voice_ts is None or app_ts >= voice_ts)
+        if app_is_newer:
+            merged = dict(legacy_updates)
+            merged.update(app_updates)
+            # Non azzerare provider reali (es. piper/faster_whisper/silero_vad) con placeholder 'disabled'.
+            for pk in ("voice_stt_provider", "voice_tts_provider", "voice_vad_provider"):
+                if merged.get(pk) == "disabled" and legacy_updates.get(pk) not in (None, "", "disabled"):
+                    merged[pk] = legacy_updates[pk]
+        else:
+            merged = dict(app_updates)
+            merged.update(legacy_updates)
+
+    # Se la voce è attiva ma tutti i provider sono ancora 'disabled', attiva i provider locali V3.
+    if merged.get("voice_enabled") is True:
+        if merged.get("voice_stt_provider", settings.voice_stt_provider) == "disabled" and legacy_updates.get("voice_stt_provider") not in (None, "disabled"):
+            merged["voice_stt_provider"] = legacy_updates["voice_stt_provider"]
+        if merged.get("voice_tts_provider", settings.voice_tts_provider) == "disabled" and legacy_updates.get("voice_tts_provider") not in (None, "disabled"):
+            merged["voice_tts_provider"] = legacy_updates["voice_tts_provider"]
+        if merged.get("voice_vad_provider", settings.voice_vad_provider) == "disabled" and legacy_updates.get("voice_vad_provider") not in (None, "disabled"):
+            merged["voice_vad_provider"] = legacy_updates["voice_vad_provider"]
+
+    if not merged:
+        return settings
+    try:
+        return settings.model_copy(update=merged)
     except Exception:
         return settings
 
@@ -595,7 +715,10 @@ class VoiceService:
             else:
                 self._settings = new_settings
 
-            persisted_payload = {
+            config_path = self._settings.resolve_voice_config_path()
+            existing_voice_json = load_persisted_voice_config(config_path)
+            persisted_payload: dict[str, object] = {
+                **existing_voice_json,
                 "enabled": self._settings.voice_enabled,
                 "stt_provider": self._settings.voice_stt_provider,
                 "tts_provider": self._settings.voice_tts_provider,
@@ -610,8 +733,8 @@ class VoiceService:
                 "vad_threshold": self._settings.voice_vad_threshold,
                 "max_audio_seconds": self._settings.voice_max_audio_seconds,
                 "microphone_device_id": self._settings.voice_microphone_device_id,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            config_path = self._settings.resolve_voice_config_path()
             if config_path is not None:
                 save_persisted_voice_config(config_path, persisted_payload)
             if callable(self._on_config_saved):
@@ -621,6 +744,106 @@ class VoiceService:
                     pass
 
         return self.get_config()
+
+    async def sync_from_app_settings(self, saved: dict[str, object], patch: dict[str, object]) -> None:
+        """Allinea i provider vocali e ``voice.json`` dopo una modifica su ``/api/v1/settings``."""
+        voice_keys = {
+            "voice",
+            "voice_language",
+            "voice_mode",
+            "tts_voice",
+            "tts_speed",
+            "tts_volume",
+            "microphone_device_id",
+            "voice_max_audio_seconds",
+            "vad_threshold",
+            "voice_engine",
+            "wake_word",
+            "microphone",
+            "push_to_talk",
+        }
+        if not any(k in patch for k in voice_keys):
+            return
+
+        updates: dict[str, object] = {}
+        if "voice" in patch and isinstance(saved.get("voice"), bool):
+            updates["voice_enabled"] = saved["voice"]
+        if "voice_mode" in patch and saved.get("voice_mode") in {"push_to_talk", "wake_word", "continuous"}:
+            updates["voice_mode"] = saved["voice_mode"]
+        for flat_src, settings_dst in (
+            ("voice_language", "voice_language"),
+            ("tts_voice", "voice_tts_voice"),
+            ("tts_speed", "voice_tts_speed"),
+            ("tts_volume", "voice_tts_volume"),
+            ("microphone_device_id", "voice_microphone_device_id"),
+            ("voice_max_audio_seconds", "voice_max_audio_seconds"),
+            ("vad_threshold", "voice_vad_threshold"),
+        ):
+            if flat_src in patch and saved.get(flat_src) is not None:
+                updates[settings_dst] = saved[flat_src]
+        ve_patch = patch.get("voice_engine")
+        ve_saved = saved.get("voice_engine")
+        if isinstance(ve_patch, dict) and isinstance(ve_saved, dict):
+            for src_k, dst_k in (
+                ("stt_provider", "voice_stt_provider"),
+                ("tts_provider", "voice_tts_provider"),
+                ("vad_provider", "voice_vad_provider"),
+                ("stt_model", "voice_stt_model"),
+                ("device", "voice_device"),
+            ):
+                if src_k in ve_patch and ve_saved.get(src_k):
+                    updates[dst_k] = ve_saved[src_k]
+
+        if updates:
+            try:
+                new_settings = self._settings.model_copy(update=updates)
+            except Exception:
+                new_settings = self._settings
+            heavy_keys = {
+                "voice_enabled",
+                "voice_stt_provider",
+                "voice_tts_provider",
+                "voice_vad_provider",
+                "voice_stt_model",
+                "voice_tts_voice",
+                "voice_device",
+                "voice_vad_threshold",
+            }
+            if any(k in heavy_keys for k in updates):
+                await self.aclose()
+                self._settings = new_settings
+                self._build_components()
+            else:
+                self._settings = new_settings
+
+        config_path = self._settings.resolve_voice_config_path()
+        if config_path is not None:
+            existing_voice_json = load_persisted_voice_config(config_path)
+            payload: dict[str, object] = {
+                **existing_voice_json,
+                "enabled": self._settings.voice_enabled,
+                "stt_provider": self._settings.voice_stt_provider,
+                "tts_provider": self._settings.voice_tts_provider,
+                "vad_provider": self._settings.voice_vad_provider,
+                "stt_model": self._settings.voice_stt_model,
+                "tts_voice": self._settings.voice_tts_voice,
+                "tts_speed": self._settings.voice_tts_speed,
+                "tts_volume": self._settings.voice_tts_volume,
+                "language": self._settings.voice_language,
+                "device": self._settings.voice_device,
+                "mode": self._settings.voice_mode,
+                "vad_threshold": self._settings.voice_vad_threshold,
+                "max_audio_seconds": self._settings.voice_max_audio_seconds,
+                "microphone_device_id": self._settings.voice_microphone_device_id,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if isinstance(saved.get("microphone"), bool):
+                payload["microphone"] = saved["microphone"]
+            if isinstance(saved.get("push_to_talk"), bool):
+                payload["push_to_talk"] = saved["push_to_talk"]
+            if isinstance(saved.get("wake_word"), bool):
+                payload["wake_word"] = saved["wake_word"]
+            save_persisted_voice_config(config_path, payload)
 
     def list_models(self) -> VoiceCatalogResponse:
         whisper_dir = self._settings.resolve_whisper_models_dir()

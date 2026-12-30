@@ -70,6 +70,7 @@ class TaskOrchestrator:
         event_bus: EventBus | None = None,
         lease_coordinator: GpuLeaseCoordinator | None = None,
         model_router: Any | None = None,
+        experience_store: Any | None = None,
         max_concurrent_steps: int = 3,
         max_correction_cycles: int = 2,
     ) -> None:
@@ -80,6 +81,7 @@ class TaskOrchestrator:
         self._event_bus = event_bus
         self._leases = lease_coordinator
         self._router = model_router
+        self._experiences = experience_store
         self._agents = build_specialist_registry()
         self._max_concurrent = max(1, min(6, int(max_concurrent_steps)))
         self._max_correction_cycles = max(0, min(4, int(max_correction_cycles)))
@@ -92,14 +94,77 @@ class TaskOrchestrator:
     def attach_model_router(self, model_router: Any) -> None:
         self._router = model_router
 
+    def attach_experience_store(self, experience_store: Any | None) -> None:
+        self._experiences = experience_store
+
+    def _record_task_experience(self, task: dict[str, Any] | None, steps: list[dict[str, Any]]) -> None:
+        store = self._experiences
+        if store is None or task is None or not hasattr(store, "record_experience"):
+            return
+        status = str(task.get("status") or "").lower()
+        if status in {"cancelled", "waiting_approval", "running", "paused"}:
+            return
+        tools = [str(s.get("tool_name") or "") for s in steps if s.get("tool_name")]
+        try:
+            store.record_experience(
+                kind="success" if status == "completed" else "error",
+                situation=str(task.get("title") or task.get("goal") or "Task multi-step"),
+                goal=str(task.get("goal") or task.get("title") or "Task orchestrato"),
+                actions=tools[:12],
+                tools_used=tools[:12],
+                outcome_status="succeeded" if status == "completed" else status,
+                observed_result=str(task.get("result_summary") or ""),
+                error_summary=str(task.get("error") or ""),
+                component="orchestrator",
+                scope_type="situational",
+                epistemic_status="verified_experience",
+                success_delta=1 if status == "completed" else 0,
+                failure_delta=1 if status == "failed" else 0,
+            )
+        except Exception:
+            pass
+
+    def _mark_active_steps_cancelled(self, task_id: str, reason: str) -> None:
+        try:
+            now_iso = _utc_now_iso()
+            for st in self._ops.list_task_steps(task_id):
+                if st.get("status") in {"running", "pending", "waiting_approval"}:
+                    self._ops.update_task_step(
+                        st["id"],
+                        status="cancelled",
+                        stage="kill_switch_active",
+                        error=reason,
+                        finished_at=now_iso,
+                    )
+        except Exception:
+            pass
+
+    def _merge_checkpoint(self, task_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """Aggiorna il checkpoint senza cancellare campi persistenti come live_instructions."""
+        current = self._ops.get_task(task_id)
+        existing = (
+            dict(current.get("checkpoint") or {})
+            if current is not None and isinstance(current.get("checkpoint"), dict)
+            else {}
+        )
+        existing.update(updates)
+        return existing
+
     def _on_kill_switch(self, reason: str) -> None:
+        kill_reason = f"Arrestato dal Kill Switch globale: {reason}" if reason else "Arrestato dal Kill Switch globale"
         for task_id in list(self._running_handles.keys()):
             self._cancel_flags.add(task_id)
             h = self._running_handles.get(task_id)
             if h is not None and not h.done():
                 h.cancel()
-            self._ops.update_task(task_id, status="paused", error=f"Fermato dal Kill Switch: {reason}")
-            self._emit("agents.task_updated", {"task_id": task_id, "status": "paused", "reason": reason})
+            self._mark_active_steps_cancelled(task_id, kill_reason)
+            self._ops.update_task(
+                task_id,
+                status="cancelled",
+                error=kill_reason,
+                finished_at=_utc_now_iso(),
+            )
+            self._emit("agents.task_updated", {"task_id": task_id, "status": "cancelled", "reason": kill_reason})
 
     def _emit(self, event_type: str, payload: Mapping[str, Any]) -> None:
         if self._event_bus is not None:
@@ -562,14 +627,67 @@ class TaskOrchestrator:
                     "tainted": False,
                 }
 
-            # Step organizzativo o di sintesi senza invocazione tool.
+            # Step organizzativo o di sintesi senza invocazione tool: onesto sullo stato reale a monte.
             if not tool_name:
-                summary = f"[{agent.name}] Elaborazione completata e registrata."
+                upstream_ids = set(step.get("depends_on") or [])
+                upstream = [all_steps_by_id[u] for u in upstream_ids if u in all_steps_by_id]
+                latest_instr = ""
+                cur_task = self._ops.get_task(task_id)
+                if cur_task is not None and isinstance(cur_task.get("checkpoint"), dict):
+                    latest_instr = str(cur_task["checkpoint"].get("latest_instruction") or "").strip()
+
+                if upstream:
+                    failed_up = [s for s in upstream if s.get("status") == "failed"]
+                    partial_up = [
+                        s for s in upstream
+                        if s.get("status") in {"partially_completed", "needs_review", "stale_context"}
+                        or s.get("verification_status") in {"partially_completed", "unverified", "failed"}
+                    ]
+                    if failed_up:
+                        details = "; ".join(
+                            f"step {s.get('seq')}: {s.get('error') or s.get('output_summary') or 'fallito'}"
+                            for s in failed_up[:4]
+                        )
+                        summary = f"[{agent.name}] Sintesi bloccata da esiti falliti a monte: {details}"
+                        step_status = "failed"
+                        v_status = "failed"
+                        outcome_key = "failed"
+                    elif partial_up:
+                        details = "; ".join(
+                            f"step {s.get('seq')}: {s.get('output_summary') or s.get('status')}"
+                            for s in partial_up[:4]
+                        )
+                        summary = f"[{agent.name}] Esito parziale/non verificato a monte: {details}"
+                        step_status = "partially_completed"
+                        v_status = "partially_completed"
+                        outcome_key = "partially_completed"
+                    else:
+                        highlights = "; ".join(
+                            f"step {s.get('seq')} ({s.get('agent_id')}): {str(s.get('output_summary') or 'ok')[:120]}"
+                            for s in upstream[:4]
+                        )
+                        summary = f"[{agent.name}] Coordinamento basato sugli esiti reali: {highlights}"
+                        if latest_instr:
+                            summary += f" | Istruzione utente considerata: {latest_instr[:140]}"
+                        step_status = "completed"
+                        v_status = "evidence_synthesized"
+                        outcome_key = "completed"
+                else:
+                    summary = f"[{agent.name}] Nota di coordinamento registrata (nessun tool eseguito)."
+                    if latest_instr:
+                        summary += f" Istruzione utente considerata: {latest_instr[:140]}"
+                    step_status = "completed"
+                    v_status = "not_required"
+                    outcome_key = "completed"
+
                 self._ops.update_task_step(
                     step["id"],
-                    status="completed",
+                    status=step_status,
+                    stage="result_observed" if upstream else "coordinated",
                     output_summary=summary,
-                    verification_status="not_required",
+                    evidence=summary[:300] if upstream else None,
+                    verification_status=v_status,
+                    error=summary if step_status == "failed" else None,
                     finished_at=_utc_now_iso(),
                 )
                 self._record_agent_message(
@@ -577,11 +695,11 @@ class TaskOrchestrator:
                     step_id=step["id"],
                     from_agent=agent.id,
                     to_agent="orchestrator",
-                    message_type="handoff",
+                    message_type="error_report" if step_status == "failed" else "handoff",
                     summary=summary,
                     tainted=task_tainted,
                 )
-                return {"outcome": "completed", "tainted": False}
+                return {"outcome": outcome_key, "tainted": False, "error": summary if step_status == "failed" else None}
 
             taint_sources = ("other_agent",) if task_tainted else ()
             try:
@@ -616,15 +734,28 @@ class TaskOrchestrator:
             if result.tainted:
                 self._ops.update_task(task_id, tainted=True)
 
-            if result.ok:
+            if result.status in {"kill_switch_active", "cancelled"} or getattr(result, "cancelled", False):
+                err_msg = result.error or "Arrestato dal Kill Switch globale."
                 self._ops.update_task_step(
                     step["id"],
-                    status="completed",
+                    status="cancelled",
+                    stage="kill_switch_active",
+                    error=err_msg,
+                    output_summary=result.summary,
+                    finished_at=_utc_now_iso(),
+                )
+                return {"outcome": "kill_switch", "error": err_msg, "tainted": result.tainted}
+
+            if result.ok:
+                step_status = "partially_completed" if result.status == "partially_completed" else "completed"
+                self._ops.update_task_step(
+                    step["id"],
+                    status=step_status,
                     stage="result_observed",
                     output_summary=result.summary,
                     evidence=result.summary,
                     tainted=result.tainted,
-                    verification_status="evidence_recorded",
+                    verification_status="partially_completed" if step_status == "partially_completed" else "evidence_recorded",
                     finished_at=_utc_now_iso(),
                 )
                 self._record_agent_message(
@@ -634,14 +765,14 @@ class TaskOrchestrator:
                     to_agent="verification",
                     message_type="handoff",
                     summary=result.summary,
-                    payload={"tool_name": tool_name},
+                    payload={"tool_name": tool_name, "status": step_status},
                     tainted=result.tainted,
                 )
                 self._emit(
                     "agents.step_updated",
-                    {"task_id": task_id, "step_id": step["id"], "status": "completed", "summary": result.summary},
+                    {"task_id": task_id, "step_id": step["id"], "status": step_status, "summary": result.summary},
                 )
-                return {"outcome": "completed", "tainted": result.tainted}
+                return {"outcome": step_status, "tainted": result.tainted}
 
             if result.requires_ui_confirmation and result.approval_id:
                 self._ops.update_task_step(
@@ -707,7 +838,14 @@ class TaskOrchestrator:
         if task is None:
             raise ValueError(f"Task non trovato: {task_id}")
         if self._kill_switch.is_active:
-            updated = self._ops.update_task(task_id, status="paused", error="Kill Switch globale attivo.")
+            kill_msg = "Arrestato dal Kill Switch globale."
+            self._mark_active_steps_cancelled(task_id, kill_msg)
+            updated = self._ops.update_task(
+                task_id,
+                status="cancelled",
+                error=kill_msg,
+                finished_at=_utc_now_iso(),
+            )
             return {"task": updated, "steps": self._ops.list_task_steps(task_id)}
 
         self._pause_flags.discard(task_id)
@@ -726,14 +864,53 @@ class TaskOrchestrator:
         try:
             while True:
                 if self._kill_switch.is_active:
-                    self._ops.update_task(task_id, status="paused", error="Interrotto da Kill Switch globale.")
+                    kill_msg = "Arrestato dal Kill Switch globale."
+                    self._mark_active_steps_cancelled(task_id, kill_msg)
+                    self._ops.update_task(task_id, status="cancelled", error=kill_msg, finished_at=_utc_now_iso())
                     break
                 if task_id in self._cancel_flags:
+                    self._mark_active_steps_cancelled(task_id, "Task annullato.")
                     self._ops.update_task(task_id, status="cancelled", finished_at=_utc_now_iso())
                     break
                 if task_id in self._pause_flags:
                     self._ops.update_task(task_id, status="paused")
                     break
+
+                # Rilegge e riconosce eventuali live_instructions iniettate durante l'esecuzione.
+                fresh_task = self._ops.get_task(task_id)
+                if fresh_task is not None:
+                    task = fresh_task
+                    cp = fresh_task.get("checkpoint") if isinstance(fresh_task.get("checkpoint"), dict) else {}
+                    live_list = list(cp.get("live_instructions") or [])
+                    consumed = int(cp.get("consumed_instruction_count") or 0)
+                    if len(live_list) > consumed:
+                        newest = live_list[consumed:]
+                        latest_text = str(newest[-1].get("text") or "") if isinstance(newest[-1], dict) else str(newest[-1])
+                        merged_cp = self._merge_checkpoint(
+                            task_id,
+                            {
+                                "consumed_instruction_count": len(live_list),
+                                "last_acknowledged_instruction": latest_text[:500],
+                            },
+                        )
+                        self._ops.update_task(task_id, checkpoint=merged_cp)
+                        self._record_agent_message(
+                            task_id=task_id,
+                            step_id=None,
+                            from_agent="orchestrator",
+                            to_agent="personal_assistant",
+                            message_type="instruction_acknowledged",
+                            summary=f"Istruzione live acquisita ({len(newest)} nuove): {latest_text[:180]}",
+                            payload={"consumed_instruction_count": len(live_list)},
+                        )
+                        self._emit(
+                            "agents.task_updated",
+                            {
+                                "task_id": task_id,
+                                "status": "running",
+                                "instruction_acknowledged": latest_text[:200],
+                            },
+                        )
 
                 steps = self._ops.list_task_steps(task_id)
                 by_id = {s["id"]: s for s in steps}
@@ -749,6 +926,10 @@ class TaskOrchestrator:
                         self._emit("tasks.failed", {"task_id": task_id, "title": task["title"]})
                     elif any(s["status"] == "waiting_approval" for s in steps):
                         self._ops.update_task(task_id, status="waiting_approval")
+                    elif any(s["status"] in {"partially_completed", "stale_context", "needs_review"} for s in steps):
+                        summary = "Completamento parziale: alcuni step richiedono verifica o non sono confermati."
+                        self._ops.update_task(task_id, status="partially_completed", result_summary=summary, finished_at=_utc_now_iso())
+                        self._emit("agents.task_updated", {"task_id": task_id, "status": "partially_completed", "summary": summary})
                     elif all(s["status"] in {"completed", "skipped"} for s in steps):
                         summary = f"Completati {len(steps)} step."
                         self._ops.update_task(task_id, status="completed", result_summary=summary, finished_at=_utc_now_iso())
@@ -798,14 +979,19 @@ class TaskOrchestrator:
                         task_tainted = True
                     outcome = res.get("outcome")
                     if outcome == "kill_switch":
-                        self._ops.update_task(task_id, status="paused", error="Interrotto da Kill Switch globale.")
+                        kill_msg = "Arrestato dal Kill Switch globale."
+                        self._mark_active_steps_cancelled(task_id, kill_msg)
+                        self._ops.update_task(task_id, status="cancelled", error=kill_msg, finished_at=_utc_now_iso())
                         stop_loop = True
                         break
                     if outcome == "waiting_approval":
                         self._ops.update_task(
                             task_id,
                             status="waiting_approval",
-                            checkpoint={"awaiting_step": st["id"], "approval_id": res.get("approval_id")},
+                            checkpoint=self._merge_checkpoint(
+                                task_id,
+                                {"awaiting_step": st["id"], "approval_id": res.get("approval_id")},
+                            ),
                         )
                         stop_loop = True
                         break
@@ -849,20 +1035,46 @@ class TaskOrchestrator:
                         self._emit("tasks.failed", {"task_id": task_id, "title": task["title"], "error": res.get("error")})
                         stop_loop = True
                         break
-                    elif outcome == "completed":
-                        self._ops.update_task(task_id, checkpoint={"last_completed_step": st["id"], "seq": st["seq"]})
+                    elif outcome in {"completed", "partially_completed"}:
+                        self._ops.update_task(
+                            task_id,
+                            checkpoint=self._merge_checkpoint(
+                                task_id,
+                                {"last_completed_step": st["id"], "seq": st["seq"]},
+                            ),
+                        )
 
                 if stop_loop:
                     break
         except asyncio.CancelledError:
-            self._ops.update_task(task_id, status="paused", error="Esecuzione interrotta.")
+            if self._kill_switch.is_active or task_id in self._cancel_flags:
+                cancel_msg = "Arrestato dal Kill Switch globale." if self._kill_switch.is_active else "Esecuzione annullata."
+                self._mark_active_steps_cancelled(task_id, cancel_msg)
+                self._ops.update_task(task_id, status="cancelled", error=cancel_msg, finished_at=_utc_now_iso())
+            else:
+                self._ops.update_task(task_id, status="paused", error="Esecuzione interrotta.")
         finally:
             self._running_handles.pop(task_id, None)
 
         final_task = self._ops.get_task(task_id)
         final_steps = self._ops.list_task_steps(task_id)
+        self._record_task_experience(final_task, final_steps)
+        raw_status = str(final_task["status"]) if final_task else "unknown"
+        canonical_map = {
+            "completed": "succeeded",
+            "waiting_approval": "awaiting_permission",
+            "partially_completed": "partially_completed",
+            "failed": "failed",
+            "cancelled": "cancelled",
+            "running": "running",
+            "pending": "planned",
+        }
         self._emit(
             "agents.task_updated",
-            {"task_id": task_id, "status": final_task["status"] if final_task else "unknown"},
+            {
+                "task_id": task_id,
+                "status": raw_status,
+                "canonical_status": canonical_map.get(raw_status, "needs_review"),
+            },
         )
         return {"task": final_task, "steps": final_steps}

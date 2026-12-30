@@ -104,6 +104,7 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "confirmations": True,
     "microphone": True,
     "voice": True,
+    "push_to_talk": True,
     "wake_word": False,
     "voice_language": "it",
     "voice_mode": "push_to_talk",
@@ -356,6 +357,7 @@ def validate_app_settings(raw: dict[str, Any], *, base: dict[str, Any] | None = 
         "confirmations",
         "microphone",
         "voice",
+        "push_to_talk",
         "wake_word",
         "chat_show_memory_hint",
     ):
@@ -525,6 +527,9 @@ class AppSettingsStore:
                     backups.append(bak)
                 voice_flat_map = {
                     "enabled": "voice",
+                    "microphone": "microphone",
+                    "push_to_talk": "push_to_talk",
+                    "wake_word": "wake_word",
                     "language": "voice_language",
                     "mode": "voice_mode",
                     "tts_voice": "tts_voice",
@@ -533,13 +538,33 @@ class AppSettingsStore:
                     "microphone_device_id": "microphone_device_id",
                     "max_audio_seconds": "voice_max_audio_seconds",
                     "vad_threshold": "vad_threshold",
+                    "wake_word_threshold": "wake_word_threshold",
+                    "wake_word_confirmation_frames": "wake_word_confirmation_frames",
+                    "wake_word_noise_floor": "wake_word_noise_floor",
+                    "follow_up_window_s": "follow_up_window_s",
                 }
                 for src_key, dst_key in voice_flat_map.items():
                     if src_key in raw_voice and raw_voice[src_key] is not None:
+                        # Migrazione non distruttiva: se app_settings.json ha già un valore esplicito
+                        # salvato dall'utente (updated_at presente), non sovrascriverlo con un legacy vecchio.
+                        if (
+                            self._path.is_file()
+                            and current.get("updated_at") is not None
+                            and current.get(dst_key) != DEFAULT_APP_SETTINGS.get(dst_key)
+                        ):
+                            continue
                         patch[dst_key] = raw_voice[src_key]
                 engine_patch: dict[str, Any] = {}
                 for k in ("stt_provider", "tts_provider", "vad_provider", "stt_model", "device"):
                     if k in raw_voice and raw_voice[k] is not None:
+                        existing_engine = current.get("voice_engine") if isinstance(current.get("voice_engine"), dict) else {}
+                        if (
+                            self._path.is_file()
+                            and current.get("updated_at") is not None
+                            and existing_engine.get(k) not in (None, "", "disabled")
+                            and raw_voice[k] == "disabled"
+                        ):
+                            continue
                         engine_patch[k] = raw_voice[k]
                 if engine_patch:
                     patch["voice_engine"] = engine_patch
@@ -654,6 +679,9 @@ class AppSettingsStore:
         patch: dict[str, Any] = {}
         flat_map = {
             "enabled": "voice",
+            "microphone": "microphone",
+            "push_to_talk": "push_to_talk",
+            "wake_word": "wake_word",
             "language": "voice_language",
             "mode": "voice_mode",
             "tts_voice": "tts_voice",
@@ -662,6 +690,10 @@ class AppSettingsStore:
             "microphone_device_id": "microphone_device_id",
             "max_audio_seconds": "voice_max_audio_seconds",
             "vad_threshold": "vad_threshold",
+            "wake_word_threshold": "wake_word_threshold",
+            "wake_word_confirmation_frames": "wake_word_confirmation_frames",
+            "wake_word_noise_floor": "wake_word_noise_floor",
+            "follow_up_window_s": "follow_up_window_s",
         }
         for src, dst in flat_map.items():
             if src in voice_cfg and voice_cfg[src] is not None:

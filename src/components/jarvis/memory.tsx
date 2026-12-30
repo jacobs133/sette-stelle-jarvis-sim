@@ -24,12 +24,19 @@ import {
   createMemoryBackup,
   createMemoryItem,
   createMemoryLink,
+  deleteExperienceItem,
+  deleteImprovementProposal,
   deleteMemoryCategory,
   deleteMemoryItem,
   deleteMemoryLink,
   deleteStoredConversation,
   EPISTEMIC_LABELS,
+  EXPERIENCE_KIND_LABELS,
+  EXPERIENCE_SCOPE_LABELS,
   exportMemoryData,
+  fetchExperiences,
+  fetchExperienceStats,
+  fetchImprovementProposals,
   fetchMemoryBackups,
   fetchMemoryItems,
   fetchMemoryLinks,
@@ -37,6 +44,7 @@ import {
   fetchMemoryStats,
   fetchStoredConversationMessages,
   fetchStoredConversations,
+  fetchStrategyStats,
   getExtractionStatus,
   importMemoryData,
   LINK_RELATION_LABELS,
@@ -46,7 +54,11 @@ import {
   updateMemoryItem,
   updateMemoryPolicy,
   wipeAllMemoryData,
+  type ExperienceKind,
+  type ExperienceRecordDto,
+  type ExperienceStatsDto,
   type ExtractionStatsDto,
+  type ImprovementProposalDto,
   type MemoryBackupItemDto,
   type MemoryItemDto,
   type MemoryLinkDto,
@@ -54,6 +66,7 @@ import {
   type MemoryStatsDto,
   type StoredConversationDto,
   type StoredMessageDto,
+  type StrategyStatsDto,
   type V4EpistemicStatus,
   type V4LinkRelation,
   type V4MemoryKind,
@@ -82,7 +95,7 @@ const V4_KINDS: V4MemoryKind[] = [
   "working",
 ];
 
-type MemoryTab = "records" | "links" | "conversations" | "policy" | "backups";
+type MemoryTab = "records" | "experiences" | "links" | "conversations" | "policy" | "backups";
 
 export function MemoryPage() {
   const { settings } = useJarvis();
@@ -96,6 +109,12 @@ export function MemoryPage() {
 
   const [tab, setTab] = useState<MemoryTab>("records");
   const [items, setItems] = useState<MemoryItemDto[]>([]);
+  const [experiences, setExperiences] = useState<ExperienceRecordDto[]>([]);
+  const [experienceStats, setExperienceStats] = useState<ExperienceStatsDto | null>(null);
+  const [strategies, setStrategies] = useState<StrategyStatsDto[]>([]);
+  const [proposals, setProposals] = useState<ImprovementProposalDto[]>([]);
+  const [expQuery, setExpQuery] = useState("");
+  const [expKind, setExpKind] = useState<ExperienceKind | "all">("all");
   const [links, setLinks] = useState<MemoryLinkDto[]>([]);
   const [stats, setStats] = useState<MemoryStatsDto | null>(null);
   const [policy, setPolicy] = useState<MemoryPolicyDto | null>(null);
@@ -141,6 +160,10 @@ export function MemoryPage() {
         fetchedBackups,
         fetchedConvs,
         fetchedExtractions,
+        fetchedExps,
+        fetchedExpStats,
+        fetchedStrats,
+        fetchedProps,
       ] = await Promise.all([
         fetchMemoryItems(settings.endpoint, {
           q,
@@ -154,6 +177,13 @@ export function MemoryPage() {
         fetchMemoryBackups(settings.endpoint),
         fetchStoredConversations(settings.endpoint),
         getExtractionStatus(settings.endpoint).catch(() => null),
+        fetchExperiences(settings.endpoint, {
+          q: expQuery.trim() || undefined,
+          kind: expKind === "all" ? undefined : expKind,
+        }).catch(() => []),
+        fetchExperienceStats(settings.endpoint).catch(() => null),
+        fetchStrategyStats(settings.endpoint).catch(() => []),
+        fetchImprovementProposals(settings.endpoint).catch(() => []),
       ]);
       setItems(fetchedItems);
       setLinks(fetchedLinks);
@@ -162,6 +192,10 @@ export function MemoryPage() {
       setBackups(fetchedBackups.items);
       setConversations(fetchedConvs);
       setExtractionStats(fetchedExtractions ?? fetchedStats.extraction_stats ?? null);
+      setExperiences(fetchedExps);
+      setExperienceStats(fetchedExpStats);
+      setStrategies(fetchedStrats);
+      setProposals(fetchedProps);
     } catch (err) {
       setError(
         err instanceof Error
@@ -171,7 +205,16 @@ export function MemoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [backendReady, category, includeSensitive, includeSuperseded, q, settings.endpoint]);
+  }, [
+    backendReady,
+    category,
+    expKind,
+    expQuery,
+    includeSensitive,
+    includeSuperseded,
+    q,
+    settings.endpoint,
+  ]);
 
   useEffect(() => {
     const timer = setTimeout(() => void loadAll(), q ? 200 : 0);
@@ -347,6 +390,7 @@ export function MemoryPage() {
             {(
               [
                 ["records", "Ricordi"],
+                ["experiences", "Esperienze"],
                 ["links", "Collegamenti"],
                 ["conversations", "Cronologia chat"],
                 ["policy", "Apprendimento & Privacy"],
@@ -376,6 +420,188 @@ export function MemoryPage() {
             <p className="demo-notice mb-4" role="alert">
               {error}
             </p>
+          )}
+
+          {tab === "experiences" && (
+            <div className="space-y-4">
+              {experienceStats && (
+                <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                  <div className="panel p-3">
+                    <div className="muted text-xs">Esperienze attive</div>
+                    <strong className="text-xl">{experienceStats.total_active}</strong>
+                  </div>
+                  <div className="panel p-3">
+                    <div className="muted text-xs">Strategie monitorate</div>
+                    <strong className="text-xl">{experienceStats.strategy_entries}</strong>
+                  </div>
+                  <div className="panel p-3">
+                    <div className="muted text-xs">Proposte in revisione</div>
+                    <strong className="text-xl">{experienceStats.pending_proposals}</strong>
+                  </div>
+                  <div className="panel p-3">
+                    <div className="muted text-xs">Auto-modifica codice</div>
+                    <strong className="text-xs text-emerald-400">
+                      Disabilitata (solo revisione)
+                    </strong>
+                  </div>
+                </div>
+              )}
+
+              <Panel title="Esperienze operative e correzioni apprese">
+                <div className="toolbar mb-3">
+                  <div className="search-input">
+                    <Search size={16} />
+                    <input
+                      className="input"
+                      aria-label="Cerca nelle esperienze"
+                      placeholder="Cerca errori, correzioni, soluzioni…"
+                      value={expQuery}
+                      onChange={(e) => setExpQuery(e.target.value)}
+                    />
+                  </div>
+                  <div className="filters">
+                    {(
+                      [
+                        ["all", "Tutte"],
+                        ["error", "Errori"],
+                        ["success", "Successi"],
+                        ["correction", "Correzioni"],
+                        ["preference_rule", "Preferenze"],
+                        ["workaround", "Alternative"],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        className={`filter ${expKind === k ? "selected" : ""}`}
+                        onClick={() => setExpKind(k)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {experiences.length === 0 ? (
+                  <p className="muted text-xs">
+                    Nessuna esperienza registrata per i filtri attuali.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {experiences.map((exp) => (
+                      <div
+                        key={exp.id}
+                        className="rounded border border-border/60 p-3 text-xs space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge {...(exp.kind === "error" ? {} : { tone: "cyan" })}>
+                              {EXPERIENCE_KIND_LABELS[exp.kind]}
+                            </Badge>
+                            <Badge>{EXPERIENCE_SCOPE_LABELS[exp.scope_type]}</Badge>
+                            <Badge>Conf. {Math.round(exp.confidence * 100)}%</Badge>
+                            <span className="muted">
+                              Evidenze: {exp.evidence_count} · {exp.environment_scope}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="button outlined"
+                            onClick={async () => {
+                              try {
+                                await deleteExperienceItem(settings.endpoint, exp.id);
+                                toast.success("Esperienza eliminata.");
+                                await loadAll();
+                              } catch (err) {
+                                toast.error(
+                                  err instanceof Error ? err.message : "Errore eliminazione.",
+                                );
+                              }
+                            }}
+                          >
+                            <Trash2 size={12} /> Elimina
+                          </button>
+                        </div>
+                        <div className="font-medium text-sm">{exp.goal}</div>
+                        {exp.tools_used.length > 0 && (
+                          <div className="muted">Strumenti: {exp.tools_used.join(", ")}</div>
+                        )}
+                        {exp.error_summary && (
+                          <div className="text-amber-400">Errore: {exp.error_summary}</div>
+                        )}
+                        {exp.solution && <div>Soluzione: {exp.solution}</div>}
+                        {exp.limitations && <div className="muted">Limiti: {exp.limitations}</div>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Panel>
+
+              {strategies.length > 0 && (
+                <Panel title="Affidabilità delle strategie per strumento">
+                  <div className="space-y-2 text-xs">
+                    {strategies.slice(0, 12).map((st) => (
+                      <div
+                        key={`${st.tool_name}-${st.context_key}-${st.environment_scope}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 px-3 py-2"
+                      >
+                        <div>
+                          <strong>{st.tool_name}</strong>{" "}
+                          <span className="muted">({st.environment_scope})</span>
+                          {st.preferred_alternative && (
+                            <span className="ml-2 text-cyan-400">
+                              Alternativa: {st.preferred_alternative}
+                            </span>
+                          )}
+                        </div>
+                        <div className="muted">
+                          Affidabilità {Math.round(st.reliability * 100)}% · OK {st.success_count} /
+                          KO {st.failure_count}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </Panel>
+              )}
+
+              {proposals.length > 0 && (
+                <Panel title="Proposte di miglioramento (solo revisione manuale)">
+                  <div className="space-y-2 text-xs">
+                    {proposals.map((prop) => (
+                      <div
+                        key={prop.id}
+                        className="flex flex-wrap items-start justify-between gap-2 rounded border border-border/60 p-3"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge>{prop.category}</Badge>
+                            <Badge>Rischio {prop.risk_level}</Badge>
+                          </div>
+                          <div className="font-medium text-sm">{prop.title}</div>
+                          <div className="muted">{prop.description}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="button outlined"
+                          onClick={async () => {
+                            try {
+                              await deleteImprovementProposal(settings.endpoint, prop.id);
+                              toast.success("Proposta rimossa.");
+                              await loadAll();
+                            } catch (err) {
+                              toast.error(
+                                err instanceof Error ? err.message : "Errore rimozione proposta.",
+                              );
+                            }
+                          }}
+                        >
+                          <Trash2 size={12} /> Rimuovi
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </Panel>
+              )}
+            </div>
           )}
 
           {tab === "records" && (

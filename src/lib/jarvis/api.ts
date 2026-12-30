@@ -122,8 +122,47 @@ export function mapBackendSettingsToFrontend(raw: Record<string, unknown>): Part
   if (typeof raw["voice_language"] === "string" && raw["voice_language"].trim()) {
     out.voiceLanguage = raw["voice_language"].trim();
   }
-  if (raw["voice_mode"] === "push_to_talk" || raw["voice_mode"] === "continuous") {
+  if (
+    raw["voice_mode"] === "push_to_talk" ||
+    raw["voice_mode"] === "wake_word" ||
+    raw["voice_mode"] === "continuous"
+  ) {
     out.voiceMode = raw["voice_mode"];
+  }
+  if (typeof raw["voice"] === "boolean") out.voiceEnabled = raw["voice"];
+  if (typeof raw["microphone"] === "boolean") out.micEnabled = raw["microphone"];
+  if (typeof raw["push_to_talk"] === "boolean") out.pushToTalkEnabled = raw["push_to_talk"];
+  if (typeof raw["wake_word"] === "boolean") out.wakeWordEnabled = raw["wake_word"];
+  if (
+    typeof raw["wake_word_threshold"] === "number" &&
+    Number.isFinite(raw["wake_word_threshold"])
+  ) {
+    out.wakeWordThreshold = raw["wake_word_threshold"];
+  }
+  if (
+    typeof raw["wake_word_confirmation_frames"] === "number" &&
+    Number.isFinite(raw["wake_word_confirmation_frames"])
+  ) {
+    out.wakeWordConfirmationFrames = Math.round(raw["wake_word_confirmation_frames"]);
+  }
+  if (
+    typeof raw["wake_word_noise_floor"] === "number" &&
+    Number.isFinite(raw["wake_word_noise_floor"])
+  ) {
+    out.wakeWordNoiseFloor = raw["wake_word_noise_floor"];
+  }
+  if (typeof raw["follow_up_window_s"] === "number" && Number.isFinite(raw["follow_up_window_s"])) {
+    out.followUpWindowS = raw["follow_up_window_s"];
+  }
+  const voiceEngine = raw["voice_engine"];
+  if (voiceEngine && typeof voiceEngine === "object" && !Array.isArray(voiceEngine)) {
+    const ve = voiceEngine as Record<string, unknown>;
+    if (typeof ve["stt_model"] === "string" && ve["stt_model"].trim()) {
+      out.sttModel = ve["stt_model"].trim();
+    }
+    if (ve["device"] === "cpu" || ve["device"] === "cuda" || ve["device"] === "auto") {
+      out.voiceDevice = ve["device"];
+    }
   }
   if (typeof raw["tts_voice"] === "string" && raw["tts_voice"].trim()) {
     out.ttsVoice = raw["tts_voice"].trim();
@@ -176,6 +215,26 @@ export function mapFrontendSettingsToBackend(patch: Partial<Settings>): Record<s
   if (patch.startup !== undefined) out["startup"] = patch.startup ? "chat" : "home";
   if (patch.voiceLanguage !== undefined) out["voice_language"] = patch.voiceLanguage;
   if (patch.voiceMode !== undefined) out["voice_mode"] = patch.voiceMode;
+  if (patch.voiceEnabled !== undefined) out["voice"] = patch.voiceEnabled;
+  if (patch.micEnabled !== undefined) out["microphone"] = patch.micEnabled;
+  if (patch.pushToTalkEnabled !== undefined) out["push_to_talk"] = patch.pushToTalkEnabled;
+  if (patch.wakeWordEnabled !== undefined) out["wake_word"] = patch.wakeWordEnabled;
+  if (patch.wakeWordThreshold !== undefined) {
+    out["wake_word_threshold"] = patch.wakeWordThreshold;
+  }
+  if (patch.wakeWordConfirmationFrames !== undefined) {
+    out["wake_word_confirmation_frames"] = patch.wakeWordConfirmationFrames;
+  }
+  if (patch.wakeWordNoiseFloor !== undefined) {
+    out["wake_word_noise_floor"] = patch.wakeWordNoiseFloor;
+  }
+  if (patch.followUpWindowS !== undefined) out["follow_up_window_s"] = patch.followUpWindowS;
+  if (patch.sttModel !== undefined || patch.voiceDevice !== undefined) {
+    const enginePatch: Record<string, unknown> = {};
+    if (patch.sttModel !== undefined) enginePatch["stt_model"] = patch.sttModel;
+    if (patch.voiceDevice !== undefined) enginePatch["device"] = patch.voiceDevice;
+    out["voice_engine"] = enginePatch;
+  }
   if (patch.ttsVoice !== undefined) out["tts_voice"] = patch.ttsVoice;
   if (patch.ttsSpeed !== undefined) out["tts_speed"] = patch.ttsSpeed;
   if (patch.ttsVolume !== undefined) out["tts_volume"] = patch.ttsVolume;
@@ -435,6 +494,16 @@ export const defaultSettings: Settings = {
   startup: false,
   voiceLanguage: "it",
   voiceMode: "push_to_talk",
+  voiceEnabled: false,
+  micEnabled: true,
+  pushToTalkEnabled: true,
+  wakeWordEnabled: false,
+  wakeWordThreshold: 0.35,
+  wakeWordConfirmationFrames: 2,
+  wakeWordNoiseFloor: 0.008,
+  followUpWindowS: 18,
+  sttModel: "small",
+  voiceDevice: "cpu",
   ttsVoice: "it_IT-paola-medium",
   ttsSpeed: 1.0,
   ttsVolume: 1.0,

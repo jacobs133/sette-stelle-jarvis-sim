@@ -93,15 +93,10 @@ class IsolatedBrowserAdapter:
         safe_limit = max(1, min(40, int(limit)))
         return list(reversed(list(self._history)[-safe_limit:]))
 
-    def _on_kill_switch(self, _reason: str) -> None:
+    async def _on_kill_switch(self, _reason: str) -> None:
         self._open = False
         self._current_url = None
-        # Tenta chiusura async best-effort se esiste un loop attivo.
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self.close())
-        except RuntimeError:
-            pass
+        await self.close()
 
     @staticmethod
     def playwright_installed() -> bool:
@@ -614,6 +609,130 @@ class IsolatedBrowserAdapter:
                 "url": self._current_url,
                 "mime_type": "image/png",
                 "base64_png": base64.b64encode(raw).decode("ascii"),
+            }
+
+    @staticmethod
+    def _sanitize_download_filename(raw_name: str) -> str:
+        """Sanifica un nome file di download bloccando traversal e caratteri riservati Windows."""
+        import re as _re
+
+        base = Path(raw_name or "download.bin").name
+        # Rimuove caratteri di controllo e riservati su Windows (<>:"/\|?*).
+        cleaned = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base).strip(" .")
+        if not cleaned or cleaned in {".", ".."}:
+            cleaned = "download.bin"
+        stem = Path(cleaned).stem.upper()
+        reserved = {
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10)),
+        }
+        if stem in reserved:
+            cleaned = f"file_{cleaned}"
+        return cleaned[:160]
+
+    def _resolve_unique_download_path(self, filename: str) -> Path:
+        """Garantisce percorso unico e strettamente confinato in ``self._downloads_dir``."""
+        root = self._downloads_dir.resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        safe_name = self._sanitize_download_filename(filename)
+        candidate = (root / safe_name).resolve()
+        if candidate.parent != root:
+            candidate = root / "download.bin"
+        if not candidate.exists():
+            return candidate
+        stem = candidate.stem
+        suffix = candidate.suffix
+        for idx in range(1, 1000):
+            alt = (root / f"{stem}_{idx}{suffix}").resolve()
+            if alt.parent == root and not alt.exists():
+                return alt
+        import uuid as _uuid
+
+        return root / f"{stem}_{_uuid.uuid4().hex[:8]}{suffix}"
+
+    async def download(self, *, selector: str, timeout_ms: int = 20000) -> dict[str, Any]:
+        """Avvia e verifica un download reale in modalità isolata (mai auto-esecuzione)."""
+        if not self._open or self._page is None:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": "Sessione browser non aperta.",
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+        if self._downloads_dir is None:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": "Directory download isolata non configurata.",
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+        clean_selector = (selector or "").strip()
+        if not clean_selector:
+            return {
+                "ok": False,
+                "status": "failed",
+                "error": "Selettore di download mancante.",
+                "tainted": True,
+                "taint_sources": ["web"],
+            }
+        safe_timeout = max(1000, min(120000, int(timeout_ms)))
+        dangerous_exts = {".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".scr", ".jar", ".dll"}
+
+        async with self._lock:
+            try:
+                async with self._page.expect_download(timeout=safe_timeout) as dl_info:
+                    await self._page.locator(clean_selector).first.click(timeout=min(safe_timeout, 15000))
+                download_obj = await dl_info.value
+                suggested = str(getattr(download_obj, "suggested_filename", "") or "download.bin")
+                target_path = self._resolve_unique_download_path(suggested)
+                await download_obj.save_as(str(target_path))
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error": f"Download non riuscito o scaduto: {exc}",
+                    "selector": clean_selector,
+                    "url": self._current_url,
+                    "tainted": True,
+                    "taint_sources": ["web"],
+                }
+
+            exists = target_path.is_file()
+            size_bytes = target_path.stat().st_size if exists else 0
+            if not exists or size_bytes == 0:
+                return {
+                    "ok": False,
+                    "status": "partially_completed" if exists else "failed",
+                    "error": "File scaricato vuoto o non confermato su disco." if exists else "File scaricato non trovato su disco.",
+                    "path": str(target_path),
+                    "filename": target_path.name,
+                    "size_bytes": size_bytes,
+                    "url": self._current_url,
+                    "tainted": True,
+                    "taint_sources": ["web"],
+                }
+
+            ext = target_path.suffix.lower()
+            is_executable = ext in dangerous_exts
+            return {
+                "ok": True,
+                "status": "succeeded",
+                "verified": True,
+                "filename": target_path.name,
+                "path": str(target_path),
+                "size_bytes": size_bytes,
+                "source_url": self._current_url,
+                "executable_warning": is_executable,
+                "warning": (
+                    "File potenzialmente eseguibile scaricato dal web: NON verrà mai eseguito automaticamente."
+                    if is_executable
+                    else ""
+                ),
+                "tainted": True,
+                "taint_sources": ["web"],
             }
 
     async def close(self) -> dict[str, Any]:

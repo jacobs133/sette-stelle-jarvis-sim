@@ -27,6 +27,7 @@ from typing import Any
 
 from app.tools.app_launcher import WindowsAppLauncher
 from app.tools.lifecycle import KillSwitchController
+from app.tools.win32_helpers import normalize_ps_json_list, run_powershell_utf8
 
 _TOKEN_CLEAN_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 _NOISE_WORDS = frozenset(
@@ -98,24 +99,14 @@ def _get_windows_media_session_sync(*, timeout: float = 5.0) -> dict[str, Any]:
         "$sessions | ConvertTo-Json -Compress -Depth 3"
     )
     try:
-        res = subprocess.run(
-            [ps, "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        res = run_powershell_utf8(ps, ps_script, timeout=timeout)
         if res.returncode != 0:
             return {
                 "available": False,
                 "reason": (res.stderr or "media_session_error").strip()[:200],
                 "sessions": [],
             }
-        raw = (res.stdout or "").strip()
-        if not raw:
-            return {"available": True, "sessions": []}
-        parsed = json.loads(raw)
-        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        items = normalize_ps_json_list(res.stdout or "")
         return {"available": True, "sessions": items}
     except Exception as exc:
         return {"available": False, "reason": str(exc)[:180], "sessions": []}
@@ -234,14 +225,8 @@ def _control_windows_media_session_sync(action: str, *, spotify_only: bool = Fal
         "Write-Output ([string]$ok)"
     )
     try:
-        res = subprocess.run(
-            [ps, "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        out = (res.stdout or "").strip()
+        res = run_powershell_utf8(ps, ps_script, timeout=timeout)
+        out = (res.stdout or "").lstrip("\ufeff").strip()
         if out == "NO_SESSION":
             return {"ok": False, "status": "unavailable", "reason": "no_media_session"}
         if res.returncode == 0 and out.lower() == "true":
@@ -527,7 +512,7 @@ class SpotifyController:
 
         if not auto_play:
             return {
-                "ok": True,
+                "ok": False,
                 "verified": False,
                 "status": "partially_completed",
                 "source": "spotify_desktop_uri",

@@ -41,6 +41,7 @@ from app.services.chat_actions import ChatActionBridge
 from app.settings_store import AppSettingsStore
 from app.tools.app_adapters import build_default_app_adapter_registry
 from app.tools.app_launcher import WindowsAppLauncher
+from app.tools.browser_tools import build_browser_tools
 from app.tools.computer_autonomy import build_computer_autonomy_tools
 from app.tools.computer_perception import ComputerPerceptionEngine
 from app.tools.dev_tools import build_dev_tools
@@ -55,7 +56,7 @@ from app.tools.ui_automation_tool import WindowsUiAutomationTool
 from app.voice.providers.turn_manager import VoiceTurnManager
 from app.voice.providers.wakeword import LocalWakeWordEngine
 from app.voice.registry import VoiceRegistry, build_default_voice_registry
-from app.voice.service import VoiceService, apply_persisted_voice_config
+from app.voice.service import VoiceService, apply_persisted_voice_config, resolve_startup_voice_settings
 from app.web.browser_adapter import IsolatedBrowserAdapter
 from app.web.fetch_client import SafeWebFetchClient
 from app.web.policy import WebPolicy
@@ -110,47 +111,12 @@ def create_app(
 
     app_settings_store = AppSettingsStore(active_settings.resolve_app_settings_path())
     consolidated_values = app_settings_store.load()
-    voice_cfg_path = active_settings.resolve_voice_config_path()
-    voice_json_invalid = False
-    if voice_cfg_path is not None and voice_cfg_path.is_file():
-        try:
-            voice_json_invalid = voice_cfg_path.stat().st_size == 0
-        except OSError:
-            voice_json_invalid = True
-    if settings is None and (voice_cfg_path is None or not voice_cfg_path.is_file() or voice_json_invalid):
-        fallback_voice_updates: dict[str, object] = {}
-        if isinstance(consolidated_values.get("voice"), bool):
-            fallback_voice_updates["voice_enabled"] = consolidated_values["voice"]
-        vm = consolidated_values.get("voice_mode")
-        if vm in {"push_to_talk", "wake_word", "continuous"}:
-            fallback_voice_updates["voice_mode"] = vm
-        for flat_src, settings_dst in (
-            ("voice_language", "voice_language"),
-            ("tts_voice", "voice_tts_voice"),
-            ("tts_speed", "voice_tts_speed"),
-            ("tts_volume", "voice_tts_volume"),
-            ("microphone_device_id", "voice_microphone_device_id"),
-            ("voice_max_audio_seconds", "voice_max_audio_seconds"),
-            ("vad_threshold", "voice_vad_threshold"),
-        ):
-            if flat_src in consolidated_values and consolidated_values[flat_src] is not None:
-                fallback_voice_updates[settings_dst] = consolidated_values[flat_src]
-        ve = consolidated_values.get("voice_engine")
-        if isinstance(ve, dict):
-            for src_k, dst_k in (
-                ("stt_provider", "voice_stt_provider"),
-                ("tts_provider", "voice_tts_provider"),
-                ("vad_provider", "voice_vad_provider"),
-                ("stt_model", "voice_stt_model"),
-                ("device", "voice_device"),
-            ):
-                if ve.get(src_k):
-                    fallback_voice_updates[dst_k] = ve[src_k]
-        if fallback_voice_updates:
-            try:
-                active_settings = active_settings.model_copy(update=fallback_voice_updates)
-            except Exception:
-                pass
+    if settings is None:
+        active_settings = resolve_startup_voice_settings(
+            active_settings,
+            consolidated_values,
+            app_settings_path=app_settings_store.path,
+        )
     res_cfg = consolidated_values.get("resources") if isinstance(consolidated_values.get("resources"), dict) else {}
     sec_cfg = consolidated_values.get("security") if isinstance(consolidated_values.get("security"), dict) else {}
 
@@ -283,6 +249,19 @@ def create_app(
     active_app_launcher = WindowsAppLauncher()
     active_app_adapters = build_default_app_adapter_registry()
     active_perception = ComputerPerceptionEngine()
+    # F4: Web Intelligence & Isolated Browser (inizializzati prima della registrazione tool)
+    active_web_policy = WebPolicy()
+    active_web_fetch = SafeWebFetchClient(policy=active_web_policy)
+    active_browser = IsolatedBrowserAdapter(
+        data_dir=resolved_data_dir,
+        policy=active_web_policy,
+        kill_switch=active_kill_switch,
+    )
+    active_web_search = SearXNGSearchProvider(
+        base_url=str(sec_cfg.get("searxng_url") or ""),
+        browser_adapter=active_browser,
+    )
+
     active_tool_registry = ToolRegistry()
     for _tool in build_fs_tools(active_path_guard):
         active_tool_registry.register(_tool)
@@ -293,10 +272,13 @@ def create_app(
         active_kill_switch,
         launcher=active_app_launcher,
         perception_engine=active_perception,
+        app_adapters=active_app_adapters,
     ):
         active_tool_registry.register(_tool)
     active_tool_registry.register(PowerShellTool(active_kill_switch))
     active_tool_registry.register(WindowsUiAutomationTool(active_perception))
+    for _tool in build_browser_tools(active_browser):
+        active_tool_registry.register(_tool)
     for _tool in build_dev_tools(active_path_guard, active_kill_switch):
         active_tool_registry.register(_tool)
     for _tool in build_memory_tools(active_memory):
@@ -311,18 +293,7 @@ def create_app(
         event_bus=active_event_bus,
     )
 
-    # F4: Web Intelligence & Isolated Browser
-    active_web_policy = WebPolicy()
-    active_web_fetch = SafeWebFetchClient(policy=active_web_policy)
-    active_browser = IsolatedBrowserAdapter(
-        data_dir=resolved_data_dir,
-        policy=active_web_policy,
-        kill_switch=active_kill_switch,
-    )
-    active_web_search = SearXNGSearchProvider(
-        base_url=str(sec_cfg.get("searxng_url") or ""),
-        browser_adapter=active_browser,
-    )
+    active_experience_store = getattr(active_memory, "experiences", None)
     active_action_bridge = ChatActionBridge(
         tool_engine=active_tool_engine,
         permission_manager=active_permission_manager,
@@ -332,6 +303,9 @@ def create_app(
         kill_switch=active_kill_switch,
         tool_registry=active_tool_registry,
         model_provider=active_provider,
+        perception_engine=active_perception,
+        app_adapters=active_app_adapters,
+        experience_store=active_experience_store,
     )
     chat_service.attach_action_bridge(active_action_bridge)
 
@@ -344,6 +318,7 @@ def create_app(
         event_bus=active_event_bus,
         lease_coordinator=active_lease_coordinator,
         model_router=active_router,
+        experience_store=active_experience_store,
     )
 
     # F6: Wake Word locale CPU («Jarvis»), Turn Manager (3 modalità) & Proactivity
@@ -358,15 +333,17 @@ def create_app(
         confirmation_frames=persisted_ww_confirm_frames,
         noise_floor_rms=persisted_ww_noise_floor,
     )
+    app_settings_exists = app_settings_store.path is not None and app_settings_store.path.is_file()
     persisted_wake_word_enabled = (
         bool(consolidated_values["wake_word"])
-        if "wake_word" in consolidated_values
+        if app_settings_exists and "wake_word" in consolidated_values
         else active_settings.voice_mode == "wake_word"
     )
     active_turn_manager = VoiceTurnManager(
         mode=active_settings.voice_mode,
         voice_enabled=active_settings.voice_enabled,
         mic_enabled=bool(consolidated_values.get("microphone", True)),
+        push_to_talk_enabled=bool(consolidated_values.get("push_to_talk", True)),
         wake_word_enabled=persisted_wake_word_enabled,
         follow_up_window_s=persisted_follow_up_s,
     )

@@ -25,6 +25,7 @@ from app.services.universal_computer import (
     PlannedAction,
     ReasoningContext,
     UniversalComputerPlanner,
+    canonicalize_execution_status,
     format_tool_suggestions_hint,
     looks_like_computer_request,
     parse_browser_search,
@@ -157,12 +158,16 @@ class ChatActionContext:
         if not self.outcomes:
             return "none"
         statuses = {o.status for o in self.outcomes}
+        if statuses == {"cancelled"}:
+            return "cancelled"
         if statuses <= {"succeeded", "completed"}:
             return "succeeded"
         if statuses == {"awaiting_approval"}:
             return "awaiting_approval"
         if statuses <= {"unavailable", "impossible"}:
             return "impossible" if "impossible" in statuses else "unavailable"
+        if "cancelled" in statuses:
+            return "cancelled"
         if statuses & {"succeeded", "completed", "partially_completed", "partial"}:
             return "partial"
         if "awaiting_approval" in statuses:
@@ -172,12 +177,9 @@ class ChatActionContext:
     @property
     def canonical_status(self) -> str:
         st = self.overall_status
-        mapping = {
-            "succeeded": "completed",
-            "partial": "partially_completed",
-            "impossible": "unavailable",
-        }
-        return mapping.get(st, st)
+        if st == "none":
+            return "none"
+        return canonicalize_execution_status(st)
 
     def format_for_prompt(self) -> str:
         if not self.blocks and not self.outcomes:
@@ -316,6 +318,9 @@ class ChatActionBridge:
         tool_registry: Any | None = None,
         model_provider: Any | None = None,
         planner: UniversalComputerPlanner | None = None,
+        perception_engine: Any | None = None,
+        app_adapters: Any | None = None,
+        experience_store: Any | None = None,
     ) -> None:
         self._tool_engine = tool_engine
         self._pm = permission_manager
@@ -326,6 +331,139 @@ class ChatActionBridge:
         self._registry = tool_registry
         self._provider = model_provider
         self._planner = planner or UniversalComputerPlanner()
+        self._perception = perception_engine
+        self._app_adapters = app_adapters
+        self._experiences = experience_store
+
+    def attach_experience_store(self, experience_store: Any | None) -> None:
+        self._experiences = experience_store
+
+    def _record_learning_outcome(
+        self,
+        *,
+        goal_text: str,
+        outcome: ExecutionOutcome,
+    ) -> None:
+        store = self._experiences
+        if store is None or not hasattr(store, "record_tool_outcome"):
+            return
+        # Non sporchiamo il DB esperienze con stati in attesa di approvazione o Kill Switch.
+        if outcome.status in {"awaiting_approval", "cancelled"}:
+            return
+        succeeded = outcome.status == "succeeded" and outcome.verified
+        if outcome.status == "partially_completed":
+            # Non registrare come successo pieno: annota solo come esito parziale con limiti espliciti.
+            if hasattr(store, "record_experience"):
+                try:
+                    store.record_experience(
+                        kind="error",
+                        situation=goal_text[:400],
+                        goal=goal_text[:300] or f"Esecuzione {outcome.tool}",
+                        actions=(outcome.tool,),
+                        tools_used=(outcome.tool,),
+                        outcome_status="partially_completed",
+                        observed_result=outcome.summary[:400],
+                        error_summary=outcome.evidence[:400] or "Azione avviata senza verifica finale.",
+                        component=outcome.tool.split(".")[0],
+                        limitations="Esito parziale non confermato: non trattare come fallimento definitivo né come successo.",
+                        scope_type="situational",
+                        epistemic_status="verified_experience",
+                        success_delta=0,
+                        failure_delta=0,
+                    )
+                except Exception:
+                    pass
+            return
+        try:
+            if outcome.adapted_from and succeeded:
+                # Registra il workaround riuscito e aggiorna la strategia fallita con l'alternativa.
+                store.record_tool_outcome(
+                    tool_name=outcome.adapted_from,
+                    goal=goal_text[:300],
+                    succeeded=False,
+                    outcome_status="recovered_via_alternative",
+                    observed_result=f"Sostituito con successo da {outcome.tool}.",
+                    alternative_tool=outcome.tool,
+                    solution=f"In questa situazione ha funzionato '{outcome.tool}' al posto di '{outcome.adapted_from}'.",
+                )
+            store.record_tool_outcome(
+                tool_name=outcome.tool,
+                goal=goal_text[:300],
+                succeeded=succeeded,
+                outcome_status=outcome.status,
+                observed_result=outcome.evidence or outcome.summary,
+                error_summary="" if succeeded else (outcome.error or outcome.evidence or outcome.summary),
+                identified_cause="" if succeeded else outcome.failure_category,
+                alternative_tool="" if not (outcome.adapted_from and succeeded) else outcome.tool,
+            )
+        except Exception:
+            pass
+
+    def _collect_experience_context(self, goal_text: str) -> tuple[str, list[dict[str, Any]]]:
+        store = self._experiences
+        if store is None:
+            return "", []
+        hints = ""
+        avoided: list[dict[str, Any]] = []
+        try:
+            if hasattr(store, "retrieve_relevant") and hasattr(store, "format_for_prompt"):
+                items = store.retrieve_relevant(goal_text, limit=5)
+                hints = store.format_for_prompt(items, max_chars=900)
+        except Exception:
+            hints = ""
+        try:
+            registry = self._resolve_registry()
+            if hasattr(store, "get_strategy_advice") and registry is not None and hasattr(registry, "list_catalog"):
+                for entry in registry.list_catalog()[:24]:
+                    name = str(entry.get("name") or "").strip().lower()
+                    if not name:
+                        continue
+                    advice = store.get_strategy_advice(name, context_text=goal_text)
+                    if advice.get("should_avoid"):
+                        avoided.append(advice)
+        except Exception:
+            avoided = []
+        return hints, avoided[:5]
+
+    def _record_outcome(
+        self,
+        ctx: ChatActionContext,
+        tool_name: str,
+        args: dict[str, Any],
+        res: Any,
+        *,
+        attempt: int = 1,
+        adapted_from: str | None = None,
+        extra_taint: tuple[str, ...] = (),
+    ) -> ExecutionOutcome:
+        ctx.executed_tools.append(tool_name)
+        if getattr(res, "tainted", False) or extra_taint:
+            ctx.tainted = True
+            sources = list(getattr(res, "taint_sources", ()) or ()) + list(extra_taint)
+            for src in sources or ["tool_output"]:
+                if src not in ctx.taint_sources:
+                    ctx.taint_sources.append(src)
+        v_status, v_stage, v_ok, v_ev = verify_tool_result(tool_name, args, res)
+        summary = str(res.get("summary", "") if isinstance(res, dict) else getattr(res, "summary", "") or "")
+        error = str(res.get("error", "") if isinstance(res, dict) else getattr(res, "error", "") or "")
+        approval_id = res.get("approval_id") if isinstance(res, dict) else getattr(res, "approval_id", None)
+        data = res.get("data", res) if isinstance(res, dict) else getattr(res, "data", None)
+        outcome = ExecutionOutcome(
+            tool=tool_name,
+            args=dict(args),
+            status=v_status,
+            stage=v_stage,
+            verified=v_ok,
+            evidence=v_ev,
+            summary=summary,
+            error=error,
+            attempt=attempt,
+            adapted_from=adapted_from,
+            approval_id=approval_id,
+            data=data,
+        )
+        ctx.outcomes.append(outcome)
+        return outcome
 
     def _allowed_roots(self) -> list[str]:
         if self._pm is None:
@@ -384,6 +522,7 @@ class ChatActionBridge:
         ):
             return None
         error_text = str(getattr(failed_result, "error", None) or getattr(failed_result, "summary", "") or "")
+        exp_hints, _ = self._collect_experience_context(goal_text)
         alternatives = await self._planner.replan_after_failure(
             goal_text,
             failed_action=failed_action,
@@ -392,6 +531,7 @@ class ChatActionBridge:
             registry=registry,
             provider=self._provider,
             tried_keys=tried_keys,
+            experience_hints=exp_hints,
         )
         if not alternatives:
             return None
@@ -406,60 +546,36 @@ class ChatActionBridge:
             task_id=task_tag,
             reason=f"Recupero adattivo dopo '{failed_action.tool}': {alt.reason}",
         )
-        ctx.executed_tools.append(alt.tool)
-        if getattr(res, "tainted", False):
-            ctx.tainted = True
-            for src in getattr(res, "taint_sources", ()) or ("tool_output",):
-                if src not in ctx.taint_sources:
-                    ctx.taint_sources.append(src)
-        if res.status == "awaiting_approval":
-            outcome = ExecutionOutcome(
-                tool=alt.tool,
-                args=alt.args,
-                status="awaiting_approval",
-                summary=res.summary,
-                attempt=2,
-                adapted_from=failed_action.tool,
-                approval_id=res.approval_id,
-            )
-            ctx.outcomes.append(outcome)
+        outcome = self._record_outcome(
+            ctx,
+            alt.tool,
+            alt.args,
+            res,
+            attempt=2,
+            adapted_from=failed_action.tool,
+        )
+        if outcome.status == "awaiting_approval":
             ctx.blocks.append(
                 f"Alternativa `{alt.tool}` individuata dopo il fallimento di `{failed_action.tool}`, "
-                f"ma richiede approvazione GUI esplicita (approval_id={res.approval_id})."
+                f"ma richiede approvazione GUI esplicita (approval_id={outcome.approval_id})."
             )
             return outcome
-        if res.ok:
-            outcome = ExecutionOutcome(
-                tool=alt.tool,
-                args=alt.args,
-                status="succeeded",
-                summary=res.summary,
-                attempt=2,
-                adapted_from=failed_action.tool,
-                data=res.data,
-            )
-            ctx.outcomes.append(outcome)
+        if outcome.status == "succeeded" and outcome.verified:
             preview = json.dumps(res.data, ensure_ascii=False)[:2200] if res.data else ""
             suffix = f"\n{preview}" if preview else ""
             ctx.blocks.append(
                 f"Recupero adattivo riuscito (`{failed_action.tool}` → `{alt.tool}` · {res.summary}){suffix}"
             )
             return outcome
-        outcome = ExecutionOutcome(
-            tool=alt.tool,
-            args=alt.args,
-            status="failed",
-            summary=res.summary,
-            error=str(res.error or res.summary),
-            attempt=2,
-            adapted_from=failed_action.tool,
-            data=res.data,
-        )
-        ctx.outcomes.append(outcome)
+        if outcome.status == "partially_completed":
+            ctx.blocks.append(
+                f"Alternativa `{alt.tool}` avviata ma non completamente verificata ({outcome.evidence or res.summary})."
+            )
+            return outcome
         hint = format_tool_suggestions_hint(getattr(res, "data", None))
         extra = f" ({hint})" if hint else ""
         ctx.blocks.append(
-            f"Anche la strategia alternativa `{alt.tool}` non è riuscita ({res.status}): {res.error or res.summary}{extra}"
+            f"Anche la strategia alternativa `{alt.tool}` non è riuscita ({outcome.status}): {res.error or res.summary}{extra}"
         )
         return outcome
 
@@ -530,59 +646,62 @@ class ChatActionBridge:
                 task_id=task_tag,
                 reason="Richiesta utente in chat sullo stato hardware del PC.",
             )
-            ctx.executed_tools.append("system.read")
-            if res.ok:
+            outcome = self._record_outcome(ctx, "system.read", {}, res)
+            if outcome.status == "succeeded" and res.ok:
                 ctx.blocks.append(f"Risultato tool `system.read` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
             else:
-                ctx.blocks.append(f"Tool `system.read` non eseguito ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Tool `system.read` non eseguito ({outcome.status}): {res.error or res.summary}")
 
         # 2. Elenco finestre/app aperte (os.list_windows — LOW read-only)
         if _LIST_WINDOWS_RE.search(text) and self._tool_engine is not None:
+            win_args = {"limit": 30}
             res = await self._tool_engine.invoke(
                 "os.list_windows",
-                {"limit": 30},
+                win_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason="Richiesta utente in chat sulle applicazioni e finestre aperte.",
             )
-            ctx.executed_tools.append("os.list_windows")
-            if res.ok:
+            outcome = self._record_outcome(ctx, "os.list_windows", win_args, res)
+            if outcome.status == "succeeded" and res.ok:
                 ctx.blocks.append(f"Risultato `os.list_windows` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
             else:
-                ctx.blocks.append(f"Impossibile leggere le finestre aperte ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Impossibile leggere le finestre aperte ({outcome.status}): {res.error or res.summary}")
 
         # 3. Elenco applicazioni installate (os.list_apps — LOW read-only)
         if _LIST_APPS_RE.search(text) and self._tool_engine is not None:
+            apps_args = {"limit": 50}
             res = await self._tool_engine.invoke(
                 "os.list_apps",
-                {"limit": 50},
+                apps_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason="Richiesta utente in chat sulle applicazioni installate.",
             )
-            ctx.executed_tools.append("os.list_apps")
-            if res.ok:
+            outcome = self._record_outcome(ctx, "os.list_apps", apps_args, res)
+            if outcome.status == "succeeded" and res.ok:
                 ctx.blocks.append(f"Risultato `os.list_apps` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)[:3500]}")
             else:
-                ctx.blocks.append(f"Impossibile elencare le app installate ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Impossibile elencare le app installate ({outcome.status}): {res.error or res.summary}")
 
         # 4. Elenco processi attivi (system.process_list — LOW)
         if _PROCESS_LIST_RE.search(text) and self._tool_engine is not None:
+            proc_args = {"limit": 15}
             res = await self._tool_engine.invoke(
                 "system.process_list",
-                {"limit": 15},
+                proc_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason="Richiesta utente in chat sui processi attivi.",
             )
-            ctx.executed_tools.append("system.process_list")
-            if res.ok:
+            outcome = self._record_outcome(ctx, "system.process_list", proc_args, res)
+            if outcome.status == "succeeded" and res.ok:
                 ctx.blocks.append(f"Risultato tool `system.process_list` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
             else:
-                ctx.blocks.append(f"Tool `system.process_list` non eseguito ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Tool `system.process_list` non eseguito ({outcome.status}): {res.error or res.summary}")
 
         # 5. Apertura progetto JARVIS in Esplora file (solo se dentro cartelle autorizzate)
         if _OPEN_JARVIS_PROJECT_RE.search(text) and self._tool_engine is not None:
@@ -593,61 +712,70 @@ class ChatActionBridge:
                     "Aggiungila in Sistema -> Strumenti, Web & Kill Switch -> Cartelle autorizzate."
                 )
             else:
+                list_args = {"path": jarvis_root}
                 res = await self._tool_engine.invoke(
                     "fs.list",
-                    {"path": jarvis_root},
+                    list_args,
                     actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason="Richiesta utente di ispezionare il progetto JARVIS.",
                 )
-                ctx.executed_tools.append("fs.list")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "fs.list", list_args, res)
+                if outcome.status == "succeeded" and res.ok:
                     ctx.blocks.append(
                         f"Cartella progetto JARVIS ({jarvis_root}) letta correttamente:\n"
                         f"{json.dumps(res.data, ensure_ascii=False)[:3000]}"
                     )
                 else:
-                    ctx.blocks.append(f"Accesso al progetto JARVIS bloccato ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"Accesso al progetto JARVIS bloccato ({outcome.status}): {res.error or res.summary}")
 
         # 5b. Apertura cartella utente in Esplora file (os.app_action explorer/open_folder — esecuzione diretta)
         if explorer_folder is not None and self._tool_engine is not None:
+            exp_args = {"app": "explorer", "action": "open_folder", "path": explorer_folder}
             res = await self._tool_engine.invoke(
                 "os.app_action",
-                {"app": "explorer", "action": "open_folder", "path": explorer_folder},
+                exp_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason=f"Richiesta utente di aprire la cartella '{explorer_folder}' in Esplora file.",
             )
-            ctx.executed_tools.append("os.app_action")
-            if res.ok:
-                ctx.blocks.append(f"Azione PC completata: `os.app_action(explorer, open_folder, {explorer_folder})` -> {res.summary}.")
-            elif res.status == "awaiting_approval":
+            outcome = self._record_outcome(ctx, "os.app_action", exp_args, res)
+            if outcome.status == "succeeded" and outcome.verified:
+                ctx.blocks.append(f"Azione PC completata e verificata: `os.app_action(explorer, open_folder, {explorer_folder})` -> {res.summary}.")
+            elif outcome.status == "partially_completed":
+                ctx.blocks.append(f"Apertura cartella '{explorer_folder}' richiesta ma non confermata: {outcome.evidence or res.summary}.")
+            elif outcome.status == "awaiting_approval":
                 ctx.blocks.append(
                     f"L'apertura della cartella '{explorer_folder}' richiede approvazione dell'utente "
                     f"(approval_id={res.approval_id})."
                 )
             else:
-                ctx.blocks.append(f"Impossibile aprire la cartella '{explorer_folder}' ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Impossibile aprire la cartella '{explorer_folder}' ({outcome.status}): {res.error or res.summary}")
 
         # 5c. Richiesta composta Browser + Ricerca (es. 'Apri Chrome e cerca informazioni sulla Ducati Panigale V4')
         if browser_search is not None and self._tool_engine is not None:
             browser_app, search_term = browser_search
+            bs_args = {"app": browser_app, "action": "search", "query": search_term}
             res = await self._tool_engine.invoke(
                 "os.app_action",
-                {"app": browser_app, "action": "search", "query": search_term},
+                bs_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason=f"Richiesta composta utente: aprire '{browser_app}' e cercare '{search_term}'.",
             )
-            ctx.executed_tools.append("os.app_action")
-            if res.ok:
+            outcome = self._record_outcome(ctx, "os.app_action", bs_args, res)
+            if outcome.status == "succeeded" and outcome.verified:
                 ctx.blocks.append(
                     f"Azione PC completata: `os.app_action({browser_app}, search, {search_term})` -> {res.summary}."
                 )
-            elif res.status == "awaiting_approval":
+            elif outcome.status == "partially_completed":
+                ctx.blocks.append(
+                    f"Browser {browser_app} avviato su '{search_term}' (risultati NON letti direttamente): {outcome.evidence or res.summary}."
+                )
+            elif outcome.status == "awaiting_approval":
                 ctx.blocks.append(
                     f"L'apertura della ricerca su {browser_app} richiede approvazione (approval_id={res.approval_id})."
                 )
@@ -655,28 +783,30 @@ class ChatActionBridge:
                 hint = format_tool_suggestions_hint(getattr(res, "data", None))
                 extra = f" · {hint}" if hint else ""
                 ctx.blocks.append(
-                    f"Ricerca su {browser_app} per '{search_term}' non eseguita ({res.status}): {res.error or res.summary}{extra}"
+                    f"Ricerca su {browser_app} per '{search_term}' non eseguita ({outcome.status}): {res.error or res.summary}{extra}"
                 )
 
         # 6. Apertura applicazione dinamica (os.open_app — esecuzione diretta per richieste umane non-tainted)
         target_app = _extract_open_app(text) if (browser_search is None and explorer_folder is None) else None
         if target_app and self._tool_engine is not None:
+            open_action = PlannedAction(tool="os.open_app", args={"app": target_app}, reason=f"Apri '{target_app}'")
             res = await self._tool_engine.invoke(
                 "os.open_app",
-                {"app": target_app},
+                open_action.args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason=f"Richiesta utente in chat di aprire '{target_app}'.",
             )
-            ctx.executed_tools.append("os.open_app")
-            open_action = PlannedAction(tool="os.open_app", args={"app": target_app}, reason=f"Apri '{target_app}'")
             tried_keys.add(("os.open_app", json.dumps(open_action.args, sort_keys=True, ensure_ascii=False)))
-            if res.ok:
-                ctx.outcomes.append(ExecutionOutcome(tool="os.open_app", args=open_action.args, status="succeeded", summary=res.summary, data=res.data))
-                ctx.blocks.append(f"Azione PC completata: `os.open_app({target_app})` -> {res.summary}.")
-            elif res.status == "awaiting_approval":
-                ctx.outcomes.append(ExecutionOutcome(tool="os.open_app", args=open_action.args, status="awaiting_approval", summary=res.summary, approval_id=res.approval_id))
+            outcome = self._record_outcome(ctx, "os.open_app", open_action.args, res)
+            if outcome.status == "succeeded" and outcome.verified:
+                ctx.blocks.append(f"Azione PC completata e verificata: `os.open_app({target_app})` -> {res.summary}.")
+            elif outcome.status == "partially_completed":
+                ctx.blocks.append(
+                    f"Avvio di '{target_app}' richiesto ma NON confermato (`partially_completed`): {outcome.evidence or res.summary}."
+                )
+            elif outcome.status == "awaiting_approval":
                 ctx.blocks.append(
                     f"L'apertura di '{target_app}' richiede approvazione dell'utente "
                     f"(approval_id={res.approval_id}). Invita l'utente a confermarla nel Centro attività globale o in Sistema -> Governance."
@@ -684,8 +814,7 @@ class ChatActionBridge:
             else:
                 hint = format_tool_suggestions_hint(getattr(res, "data", None))
                 extra = f" ({hint})" if hint else ""
-                ctx.outcomes.append(ExecutionOutcome(tool="os.open_app", args=open_action.args, status="failed", summary=res.summary, error=str(res.error or res.summary), data=res.data))
-                ctx.blocks.append(f"Impossibile aprire '{target_app}' ({res.status}): {res.error or res.summary}{extra}")
+                ctx.blocks.append(f"Impossibile aprire '{target_app}' ({outcome.status}): {res.error or res.summary}{extra}")
                 await self._try_adaptive_recovery(
                     text,
                     failed_action=open_action,
@@ -698,25 +827,26 @@ class ChatActionBridge:
         # 7. Chiusura applicazione (os.close_app — SEMPRE HIGH, mai eseguita senza GUI approval)
         close_app = _extract_close_app(text)
         if close_app and self._tool_engine is not None:
+            close_args = {"app": close_app}
             res = await self._tool_engine.invoke(
                 "os.close_app",
-                {"app": close_app},
+                close_args,
                 actor="chat",
                 agent_id="system",
                 task_id=task_tag,
                 reason=f"Richiesta utente in chat di chiudere '{close_app}'.",
             )
-            ctx.executed_tools.append("os.close_app")
-            if res.status == "awaiting_approval":
+            outcome = self._record_outcome(ctx, "os.close_app", close_args, res)
+            if outcome.status == "awaiting_approval":
                 ctx.blocks.append(
                     f"La chiusura di '{close_app}' è un'operazione ad alto rischio (HIGH) e NON è stata eseguita automaticamente. "
                     f"È stata creata la richiesta di approvazione GUI (approval_id={res.approval_id}). "
                     "Chiedi all'utente di confermarla dal Centro attività globale o in Sistema -> Governance."
                 )
-            elif res.ok:
-                ctx.blocks.append(f"Azione PC completata: `os.close_app({close_app})` -> {res.summary}.")
+            elif outcome.status == "succeeded" and outcome.verified:
+                ctx.blocks.append(f"Azione PC completata e verificata: `os.close_app({close_app})` -> {res.summary}.")
             else:
-                ctx.blocks.append(f"Impossibile chiudere '{close_app}' ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Impossibile chiudere '{close_app}' ({outcome.status}): {res.error or res.summary}")
 
         # 8. Creazione cartella (fs.mkdir — MEDIUM + PathGuard)
         mkdir_match = _MKDIR_RE.search(text)
@@ -732,24 +862,25 @@ class ChatActionBridge:
                 )
             else:
                 target_dir = os.path.join(base_dir, folder_name)
+                mk_args = {"path": target_dir}
                 res = await self._tool_engine.invoke(
                     "fs.mkdir",
-                    {"path": target_dir},
+                    mk_args,
                     actor="chat",
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Richiesta utente di creare la cartella '{folder_name}'.",
                 )
-                ctx.executed_tools.append("fs.mkdir")
-                if res.ok:
-                    ctx.blocks.append(f"Cartella creata correttamente: `{target_dir}`.")
-                elif res.status == "awaiting_approval":
+                outcome = self._record_outcome(ctx, "fs.mkdir", mk_args, res)
+                if outcome.status == "succeeded" and outcome.verified:
+                    ctx.blocks.append(f"Cartella creata e verificata: `{target_dir}`.")
+                elif outcome.status == "awaiting_approval":
                     ctx.blocks.append(
                         f"La creazione della cartella '{target_dir}' richiede approvazione dell'utente "
                         f"(approval_id={res.approval_id})."
                     )
                 else:
-                    ctx.blocks.append(f"`fs.mkdir({target_dir})` bloccato/fallito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"`fs.mkdir({target_dir})` bloccato/fallito ({outcome.status}): {res.error or res.summary}")
 
         # 9. Ricerca file locale (fs.search — LOW + PathGuard)
         search_match = _FS_SEARCH_RE.search(text)
@@ -762,22 +893,23 @@ class ChatActionBridge:
                     "Configurala in Sistema -> Strumenti, Web & Kill Switch -> Cartelle autorizzate."
                 )
             else:
+                srch_args = {"path": roots[0], "query": pattern}
                 res = await self._tool_engine.invoke(
                     "fs.search",
-                    {"path": roots[0], "query": pattern},
+                    srch_args,
                     actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Richiesta utente di cercare il file '{pattern}'.",
                 )
-                ctx.executed_tools.append("fs.search")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "fs.search", srch_args, res)
+                if outcome.status == "succeeded" and res.ok:
                     ctx.blocks.append(
                         f"Risultato `fs.search({roots[0]}, {pattern})`:\n"
                         f"{json.dumps(res.data, ensure_ascii=False)[:3500]}"
                     )
                 else:
-                    ctx.blocks.append(f"`fs.search` bloccato/fallito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"`fs.search` bloccato/fallito ({outcome.status}): {res.error or res.summary}")
         elif ext_search is not None and self._tool_engine is not None and not _EXPLICIT_WEB_CUE_RE.search(text):
             loc_alias, ext_query = ext_search
             base_dir = _resolve_friendly_root(loc_alias, self._allowed_roots())
@@ -788,54 +920,57 @@ class ChatActionBridge:
                     "Aggiungila in Sistema -> Strumenti, Web & Kill Switch -> Cartelle autorizzate."
                 )
             else:
+                ext_args = {"path": base_dir, "query": ext_query}
                 res = await self._tool_engine.invoke(
                     "fs.search",
-                    {"path": base_dir, "query": ext_query},
+                    ext_args,
                     actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Ricerca file con estensione '{ext_query}' in '{base_dir}'.",
                 )
-                ctx.executed_tools.append("fs.search")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "fs.search", ext_args, res)
+                if outcome.status == "succeeded" and res.ok:
                     ctx.blocks.append(
                         f"Risultato `fs.search({base_dir}, {ext_query})`:\n"
                         f"{json.dumps(res.data, ensure_ascii=False)[:3500]}"
                     )
                 else:
-                    ctx.blocks.append(f"`fs.search` bloccato/fallito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"`fs.search` bloccato/fallito ({outcome.status}): {res.error or res.summary}")
 
         # 10. Operazioni filesystem read/list esplicite con percorso nel messaggio (sempre via PathGuard)
         local_path = _extract_local_path(text)
         if local_path and self._tool_engine is not None:
             if _FS_LIST_CUE_RE.search(text):
+                lp_args = {"path": local_path}
                 res = await self._tool_engine.invoke(
                     "fs.list",
-                    {"path": local_path},
+                    lp_args,
                     actor="chat",
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason="Richiesta esplicita utente di elencare una cartella.",
                 )
-                ctx.executed_tools.append("fs.list")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "fs.list", lp_args, res)
+                if outcome.status == "succeeded" and res.ok:
                     ctx.blocks.append(f"Risultato `fs.list({local_path})`:\n{json.dumps(res.data, ensure_ascii=False)[:3500]}")
                 else:
-                    ctx.blocks.append(f"`fs.list({local_path})` bloccato/fallito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"`fs.list({local_path})` bloccato/fallito ({outcome.status}): {res.error or res.summary}")
             elif _FS_READ_CUE_RE.search(text):
+                rp_args = {"path": local_path}
                 res = await self._tool_engine.invoke(
                     "fs.read",
-                    {"path": local_path},
+                    rp_args,
                     actor="chat",
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason="Richiesta esplicita utente di leggere un file.",
                 )
-                ctx.executed_tools.append("fs.read")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "fs.read", rp_args, res)
+                if outcome.status == "succeeded" and outcome.verified:
                     ctx.blocks.append(f"Risultato `fs.read({local_path})`:\n{json.dumps(res.data, ensure_ascii=False)[:4000]}")
                 else:
-                    ctx.blocks.append(f"`fs.read({local_path})` bloccato/fallito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"`fs.read({local_path})` bloccato/non verificato ({outcome.status}): {res.error or outcome.evidence or res.summary}")
 
         # 11. Fetch diretto HTTPS di un URL esplicito
         url_match = _URL_RE.search(text)
@@ -851,17 +986,38 @@ class ChatActionBridge:
                 )
             )
             if not ev.allowed:
+                ctx.outcomes.append(
+                    ExecutionOutcome(
+                        tool="web.fetch",
+                        args={"url": target_url},
+                        status="unavailable",
+                        stage="tool_invoked",
+                        verified=False,
+                        evidence=ev.reason,
+                        error=ev.reason,
+                    )
+                )
                 ctx.blocks.append(
                     f"Lettura web di {target_url} bloccata ({ev.reason}). "
                     "Per abilitarla: Sistema -> Strumenti, Web & Kill Switch -> Web & Browser isolato -> attiva 'Accesso a Internet controllato'."
                 )
             else:
                 page = await self._fetcher.fetch(target_url, use_cache=True)
-                ctx.executed_tools.append("web.fetch")
-                ctx.tainted = True
-                if "web" not in ctx.taint_sources:
-                    ctx.taint_sources.append("web")
-                if page.get("ok"):
+                ok_page = bool(page.get("ok"))
+                self._record_outcome(
+                    ctx,
+                    "web.fetch",
+                    {"url": target_url},
+                    {
+                        "ok": ok_page,
+                        "status": "succeeded" if ok_page else "failed",
+                        "summary": str(page.get("title") or target_url),
+                        "error": str(page.get("error") or ""),
+                        "data": page,
+                    },
+                    extra_taint=("web",),
+                )
+                if ok_page:
                     excerpt = str(page.get("text") or "")[:4000]
                     title = str(page.get("title") or target_url)
                     ctx.blocks.append(f"Contenuto pagina web ({title} · {target_url}):\n{excerpt}")
@@ -977,19 +1133,20 @@ class ChatActionBridge:
 
         # 13. Controllo multimediale e volume esatto % (os.media_control — LOW)
         if volume_pct is not None and self._tool_engine is not None:
+            vol_args = {"action": "set_volume", "level": volume_pct}
             res = await self._tool_engine.invoke(
                 "os.media_control",
-                {"action": "set_volume", "level": volume_pct},
+                vol_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason=f"Impostazione volume utente al {volume_pct}%.",
             )
-            ctx.executed_tools.append("os.media_control")
-            if res.ok:
-                ctx.blocks.append(f"Controllo volume eseguito: {res.summary}.")
+            outcome = self._record_outcome(ctx, "os.media_control", vol_args, res)
+            if outcome.status == "succeeded" and outcome.verified:
+                ctx.blocks.append(f"Controllo volume eseguito e verificato: {res.summary}.")
             else:
-                ctx.blocks.append(f"Impostazione volume al {volume_pct}% non eseguita ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Impostazione volume al {volume_pct}% non eseguita/verificata ({outcome.status}): {res.error or outcome.evidence or res.summary}")
         else:
             media_action: str | None = None
             if _MEDIA_PAUSE_RE.search(text):
@@ -1005,19 +1162,22 @@ class ChatActionBridge:
             elif _VOL_MUTE_RE.search(text):
                 media_action = "mute"
             if media_action and self._tool_engine is not None:
+                m_args = {"action": media_action}
                 res = await self._tool_engine.invoke(
                     "os.media_control",
-                    {"action": media_action},
+                    m_args,
                     actor=direct_actor,
                     agent_id="system",
                     task_id=task_tag,
                     reason=f"Comando multimediale utente: {media_action}.",
                 )
-                ctx.executed_tools.append("os.media_control")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "os.media_control", m_args, res)
+                if outcome.status == "succeeded" and outcome.verified:
                     ctx.blocks.append(f"Controllo media eseguito: {res.summary}.")
+                elif outcome.status == "partially_completed":
+                    ctx.blocks.append(f"Controllo media inviato senza conferma dello stato: {outcome.evidence or res.summary}.")
                 else:
-                    ctx.blocks.append(f"Controllo media non eseguito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"Controllo media non eseguito ({outcome.status}): {res.error or res.summary}")
 
         # 14. Controllo e ricerca verificata su Spotify (os.app_action — esecuzione diretta untainted)
         spotify_np_match = _SPOTIFY_NOW_PLAYING_RE.search(text)
@@ -1044,22 +1204,8 @@ class ChatActionBridge:
                 task_id=task_tag,
                 reason=sp_reason,
             )
-            ctx.executed_tools.append("os.app_action")
-            v_status, v_stage, v_ok, v_ev = verify_tool_result("os.app_action", sp_args, res)
-            ctx.outcomes.append(
-                ExecutionOutcome(
-                    tool="os.app_action",
-                    args=sp_args,
-                    status=v_status,
-                    stage=v_stage,
-                    verified=v_ok,
-                    evidence=v_ev,
-                    summary=res.summary,
-                    error=str(res.error or ""),
-                    approval_id=getattr(res, "approval_id", None),
-                    data=getattr(res, "data", None),
-                )
-            )
+            outcome = self._record_outcome(ctx, "os.app_action", sp_args, res)
+            v_status, v_ok, v_ev = outcome.status, outcome.verified, outcome.evidence
             if v_ok:
                 ctx.blocks.append(f"Spotify (verificato): {res.summary}.")
             elif v_status == "awaiting_approval":
@@ -1073,19 +1219,20 @@ class ChatActionBridge:
 
         # 15. Comprensione schermo / finestra attiva / OCR locale (os.screen_read — LOW)
         if (_SCREEN_READ_RE.search(text) or ocr_requested) and self._tool_engine is not None:
+            scr_args = {"include_ocr": ocr_requested}
             res = await self._tool_engine.invoke(
                 "os.screen_read",
-                {"include_ocr": ocr_requested},
+                scr_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
                 reason="Richiesta utente di lettura della finestra attiva/schermo.",
             )
-            ctx.executed_tools.append("os.screen_read")
-            if res.ok:
+            outcome = self._record_outcome(ctx, "os.screen_read", scr_args, res)
+            if outcome.status == "succeeded" and res.ok:
                 ctx.blocks.append(f"Schermo rilevato ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
             else:
-                ctx.blocks.append(f"Lettura schermo non disponibile ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Lettura schermo non disponibile ({outcome.status}): {res.error or res.summary}")
 
         # 15b. Appunti di sistema (os.clipboard — SEMPRE HIGH, richiede approvazione GUI)
         if clipboard_intent is not None and self._tool_engine is not None:
@@ -1097,16 +1244,16 @@ class ChatActionBridge:
                 task_id=task_tag,
                 reason=f"Richiesta utente sugli appunti di sistema ({clipboard_intent.get('action')}).",
             )
-            ctx.executed_tools.append("os.clipboard")
-            if res.status == "awaiting_approval":
+            outcome = self._record_outcome(ctx, "os.clipboard", clipboard_intent, res)
+            if outcome.status == "awaiting_approval":
                 ctx.blocks.append(
                     f"L'accesso agli appunti di sistema è un'operazione HIGH e richiede conferma GUI "
                     f"(approval_id={res.approval_id})."
                 )
-            elif res.ok:
+            elif outcome.status == "succeeded" and res.ok:
                 ctx.blocks.append(f"Appunti di sistema ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)[:2000]}")
             else:
-                ctx.blocks.append(f"Accesso appunti non eseguito ({res.status}): {res.error or res.summary}")
+                ctx.blocks.append(f"Accesso appunti non eseguito ({outcome.status}): {res.error or res.summary}")
 
         # 16. Ricerca file duplicati (fs.find_duplicates — LOW + PathGuard)
         dup_match = _FIND_DUPLICATES_RE.search(text)
@@ -1118,19 +1265,20 @@ class ChatActionBridge:
                     "Ricerca file duplicati non eseguita: nessuna cartella autorizzata corrispondente in PathGuard."
                 )
             else:
+                dup_args = {"path": base_dir}
                 res = await self._tool_engine.invoke(
                     "fs.find_duplicates",
-                    {"path": base_dir},
+                    dup_args,
                     actor="chat",
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Ricerca duplicati SHA-256 in '{base_dir}'.",
                 )
-                ctx.executed_tools.append("fs.find_duplicates")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "fs.find_duplicates", dup_args, res)
+                if outcome.status == "succeeded" and res.ok:
                     ctx.blocks.append(f"Duplicati in `{base_dir}` ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)[:3500]}")
                 else:
-                    ctx.blocks.append(f"`fs.find_duplicates` non eseguito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"`fs.find_duplicates` non eseguito ({outcome.status}): {res.error or res.summary}")
 
         # 17. Organizzazione file per categoria — SOLO ANTEPRIMA dry_run=True da chat
         org_match = _ORGANIZE_FILES_RE.search(text)
@@ -1142,31 +1290,40 @@ class ChatActionBridge:
                     "Anteprima organizzazione file non eseguita: la cartella non è tra le cartelle autorizzate di PathGuard."
                 )
             else:
+                org_args = {"path": base_dir, "dry_run": True}
                 res = await self._tool_engine.invoke(
                     "fs.organize",
-                    {"path": base_dir, "dry_run": True},
+                    org_args,
                     actor="chat",
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Anteprima organizzazione file in '{base_dir}'.",
                 )
-                ctx.executed_tools.append("fs.organize")
-                if res.ok:
+                outcome = self._record_outcome(ctx, "fs.organize", org_args, res)
+                if outcome.status == "succeeded" and res.ok:
                     ctx.blocks.append(
                         f"Anteprima organizzazione file in `{base_dir}` (NESSUNA modifica effettuata):\n"
                         f"{json.dumps(res.data, ensure_ascii=False)[:3500]}"
                     )
-                elif res.status == "awaiting_approval":
+                elif outcome.status == "awaiting_approval":
                     ctx.blocks.append(
                         f"L'organizzazione file richiede approvazione (approval_id={res.approval_id})."
                     )
                 else:
-                    ctx.blocks.append(f"`fs.organize` non eseguito ({res.status}): {res.error or res.summary}")
+                    ctx.blocks.append(f"`fs.organize` non eseguito ({outcome.status}): {res.error or res.summary}")
 
         # 18. Universal Semantic Reasoning & Adaptive Execution (non limitato a keyword statiche)
+        low_for_chain = text.lower()
+        has_multi_step_cue = any(cue in low_for_chain for cue in (" poi ", " e poi ", " dopo ", " infine "))
+        has_blocking_state = any(
+            o.status in {"awaiting_approval", "cancelled"} for o in ctx.outcomes
+        )
+        should_chain_planner = (
+            (not ctx.executed_tools and not ctx.blocks)
+            or (has_multi_step_cue and not has_blocking_state)
+        )
         if (
-            not ctx.executed_tools
-            and not ctx.blocks
+            should_chain_planner
             and self._tool_engine is not None
             and self._provider is not None
             and should_consult_planner(text, normalized_history)
@@ -1179,6 +1336,7 @@ class ChatActionBridge:
                 except Exception:
                     browser_avail = False
             internet_on = bool(getattr(self._pm, "internet_enabled", False)) if self._pm is not None else False
+            exp_hints, avoided_strats = self._collect_experience_context(text)
             reasoning_ctx = ReasoningContext(
                 history=normalized_history,
                 memory_summary=memory_summary,
@@ -1188,7 +1346,10 @@ class ChatActionBridge:
                     "internet_enabled": internet_on,
                     "browser_available": browser_avail,
                     "web_search_available": self._searcher is not None,
+                    "already_executed": [o.to_compact_dict() for o in ctx.outcomes[-4:]],
                 },
+                experience_hints=exp_hints,
+                avoided_strategies=avoided_strats,
             )
             discovered = await self._planner.plan_goal(
                 text,
@@ -1198,6 +1359,8 @@ class ChatActionBridge:
             )
             for action in discovered:
                 action_key = (action.tool, json.dumps(action.args, sort_keys=True, ensure_ascii=False))
+                if action_key in tried_keys:
+                    continue
                 tried_keys.add(action_key)
                 res = await self._tool_engine.invoke(
                     action.tool,
@@ -1207,27 +1370,8 @@ class ChatActionBridge:
                     task_id=task_tag,
                     reason=action.reason or f"Azione ragionata dinamicamente: {action.tool}",
                 )
-                ctx.executed_tools.append(action.tool)
-                if getattr(res, "tainted", False):
-                    ctx.tainted = True
-                    for src in getattr(res, "taint_sources", ()) or ("tool_output",):
-                        if src not in ctx.taint_sources:
-                            ctx.taint_sources.append(src)
-                v_status, v_stage, v_ok, v_ev = verify_tool_result(action.tool, action.args, res)
-                ctx.outcomes.append(
-                    ExecutionOutcome(
-                        tool=action.tool,
-                        args=action.args,
-                        status=v_status,
-                        stage=v_stage,
-                        verified=v_ok,
-                        evidence=v_ev,
-                        summary=res.summary,
-                        error=str(res.error or ""),
-                        approval_id=getattr(res, "approval_id", None),
-                        data=getattr(res, "data", None),
-                    )
-                )
+                outcome = self._record_outcome(ctx, action.tool, action.args, res)
+                v_status, v_ok, v_ev = outcome.status, outcome.verified, outcome.evidence
                 if v_status == "awaiting_approval":
                     ctx.blocks.append(
                         f"L'operazione `{action.tool}` richiede approvazione GUI esplicita dell'utente "
@@ -1257,5 +1401,8 @@ class ChatActionBridge:
                             task_tag=task_tag,
                             tried_keys=tried_keys,
                         )
+
+        for recorded in ctx.outcomes:
+            self._record_learning_outcome(goal_text=text, outcome=recorded)
 
         return ctx

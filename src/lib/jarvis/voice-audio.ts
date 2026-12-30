@@ -216,9 +216,36 @@ export class VoiceRecorder {
       audioConstraints.deviceId = { ideal: cleanedDeviceId };
     }
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: audioConstraints,
-    });
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+      });
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : (err as { name?: string })?.name;
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        throw new Error(
+          "Permesso microfono negato. Autorizza l'accesso nelle impostazioni di Windows/browser (la preferenza salvata resta intatta).",
+        );
+      }
+      if (
+        cleanedDeviceId &&
+        (name === "NotFoundError" ||
+          name === "OverconstrainedError" ||
+          name === "DevicesNotFoundError")
+      ) {
+        // Fallback temporaneo al microfono di sistema senza cancellare il dispositivo salvato dall'utente.
+        const fallbackConstraints: MediaTrackConstraints = {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        };
+        stream = await navigator.mediaDevices.getUserMedia({ audio: fallbackConstraints });
+      } else {
+        throw err;
+      }
+    }
 
     const AudioCtx = window.AudioContext;
     const context = new AudioCtx();
@@ -585,12 +612,17 @@ export class WakeWordListener {
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: preferredConstraints });
-    } catch {
-      const fallbackConstraints: MediaTrackConstraints = cleanedDeviceId
-        ? { deviceId: { ideal: cleanedDeviceId } }
-        : {};
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : (err as { name?: string })?.name;
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        throw new Error(
+          "Permesso microfono negato. Autorizza l'accesso nelle impostazioni di Windows/browser (la preferenza salvata resta intatta).",
+        );
+      }
+      // Se il dispositivo salvato è temporaneamente scollegato, usa temporaneamente il default di sistema
+      // senza cancellare la preferenza persistita dall'utente.
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: Object.keys(fallbackConstraints).length > 0 ? fallbackConstraints : true,
+        audio: true,
       });
     }
 

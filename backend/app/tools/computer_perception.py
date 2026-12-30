@@ -28,6 +28,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
+from app.tools.win32_helpers import enable_dpi_awareness, normalize_ps_json_object, run_powershell_utf8
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -870,9 +871,10 @@ class StaleContextGuard:
 
 
 def capture_windows_uia_tree_sync(*, title_filter: str = "", max_elements: int = 60, timeout: float = 10.0) -> dict[str, Any]:
-    """Acquisisce albero UIA con pattern, flag password, DPI e monitor via PowerShell non-admin."""
+    """Acquisisce albero UIA con pattern, flag password, DPI reale e monitor via PowerShell non-admin."""
     if sys.platform != "win32":
         return {"available": False, "reason": "windows_only", "elements": []}
+    enable_dpi_awareness()
     ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     if not ps:
         return {"available": False, "reason": "powershell_missing", "elements": []}
@@ -885,6 +887,20 @@ def capture_windows_uia_tree_sync(*, title_filter: str = "", max_elements: int =
     script = r"""
 Add-Type -AssemblyName UIAutomationClient | Out-Null
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
+Add-Type -AssemblyName System.Drawing | Out-Null
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class JarvisWin32 {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+}
+"@ -ErrorAction SilentlyContinue | Out-Null
+  [void][JarvisWin32]::SetProcessDpiAwarenessContext([IntPtr](-4))
+} catch {}
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $target = $null
 if ($env:JARVIS_UIA_TITLE) {
@@ -895,7 +911,27 @@ if ($env:JARVIS_UIA_TITLE) {
     }
   }
 } else {
-  $target = [System.Windows.Automation.AutomationElement]::FocusedElement
+  try {
+    $fg = [JarvisWin32]::GetForegroundWindow()
+    if ($fg -ne [IntPtr]::Zero) {
+      $target = [System.Windows.Automation.AutomationElement]::FromHandle($fg)
+    }
+  } catch {}
+  if (-not $target) {
+    try {
+      $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+      if ($focused) {
+        $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+        $cur = $focused
+        while ($cur -and $cur -ne $root) {
+          $parent = $walker.GetParent($cur)
+          if (-not $parent -or $parent -eq $root) { $target = $cur; break }
+          $cur = $parent
+        }
+        if (-not $target) { $target = $focused }
+      }
+    } catch {}
+  }
 }
 if (-not $target) { @{ available = $false; reason = "window_not_found"; elements = @() } | ConvertTo-Json -Compress; exit 0 }
 $maxEl = [int]$env:JARVIS_UIA_MAX
@@ -949,6 +985,21 @@ $tb = $null
 if ($tr -and -not [double]::IsInfinity($tr.Left) -and $tr.Width -gt 0 -and $tr.Height -gt 0) {
   $tb = @{ left = [int]$tr.Left; top = [int]$tr.Top; right = [int]($tr.Left + $tr.Width); bottom = [int]($tr.Top + $tr.Height); width = [int]$tr.Width; height = [int]$tr.Height }
 }
+$dpiScale = 1.0
+try {
+  $thwnd = [IntPtr]$target.Current.NativeWindowHandle
+  $dpi = 0
+  if ($thwnd -ne [IntPtr]::Zero) { $dpi = [int][JarvisWin32]::GetDpiForWindow($thwnd) }
+  if ($dpi -le 0) { $dpi = [int][JarvisWin32]::GetDpiForSystem() }
+  if ($dpi -gt 0) { $dpiScale = [Math]::Round($dpi / 96.0, 3) }
+} catch {
+  try {
+    $bmp = New-Object System.Drawing.Bitmap(1, 1)
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    $dpiScale = [Math]::Round($gfx.DpiX / 96.0, 3)
+    $gfx.Dispose(); $bmp.Dispose()
+  } catch {}
+}
 $monitors = @()
 $mIdx = 0
 foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
@@ -969,7 +1020,6 @@ foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
   $mIdx++
 }
 $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 @{
   available = $true
   window_title = [string]$target.Current.Name
@@ -978,27 +1028,20 @@ $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
   window_bounds = $tb
   screen_size = @{ width = [int]$vs.Width; height = [int]$vs.Height; left = [int]$vs.Left; top = [int]$vs.Top }
   monitors = $monitors
-  dpi_scaling = 1.0
+  dpi_scaling = $dpiScale
   elements = $out
 } | ConvertTo-Json -Compress -Depth 6
 """
     try:
-        res = subprocess.run(
-            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-            check=False,
-        )
+        res = run_powershell_utf8(ps, script, env=env, timeout=timeout)
         if res.returncode != 0:
             return {
                 "available": False,
                 "reason": (res.stderr or res.stdout or "uia_error").strip()[:200],
                 "elements": [],
             }
-        parsed = json.loads((res.stdout or "{}").strip() or "{}")
-        if not isinstance(parsed, dict):
+        parsed = normalize_ps_json_object(res.stdout or "")
+        if not parsed:
             return {"available": False, "reason": "uia_invalid_json", "elements": []}
         return parsed
     except Exception as exc:
