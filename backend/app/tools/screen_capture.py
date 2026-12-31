@@ -623,7 +623,8 @@ class OllamaVisionService:
         prompt = (
             f"Trova l'elemento UI richiesto: '{query}'. "
             "Rispondi ESCLUSIVAMENTE in JSON con chiavi: "
-            '{"found": true|false, "label": "...", "x_norm": 0..1, "y_norm": 0..1, "confidence": 0..1}.'
+            '{"found": true|false, "label": "...", "x_norm": 0..1, "y_norm": 0..1, '
+            '"w_norm": 0..1, "h_norm": 0..1, "confidence": 0..1}.'
         )
         try:
             res = await self._provider.generate(
@@ -645,15 +646,37 @@ class OllamaVisionService:
                 return None
             left = int(frame.bounds.get("left", 0))
             top = int(frame.bounds.get("top", 0))
-            width = int(frame.bounds.get("width", frame.width))
-            height = int(frame.bounds.get("height", frame.height))
+            width = max(1, int(frame.bounds.get("width", frame.width)))
+            height = max(1, int(frame.bounds.get("height", frame.height)))
+            cx = left + int(round(x_norm * width))
+            cy = top + int(round(y_norm * height))
+            raw_wn = parsed.get("w_norm")
+            raw_hn = parsed.get("h_norm")
+            box_w = max(16, int(round(float(raw_wn) * width))) if raw_wn is not None and float(raw_wn) > 0 else 48
+            box_h = max(16, int(round(float(raw_hn) * height))) if raw_hn is not None and float(raw_hn) > 0 else 32
+            b_left = max(left, cx - box_w // 2)
+            b_top = max(top, cy - box_h // 2)
+            b_right = min(left + width, b_left + box_w)
+            b_bottom = min(top + height, b_top + box_h)
+            if b_right <= b_left:
+                b_right = b_left + 16
+            if b_bottom <= b_top:
+                b_bottom = b_top + 16
             return {
                 "found": True,
                 "source": "local_vision",
                 "model": res.model,
                 "label": str(parsed.get("label") or query)[:120],
-                "x": left + int(round(x_norm * width)),
-                "y": top + int(round(y_norm * height)),
+                "x": cx,
+                "y": cy,
+                "bounds": {
+                    "left": b_left,
+                    "top": b_top,
+                    "right": b_right,
+                    "bottom": b_bottom,
+                    "width": b_right - b_left,
+                    "height": b_bottom - b_top,
+                },
                 "confidence": max(0.0, min(1.0, float(parsed.get("confidence", 0.55)))),
             }
         except Exception:

@@ -336,13 +336,38 @@ class ScreenUnderstandingTool(ToolAdapter):
             data["vision_status"] = "vision_service_missing"
             data["vision_reason"] = "Servizio vision locale non inizializzato."
 
+        ocr_ok = bool(data.get("ocr_available"))
+        vis_ok = bool(data.get("vision_available"))
+        req_ocr = bool(include_ocr)
+        req_vis = bool(describe_query)
         summary_parts = [f"Finestra attiva: {title}"]
-        if data.get("ocr_available"):
+        if ocr_ok:
             summary_parts.append(f"OCR {data['ocr_engine']}")
-        if data.get("vision_available"):
+        elif req_ocr:
+            summary_parts.append("OCR non disponibile")
+        if vis_ok:
             summary_parts.append(f"Vision {data.get('vision_model')}")
-        elif describe_query and data.get("vision_reason"):
+        elif req_vis:
             summary_parts.append("Vision non disponibile")
+
+        if (req_ocr or req_vis) and not ocr_ok and not vis_ok:
+            err_msg = str(data.get("vision_reason") or data.get("ocr_reason") or "OCR e Vision locale non disponibili.")
+            return ToolResult(
+                ok=False,
+                tool_name=self.spec.name,
+                status="unavailable",
+                summary=" · ".join(summary_parts),
+                error=err_msg[:300],
+                data=data,
+            )
+        if req_ocr and req_vis and (ocr_ok ^ vis_ok):
+            return ToolResult(
+                ok=True,
+                tool_name=self.spec.name,
+                status="partially_completed",
+                summary=" · ".join(summary_parts),
+                data=data,
+            )
         return ToolResult(
             ok=True,
             tool_name=self.spec.name,

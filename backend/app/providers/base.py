@@ -87,6 +87,16 @@ class GenerationResult:
     tool_calls: tuple[ProviderToolCall, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderStreamEvent:
+    """Evento tipizzato restituito dallo streaming nativo (testo, tool_calls o completamento)."""
+
+    kind: Literal["text", "tool_calls", "done"]
+    text: str = ""
+    tool_calls: tuple[ProviderToolCall, ...] = ()
+    model: str = ""
+
+
 class ModelProvider(ABC):
     """Contratto astratto per un provider di modelli AI locali."""
 
@@ -119,3 +129,17 @@ class ModelProvider(ABC):
         filtrati dal provider e la chiusura dell'iteratore deve interrompere la
         richiesta sottostante verso il runtime locale.
         """
+
+    def stream_events(self, request: GenerationRequest) -> AsyncIterator[ProviderStreamEvent]:
+        """Streaming strutturato che trasporta anche ``tool_calls`` accumulati.
+
+        L'implementazione predefinita adatta ``stream()`` per compatibilità con i provider testuali.
+        """
+
+        async def _wrap() -> AsyncIterator[ProviderStreamEvent]:
+            async for chunk in self.stream(request):
+                if chunk:
+                    yield ProviderStreamEvent(kind="text", text=chunk, model=request.model or "")
+            yield ProviderStreamEvent(kind="done", model=request.model or "")
+
+        return _wrap()

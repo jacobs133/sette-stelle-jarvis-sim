@@ -256,7 +256,16 @@ def create_app(
     set_trace_store(active_trace_store)
     active_vision_service = OllamaVisionService(provider=active_provider, model_router=active_router)
 
-    # Collega finalmente un localizzatore vision locale come fallback dopo UIA/OCR (senza bloccare loop asincrono).
+    # Collega sia un localizzatore vision asincrono nativo (attivo dentro FastAPI) sia un fallback sincrono per thread.
+    async def _vision_localizer_async(snapshot: object, query: str) -> dict[str, object] | None:
+        frame = active_perception.frames.latest()
+        if frame is None:
+            return None
+        try:
+            return await active_vision_service.locate_target(frame, query)
+        except Exception:
+            return None
+
     def _vision_localizer_sync(snapshot: object, query: str) -> dict[str, object] | None:
         frame = active_perception.frames.latest()
         if frame is None:
@@ -272,6 +281,7 @@ def create_app(
         except Exception:
             return None
 
+    active_perception.set_async_vision_localizer(_vision_localizer_async)
     active_perception.set_vision_localizer(_vision_localizer_sync)
 
     # F4: Web Intelligence & Isolated Browser (inizializzati prima della registrazione tool)

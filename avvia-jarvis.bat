@@ -82,6 +82,7 @@ if exist "backend\.venv\Scripts\uvicorn.exe" (
     start "JARVIS Backend" /D "%~dp0backend" /min cmd /k ".venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000"
   ) else (
     echo [OK] Backend Python gia in ascolto sulla porta 8000.
+    node -e "const fs=require('fs'),http=require('http');const exp=JSON.parse(fs.readFileSync('package.json','utf8')).version;const req=http.get('http://127.0.0.1:8000/api/v1/health',{timeout:1500},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>{try{const d=JSON.parse(b);const v=d.backend_version||'sconosciuta';if(v!==exp){console.log('[ATTENZIONE] Backend attivo v'+v+' != frontend v'+exp+'. Riavvia il backend per usare la versione corrente.');}else{console.log('[OK] Versione backend allineata: v'+v);}}catch{console.log('[ATTENZIONE] Impossibile verificare la versione del backend sulla porta 8000.');}});});req.on('error',()=>console.log('[ATTENZIONE] Backend sulla porta 8000 non ha risposto a /api/v1/health.'));req.on('timeout',()=>{req.destroy();console.log('[ATTENZIONE] Timeout verifica versione backend sulla porta 8000.');});"
   )
 ) else (
   echo [INFO] Ambiente backend\.venv non trovato: avvio solo il frontend.

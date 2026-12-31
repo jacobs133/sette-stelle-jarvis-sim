@@ -39,8 +39,20 @@ hidden_imports += [
 binaries = []
 datas = []
 
-# Raccoglie in modo condizionale i motori vocali CPU se installati nell'ambiente di build.
-for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "piper_tts", "piper", "espeakbridge", "openwakeword"):
+# Raccoglie in modo condizionale i motori vocali, vision/OCR e browser isolato se installati nell'ambiente di build.
+for pkg in (
+    "faster_whisper",
+    "ctranslate2",
+    "onnxruntime",
+    "piper_tts",
+    "piper",
+    "espeakbridge",
+    "openwakeword",
+    "mss",
+    "PIL",
+    "pytesseract",
+    "playwright",
+):
     if importlib.util.find_spec(pkg) is not None:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
         datas += pkg_datas

@@ -8,6 +8,7 @@ solo prima dell'emissione del primo chunk) e la delega al ``ModelProvider``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -31,16 +32,20 @@ from app.memory.base import (
     NoOpMemoryManager,
 )
 from app.memory.extractor import segment_text_for_extraction
-from app.providers.base import GenerationRequest, ModelProvider, ProviderMessage
+from app.providers.base import GenerationRequest, ModelProvider, ProviderMessage, ProviderToolCall
 from app.routing.base import RoutingDecision, TASK_CATEGORY_LABELS
 from app.routing.service import ModelRouterService
 from app.schemas.chat import ChatRequest, ChatResponse, RoutingMeta
 from app.services.universal_computer import (
+    ExecutionOutcome,
     apply_honest_execution_guard,
     build_honest_guard_note,
+    build_ollama_tool_schemas,
+    verify_tool_result,
 )
 
 logger = logging.getLogger("jarvis.chat")
+_MAX_NATIVE_TOOL_ITERATIONS = 4
 
 DEFAULT_SYSTEM_PROMPT = (
     "Sei JARVIS, un assistente personale privato e locale con memoria personale persistente e controllo reale su Windows 11. "
@@ -152,6 +157,8 @@ class ChatService:
         *,
         history: object | None = None,
         memory_context: MemoryContext | None = None,
+        selected_model: str | None = None,
+        defer_complex_to_agent: bool = False,
     ) -> tuple[str, object | None]:
         bridge = self._action_bridge
         if bridge is None or not hasattr(bridge, "run_for_message"):
@@ -164,10 +171,19 @@ class ChatService:
                     conversation_id=conversation_id,
                     history=history,
                     memory_summary=mem_summary,
+                    selected_model=selected_model,
+                    defer_complex_to_agent=defer_complex_to_agent,
                 )
             except TypeError:
-                # Compatibilità con bridge/mock precedenti che accettano solo (message, conversation_id).
-                ctx = await bridge.run_for_message(message, conversation_id=conversation_id)
+                try:
+                    ctx = await bridge.run_for_message(
+                        message,
+                        conversation_id=conversation_id,
+                        history=history,
+                        memory_summary=mem_summary,
+                    )
+                except TypeError:
+                    ctx = await bridge.run_for_message(message, conversation_id=conversation_id)
             return ctx.format_for_prompt(), ctx
         except Exception as exc:
             logger.warning(
@@ -175,6 +191,323 @@ class ChatService:
                 extra={"event": "chat_action_bridge_error", "error": str(exc)},
             )
             return "", None
+
+    async def _model_supports_native_tools(self, model_name: str | None) -> bool:
+        """Verifica le capacità reali del modello locale (non simula supporto nativo)."""
+        show_fn = getattr(self._provider, "show_model", None)
+        if not callable(show_fn):
+            return False
+        target = (model_name or getattr(self._provider, "default_model", "") or "").strip()
+        if not target:
+            return False
+        try:
+            caps = await show_fn(target)
+            return bool(getattr(caps, "supports_tools", False))
+        except Exception:
+            return False
+
+    async def _run_native_tool_agent_loop(
+        self,
+        *,
+        request: ChatRequest,
+        conversation_id: str,
+        memory_context: MemoryContext,
+        selected_model: str | None,
+        action_context_block: str,
+        action_ctx: object | None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[str, object | None, bool]:
+        """Loop reale multi-turn native Ollama tool calling con validazione, permessi e verifica.
+
+        Restituisce ``(context_block_arricchito, action_ctx_aggiornato, tool_loop_ran)``.
+        """
+        bridge = self._action_bridge
+        if bridge is None:
+            return action_context_block, action_ctx, False
+        tool_engine = getattr(bridge, "_tool_engine", None)
+        registry = getattr(bridge, "_registry", None) or (
+            getattr(tool_engine, "registry", None) if tool_engine is not None else None
+        )
+        kill_switch = getattr(bridge, "_ks", None)
+        orchestrator = getattr(bridge, "_orchestrator", None)
+        if tool_engine is None or registry is None:
+            return action_context_block, action_ctx, False
+        if kill_switch is not None and getattr(kill_switch, "is_active", False):
+            return action_context_block, action_ctx, False
+        # Se il bridge deterministico ha già prodotto un blocco di approvazione o cancellazione, fermati subito.
+        existing_outcomes = list(getattr(action_ctx, "outcomes", None) or []) if action_ctx is not None else []
+        if any(str(getattr(o, "status", "")).lower() in {"awaiting_approval", "cancelled"} for o in existing_outcomes):
+            return action_context_block, action_ctx, False
+
+        extra_tool_names: set[str] = set()
+        schemas = build_ollama_tool_schemas(
+            registry,
+            goal_text=request.message,
+            max_tools=36,
+            extra_names=extra_tool_names,
+            include_discover_tool=True,
+        )
+        if not schemas:
+            return action_context_block, action_ctx, False
+
+        gen_req, _, _, _ = self._build_generation_request(
+            request,
+            conversation_id,
+            memory_context,
+            selected_model=selected_model,
+            action_context_block=action_context_block,
+            tools=schemas,
+        )
+        convo_msgs: list[ProviderMessage] = list(gen_req.messages)
+        discovered_blocks: list[str] = []
+        live_task_id: str | None = None
+        step_seq = 0
+        ran_any_tool = False
+        agent_outcomes: list[ExecutionOutcome] = []
+
+        for _iteration in range(_MAX_NATIVE_TOOL_ITERATIONS):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if kill_switch is not None and getattr(kill_switch, "is_active", False):
+                discovered_blocks.append("Kill Switch globale attivo: loop operativo interrotto.")
+                break
+
+            active_schemas = build_ollama_tool_schemas(
+                registry,
+                goal_text=request.message,
+                max_tools=36,
+                extra_names=extra_tool_names,
+                include_discover_tool=True,
+            )
+            step_req = GenerationRequest(
+                messages=convo_msgs,
+                model=selected_model,
+                conversation_id=conversation_id,
+                temperature=0.0,
+                num_ctx=request.num_ctx,
+                tools=active_schemas,
+            )
+
+            tool_calls: tuple[ProviderToolCall, ...] = ()
+            assistant_text = ""
+            try:
+                stream_ev_fn = getattr(self._provider, "stream_events", None)
+                if callable(stream_ev_fn):
+                    text_parts: list[str] = []
+                    async for ev in stream_ev_fn(step_req):
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        if getattr(ev, "kind", "") == "text" and getattr(ev, "text", ""):
+                            text_parts.append(str(ev.text))
+                        elif getattr(ev, "kind", "") == "tool_calls" and getattr(ev, "tool_calls", ()):
+                            tool_calls = tuple(ev.tool_calls)
+                    assistant_text = "".join(text_parts).strip()
+                else:
+                    gen = await self._provider.generate(step_req)
+                    assistant_text = str(getattr(gen, "text", "") or "").strip()
+                    tool_calls = tuple(getattr(gen, "tool_calls", ()) or ())
+            except Exception as exc:
+                logger.warning(
+                    "Native tool loop interrotto per errore provider",
+                    extra={"event": "native_tool_loop_error", "error": str(exc)},
+                )
+                break
+
+            if not tool_calls:
+                break
+
+            convo_msgs.append(
+                ProviderMessage(role="assistant", content=assistant_text, tool_calls=tool_calls)
+            )
+            stop_for_approval = False
+            for tc in tool_calls[:4]:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if kill_switch is not None and getattr(kill_switch, "is_active", False):
+                    stop_for_approval = True
+                    discovered_blocks.append("Kill Switch globale attivo: operazione interrotta.")
+                    break
+                tname = str(getattr(tc, "name", "") or "").strip().lower()
+                targs = dict(getattr(tc, "arguments", {}) or {})
+
+                # Meta-tool di scoperta sicura (sola lettura, mai bypassa permessi).
+                if tname == "tools.discover":
+                    q = str(targs.get("query") or "")
+                    dom = str(targs.get("domain") or "").strip() or None
+                    found = registry.discover_tools(q, domain=dom, limit=12) if hasattr(registry, "discover_tools") else []
+                    for f_item in found:
+                        fn_name = str(f_item.get("name") or "").strip().lower()
+                        if fn_name:
+                            extra_tool_names.add(fn_name)
+                    payload = {
+                        "query": q,
+                        "domain": dom,
+                        "discovered": [
+                            {
+                                "name": i.get("name"),
+                                "domain": i.get("domain"),
+                                "risk_level": i.get("risk_level"),
+                                "description": str(i.get("description") or "")[:140],
+                            }
+                            for i in found
+                        ],
+                    }
+                    convo_msgs.append(
+                        ProviderMessage(
+                            role="tool",
+                            tool_name="tools.discover",
+                            content=json.dumps(payload, ensure_ascii=False)[:2400],
+                        )
+                    )
+                    continue
+
+                adapter = registry.get(tname)
+                if adapter is None:
+                    convo_msgs.append(
+                        ProviderMessage(
+                            role="tool",
+                            tool_name=tname,
+                            content=json.dumps({"ok": False, "error": f"Tool '{tname}' inesistente."}, ensure_ascii=False),
+                        )
+                    )
+                    continue
+                try:
+                    adapter.validate_args(targs)
+                except Exception as val_exc:
+                    convo_msgs.append(
+                        ProviderMessage(
+                            role="tool",
+                            tool_name=tname,
+                            content=json.dumps({"ok": False, "error": f"Argomenti non validi: {val_exc}"}, ensure_ascii=False),
+                        )
+                    )
+                    continue
+
+                if live_task_id is None and orchestrator is not None and hasattr(orchestrator, "begin_live_task"):
+                    live_task_id = orchestrator.begin_live_task(
+                        title=request.message[:120],
+                        goal=request.message[:2000],
+                        origin="chat",
+                        conversation_id=conversation_id,
+                    )
+
+                ran_any_tool = True
+                step_seq += 1
+                res = await tool_engine.invoke(
+                    tname,
+                    targs,
+                    actor="user_chat_direct",
+                    agent_id="system",
+                    task_id=live_task_id or f"chat:{conversation_id[:8]}",
+                    reason=f"Tool call nativo richiesto dal modello: {tname}",
+                )
+                v_status, v_stage, v_ok, v_ev = verify_tool_result(tname, targs, res)
+                summary = str(getattr(res, "summary", "") or "")
+                error = str(getattr(res, "error", "") or "")
+                approval_id = getattr(res, "approval_id", None)
+                data = getattr(res, "data", None)
+                outcome = ExecutionOutcome(
+                    tool=tname,
+                    args=targs,
+                    status=v_status,
+                    stage=v_stage,
+                    verified=v_ok,
+                    evidence=v_ev,
+                    summary=summary,
+                    error=error,
+                    approval_id=approval_id,
+                    data=data,
+                )
+                agent_outcomes.append(outcome)
+                if action_ctx is not None:
+                    action_ctx.executed_tools.append(tname)
+                    action_ctx.outcomes.append(outcome)
+                    if getattr(res, "tainted", False):
+                        action_ctx.tainted = True
+                        for src in (getattr(res, "taint_sources", ()) or ("tool_output",)):
+                            if src not in action_ctx.taint_sources:
+                                action_ctx.taint_sources.append(src)
+                if live_task_id is not None and orchestrator is not None and hasattr(orchestrator, "record_live_step"):
+                    orchestrator.record_live_step(
+                        live_task_id,
+                        seq=step_seq,
+                        tool_name=tname,
+                        args=targs,
+                        status=v_status,
+                        stage=v_stage,
+                        evidence=v_ev or summary,
+                        error=error,
+                        agent_id="system",
+                        tainted=bool(getattr(res, "tainted", False)),
+                    )
+                if hasattr(bridge, "_record_learning_outcome"):
+                    bridge._record_learning_outcome(goal_text=request.message, outcome=outcome)
+
+                if v_status == "awaiting_approval":
+                    discovered_blocks.append(
+                        f"L'operazione `{tname}` richiede approvazione GUI esplicita (approval_id={approval_id}). "
+                        "Non è stata eseguita automaticamente."
+                    )
+                    stop_for_approval = True
+                    break
+
+                if v_status == "succeeded" and v_ok:
+                    preview = json.dumps(data, ensure_ascii=False)[:2200] if data else ""
+                    discovered_blocks.append(
+                        f"Azione verificata (`{tname}` · {summary})" + (f"\n{preview}" if preview else "")
+                    )
+                else:
+                    discovered_blocks.append(
+                        f"Esito `{tname}` ({v_status}): {error or v_ev or summary}"
+                    )
+
+                tool_feedback = {
+                    "ok": v_ok,
+                    "status": v_status,
+                    "stage": v_stage,
+                    "verified": v_ok,
+                    "evidence": v_ev,
+                    "summary": summary[:300],
+                    "error": error[:300],
+                    "data": data if isinstance(data, (dict, list, str, int, float, bool)) else None,
+                }
+                convo_msgs.append(
+                    ProviderMessage(
+                        role="tool",
+                        tool_name=tname,
+                        content=json.dumps(tool_feedback, ensure_ascii=False)[:3200],
+                    )
+                )
+
+            if stop_for_approval:
+                break
+
+        if live_task_id is not None and orchestrator is not None and hasattr(orchestrator, "finalize_live_task"):
+            statuses = {o.status for o in agent_outcomes}
+            final_status = (
+                "awaiting_permission"
+                if "awaiting_approval" in statuses
+                else (
+                    "cancelled"
+                    if "cancelled" in statuses
+                    else (
+                        "succeeded"
+                        if statuses and statuses <= {"succeeded", "completed"}
+                        else ("partially_completed" if statuses & {"succeeded", "partially_completed"} else "failed")
+                    )
+                )
+            )
+            summary = "; ".join(f"{o.tool}={o.status}" for o in agent_outcomes[:6])
+            orchestrator.finalize_live_task(
+                live_task_id,
+                status=final_status,
+                result_summary=f"[{final_status}] {summary}"[:600],
+            )
+
+        if discovered_blocks:
+            extra_block = "\n\n".join(discovered_blocks)
+            action_context_block = f"{action_context_block}\n\n{extra_block}" if action_context_block else extra_block
+        return action_context_block, action_ctx, ran_any_tool
 
     def _process_learning_context(self, message: str, *, history: object | None = None) -> str:
         """Gestisce correzioni utente e richiama esperienze operative rilevanti in sola lettura."""
@@ -365,6 +698,7 @@ class ChatService:
         memory_context: MemoryContext | None = None,
         selected_model: str | None = None,
         action_context_block: str = "",
+        tools: list[dict[str, object]] | None = None,
     ) -> tuple[GenerationRequest, str, int, int]:
         # Applica solo eventuali limiti espliciti > 0 impostati dall'operatore via env.
         if self._settings.max_message_chars > 0 and len(request.message) > self._settings.max_message_chars:
@@ -388,14 +722,14 @@ class ChatService:
         explicit_system = next((item.content for item in request.history if item.role == "system"), None)
         non_system_history = [item for item in request.history if item.role != "system"]
 
-        # Molti modelli Ollama ignorano un secondo messaggio "system": uniamo sempre
-        # istruzioni, memoria e contesto operativo reale in un UNICO messaggio di sistema.
+        # Molti modelli Ollama ignorano un secondo messaggio "system": uniamo istruzioni stabili
+        # in testa seguite da memoria e contesto operativo limitato così non diluisce le regole base.
         base_system = explicit_system if explicit_system is not None else DEFAULT_SYSTEM_PROMPT
         sections = [base_system]
         if memory_block:
-            sections.append(memory_block)
+            sections.append(memory_block[:2500])
         if action_context_block:
-            sections.append(action_context_block)
+            sections.append(action_context_block[:6500])
         system_content = "\n\n".join(sections)
         messages.append(ProviderMessage(role="system", content=system_content))
 
@@ -437,7 +771,8 @@ class ChatService:
             context_mode = "windowed"
 
         messages.extend(selected_history)
-        messages.append(ProviderMessage(role="user", content=effective_user_message))
+        user_images = tuple(request.images or ())
+        messages.append(ProviderMessage(role="user", content=effective_user_message, images=user_images))
         effective_model = (
             selected_model
             if selected_model is not None
@@ -450,6 +785,7 @@ class ChatService:
                 conversation_id=conversation_id,
                 temperature=request.temperature,
                 num_ctx=request.num_ctx,
+                tools=tools,
             ),
             context_mode,
             chunks_total,
@@ -489,6 +825,27 @@ class ChatService:
         if decision.mode == "manual" and not self._router.config.allow_manual_fallback:
             return decision, [decision.selected_model]
 
+        # Se la chat allega immagini reali, assicura la selezione di un modello multimodale locale.
+        if request.images and hasattr(self._router, "select_vision_model"):
+            try:
+                vis_model, vis_reason = await self._router.select_vision_model(preferred_model=request.model)
+                if vis_model:
+                    decision = await self._router.route_request(
+                        message=request.message,
+                        history_chars=self._estimate_history_chars(request, memory_context),
+                        memory_items_count=memory_context.total_count,
+                        is_memory_recall_query=memory_context.is_recall_query,
+                        input_mode=request.input_mode,
+                        explicit_model_override=vis_model,
+                        record_log=False,
+                    )
+                    logger.info(
+                        "Instradamento multimodale chat verso modello vision",
+                        extra={"event": "chat_vision_routing", "model": vis_model, "reason": vis_reason},
+                    )
+            except Exception:
+                pass
+
         return decision, _dedupe_models(decision.selected_model, decision.fallback_models)
 
     async def send_message(self, request: ChatRequest) -> ChatResponse:
@@ -525,19 +882,34 @@ class ChatService:
             )
         )
 
+        # 1) Model Router PRIMA della pianificazione e delle azioni (v0.6.0).
+        decision, candidates = await self._decide_routing(request, memory_context)
+        routed_model = decision.selected_model if decision is not None else self._resolve_model_label(request)
+        native_tools_ok = await self._model_supports_native_tools(routed_model)
+
         learning_block = self._process_learning_context(request.message, history=request.history)
         action_context_block, action_ctx = await self._run_action_bridge_with_context(
             request.message,
             conversation_id,
             history=request.history,
             memory_context=memory_context,
+            selected_model=routed_model,
+            defer_complex_to_agent=native_tools_ok,
         )
         if learning_block:
             action_context_block = (
                 f"{action_context_block}\n\n{learning_block}" if action_context_block else learning_block
             )
-
-        decision, candidates = await self._decide_routing(request, memory_context)
+        # 2) Loop reale native Ollama tool calling quando supportato dal modello selezionato.
+        if native_tools_ok:
+            action_context_block, action_ctx, _ = await self._run_native_tool_agent_loop(
+                request=request,
+                conversation_id=conversation_id,
+                memory_context=memory_context,
+                selected_model=routed_model,
+                action_context_block=action_context_block,
+                action_ctx=action_ctx,
+            )
         routing_meta: RoutingMeta | None = None
 
         if decision is None or not candidates:
@@ -709,22 +1081,37 @@ class ChatService:
             )
         )
 
+        # 1) Model Router PRIMA della pianificazione e delle azioni (v0.6.0).
+        decision, candidates = await self._decide_routing(request, memory_context)
+        selected_model = decision.selected_model if decision is not None else default_model_label
+        fallback_used = decision.fallback_used if decision is not None else False
+        fallback_reason = decision.fallback_reason if decision is not None else None
+        native_tools_ok = await self._model_supports_native_tools(selected_model)
+
         learning_block = self._process_learning_context(request.message, history=request.history)
         action_context_block, action_ctx = await self._run_action_bridge_with_context(
             request.message,
             conversation_id,
             history=request.history,
             memory_context=memory_context,
+            selected_model=selected_model,
+            defer_complex_to_agent=native_tools_ok,
         )
         if learning_block:
             action_context_block = (
                 f"{action_context_block}\n\n{learning_block}" if action_context_block else learning_block
             )
-
-        decision, candidates = await self._decide_routing(request, memory_context)
-        selected_model = decision.selected_model if decision is not None else default_model_label
-        fallback_used = decision.fallback_used if decision is not None else False
-        fallback_reason = decision.fallback_reason if decision is not None else None
+        # 2) Loop reale native Ollama tool calling quando supportato dal modello selezionato.
+        if native_tools_ok:
+            action_context_block, action_ctx, _ = await self._run_native_tool_agent_loop(
+                request=request,
+                conversation_id=conversation_id,
+                memory_context=memory_context,
+                selected_model=selected_model,
+                action_context_block=action_context_block,
+                action_ctx=action_ctx,
+                cancel_event=cancel_event,
+            )
 
         started = time.perf_counter()
         first_chunk: str | None = None

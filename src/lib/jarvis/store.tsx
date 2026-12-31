@@ -93,6 +93,7 @@ function useJarvisState() {
   activeConversationRef.current = activeConversation;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const versionMismatchWarnedRef = useRef<string | null>(null);
 
   // Stato globale Activity Center (task persistenti, agenti, approvazioni HIGH, kill switch, notifiche)
   const [persistentTasks, setPersistentTasks] = useState<PersistentTaskDto[]>([]);
@@ -588,6 +589,27 @@ function useJarvisState() {
         const adapter = new HttpAdapter(creds.url);
         const [health] = await Promise.all([adapter.health(), loadSettingsFromBackend(creds.url)]);
         setBackendStatus(health);
+        if (
+          health.backendVersion &&
+          status.appVersion &&
+          health.backendVersion !== status.appVersion
+        ) {
+          const mismatchKey = `${health.backendVersion}:${status.appVersion}`;
+          if (versionMismatchWarnedRef.current !== mismatchKey) {
+            versionMismatchWarnedRef.current = mismatchKey;
+            const detail = `Backend attivo v${health.backendVersion} non allineato al frontend v${status.appVersion}. Riavvia l'applicazione o il backend locale.`;
+            toast.warning("Disallineamento versione frontend/backend", { description: detail });
+            pushActivityNote({
+              kind: "task",
+              status: "error",
+              title: "Versione backend non allineata",
+              detail,
+              route: "/sistema",
+            });
+          }
+        } else {
+          versionMismatchWarnedRef.current = null;
+        }
         if (health.model) {
           setSettings((prev) =>
             prev.model === "Non configurato"
@@ -603,7 +625,7 @@ function useJarvisState() {
         });
       }
     },
-    [loadSettingsFromBackend],
+    [loadSettingsFromBackend, pushActivityNote],
   );
 
   // Carica impostazioni dal backend anche in modalità web quando l'adapter HTTP è attivo.
@@ -800,7 +822,7 @@ function useJarvisState() {
   );
 
   const appUpdater = useAppUpdater(
-    desktopStatus?.appVersion ?? "0.5.2",
+    desktopStatus?.appVersion ?? "0.6.0",
     desktopStatus?.updaterReady ?? false,
     desktopStatus !== null,
   );

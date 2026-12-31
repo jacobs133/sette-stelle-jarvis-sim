@@ -124,6 +124,183 @@ class TaskOrchestrator:
         except Exception:
             pass
 
+    def get_experience_guidance(
+        self,
+        goal_text: str,
+        tool_names: list[str] | tuple[str, ...] | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Legge attivamente l'ExperienceStore durante la pianificazione e la scelta strategie."""
+        store = self._experiences
+        if store is None:
+            return "", []
+        hints = ""
+        avoided: list[dict[str, Any]] = []
+        try:
+            if hasattr(store, "retrieve_relevant") and hasattr(store, "format_for_prompt"):
+                items = store.retrieve_relevant(goal_text, limit=5)
+                hints = store.format_for_prompt(items, max_chars=900)
+        except Exception:
+            hints = ""
+        try:
+            if hasattr(store, "get_strategy_advice") and tool_names:
+                for raw_name in tool_names:
+                    tname = str(raw_name or "").strip().lower()
+                    if not tname:
+                        continue
+                    advice = store.get_strategy_advice(tname, context_text=goal_text)
+                    if advice.get("should_avoid"):
+                        avoided.append(advice)
+        except Exception:
+            avoided = []
+        return hints, avoided[:5]
+
+    def begin_live_task(
+        self,
+        *,
+        title: str,
+        goal: str,
+        origin: str = "chat",
+        conversation_id: str | None = None,
+        priority: str = "medium",
+    ) -> str | None:
+        """Crea e avvia subito un task tracciato nel TaskOrchestrator prima di eseguire i tool."""
+        if self._kill_switch.is_active:
+            return None
+        try:
+            task_id = str(uuid.uuid4())
+            clean_title = title.strip()[:180] or goal.strip()[:80]
+            self._ops.create_task(
+                {
+                    "id": task_id,
+                    "title": clean_title,
+                    "goal": goal.strip()[:4000],
+                    "status": "running",
+                    "priority": priority if priority in {"low", "medium", "high"} else "medium",
+                    "origin": origin,
+                    "conversation_id": conversation_id,
+                    "budget": {
+                        "max_steps": 24,
+                        "max_retries_per_step": 1,
+                        "max_concurrent_steps": self._max_concurrent,
+                        "max_correction_cycles": self._max_correction_cycles,
+                    },
+                }
+            )
+            self._audit.record(
+                event_type="agent.task_created",
+                outcome="running",
+                actor=origin,
+                task_id=task_id,
+                target_summary=clean_title,
+                metadata={"live": True, "conversation_id": conversation_id},
+            )
+            self._emit("agents.task_updated", {"task_id": task_id, "status": "running", "title": clean_title})
+            return task_id
+        except Exception:
+            return None
+
+    def record_live_step(
+        self,
+        task_id: str,
+        *,
+        seq: int,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        status: str = "completed",
+        stage: str = "result_observed",
+        evidence: str = "",
+        error: str = "",
+        agent_id: str = "system",
+        tainted: bool = False,
+    ) -> str | None:
+        """Registra in tempo reale uno step reale nel ciclo di vita del TaskOrchestrator."""
+        try:
+            step_status = {
+                "succeeded": "completed",
+                "completed": "completed",
+                "partially_completed": "partially_completed",
+                "awaiting_approval": "waiting_approval",
+                "waiting_approval": "waiting_approval",
+                "cancelled": "cancelled",
+                "kill_switch_active": "cancelled",
+                "unavailable": "needs_review",
+                "stale_context": "stale_context",
+                "needs_review": "needs_review",
+                "failed": "failed",
+            }.get(str(status).lower(), "needs_review")
+            step_id = str(uuid.uuid4())
+            now_iso = _utc_now_iso()
+            self._ops.insert_task_step(
+                {
+                    "id": step_id,
+                    "task_id": task_id,
+                    "seq": max(1, int(seq)),
+                    "agent_id": agent_id if agent_id in self._agents else "system",
+                    "description": f"{tool_name}: {step_status}",
+                    "status": step_status,
+                    "depends_on": [],
+                    "max_retries": 0,
+                    "idempotent": True,
+                    "tool_name": tool_name,
+                    "args": dict(args or {}),
+                    "reasoning_note": evidence[:300] or None,
+                }
+            )
+            self._ops.update_task_step(
+                step_id,
+                status=step_status,
+                stage=stage[:80] if stage else None,
+                error=error[:500] if error else None,
+                output_summary=evidence[:500] if evidence else None,
+                verification_status="verified" if step_status == "completed" else ("failed" if step_status == "failed" else "unverified"),
+                tainted=tainted,
+                finished_at=now_iso if step_status in {"completed", "failed", "cancelled", "partially_completed", "needs_review", "stale_context"} else None,
+            )
+            self._emit("agents.step_updated", {"task_id": task_id, "step_id": step_id, "status": step_status, "tool_name": tool_name})
+            return step_id
+        except Exception:
+            return None
+
+    def finalize_live_task(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        result_summary: str = "",
+        error: str = "",
+    ) -> dict[str, Any] | None:
+        """Chiude formalmente un task live, emette eventi e registra l'esperienza verificata."""
+        try:
+            ops_status = {
+                "succeeded": "completed",
+                "completed": "completed",
+                "awaiting_permission": "waiting_approval",
+                "awaiting_approval": "waiting_approval",
+                "waiting_approval": "waiting_approval",
+                "partially_completed": "partially_completed",
+                "partial": "partially_completed",
+                "needs_review": "needs_review",
+                "unavailable": "needs_review",
+                "failed": "failed",
+                "impossible": "failed",
+                "cancelled": "cancelled",
+            }.get(str(status).lower(), "needs_review")
+            terminal = ops_status in {"completed", "failed", "cancelled", "partially_completed", "needs_review"}
+            updated = self._ops.update_task(
+                task_id,
+                status=ops_status,
+                result_summary=result_summary[:600] if result_summary else None,
+                error=error[:500] if error else None,
+                finished_at=_utc_now_iso() if terminal else None,
+            )
+            steps = self._ops.list_task_steps(task_id)
+            if terminal:
+                self._record_task_experience(updated, steps)
+            self._emit("agents.task_updated", {"task_id": task_id, "status": ops_status, "summary": result_summary[:200]})
+            return updated
+        except Exception:
+            return None
+
     def _mark_active_steps_cancelled(self, task_id: str, reason: str) -> None:
         try:
             now_iso = _utc_now_iso()
@@ -922,17 +1099,20 @@ class TaskOrchestrator:
                 ]
                 if not ready:
                     if any(s["status"] == "failed" or s.get("verification_status") == "failed" for s in steps):
-                        self._ops.update_task(task_id, status="failed", finished_at=_utc_now_iso())
+                        updated = self._ops.update_task(task_id, status="failed", finished_at=_utc_now_iso())
+                        self._record_task_experience(updated, steps)
                         self._emit("tasks.failed", {"task_id": task_id, "title": task["title"]})
                     elif any(s["status"] == "waiting_approval" for s in steps):
                         self._ops.update_task(task_id, status="waiting_approval")
                     elif any(s["status"] in {"partially_completed", "stale_context", "needs_review"} for s in steps):
                         summary = "Completamento parziale: alcuni step richiedono verifica o non sono confermati."
-                        self._ops.update_task(task_id, status="partially_completed", result_summary=summary, finished_at=_utc_now_iso())
+                        updated = self._ops.update_task(task_id, status="partially_completed", result_summary=summary, finished_at=_utc_now_iso())
+                        self._record_task_experience(updated, steps)
                         self._emit("agents.task_updated", {"task_id": task_id, "status": "partially_completed", "summary": summary})
                     elif all(s["status"] in {"completed", "skipped"} for s in steps):
                         summary = f"Completati {len(steps)} step."
-                        self._ops.update_task(task_id, status="completed", result_summary=summary, finished_at=_utc_now_iso())
+                        updated = self._ops.update_task(task_id, status="completed", result_summary=summary, finished_at=_utc_now_iso())
+                        self._record_task_experience(updated, steps)
                         self._emit("tasks.completed", {"task_id": task_id, "title": task["title"], "summary": summary})
                     else:
                         self._ops.update_task(task_id, status="paused", error="Dipendenze bloccate o non completate.")

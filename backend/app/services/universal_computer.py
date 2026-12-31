@@ -636,6 +636,33 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tup
                     return "partially_completed", "action_executed", False, "Azione browser eseguita ma esito non confermato."
                 return "succeeded", "result_observed", True, summary[:180] or f"{tool_name} eseguito."
 
+    if tool_name == "os.screen_read":
+        if isinstance(data, dict):
+            ocr_ok = bool(data.get("ocr_available"))
+            vis_ok = bool(data.get("vision_available"))
+            req_ocr = bool(args.get("include_ocr"))
+            req_vis = bool(str(args.get("describe_query") or "").strip())
+            win_info = data.get("active_window") if isinstance(data.get("active_window"), dict) else {}
+            has_window = bool(str(win_info.get("title") or "").strip())
+            if (req_ocr or req_vis) and not ocr_ok and not vis_ok:
+                reason = str(data.get("vision_reason") or data.get("ocr_reason") or "OCR e Vision non disponibili.")
+                return "unavailable", "result_observed", False, reason[:180]
+            if req_ocr and req_vis and (ocr_ok ^ vis_ok):
+                ok_part = "OCR" if ocr_ok else "Vision"
+                miss_part = "Vision" if ocr_ok else "OCR"
+                return "partially_completed", "result_observed", False, f"Acquisito {ok_part}; {miss_part} non disponibile."
+            if ocr_ok or vis_ok:
+                parts = []
+                if ocr_ok:
+                    parts.append(f"OCR ({data.get('ocr_engine', 'locale')})")
+                if vis_ok:
+                    parts.append(f"Vision ({data.get('vision_model', 'locale')})")
+                return "succeeded", "task_verified", True, " · ".join(parts)
+            if has_window and not req_ocr and not req_vis:
+                return "succeeded", "result_observed", True, f"Finestra attiva rilevata: {win_info.get('title')}."
+            return "unavailable", "result_observed", False, "Nessun dato reale di finestra, OCR o Vision acquisito."
+        return "unavailable", "result_observed", False, "Output os.screen_read privo di dati verificabili."
+
     if tool_name == "os.media_control" and isinstance(data, dict):
         if args.get("action") == "set_volume" and data.get("ok"):
             return "succeeded", "result_observed", True, f"Volume impostato al {data.get('level')}% ({data.get('method', 'os')})."
@@ -925,16 +952,32 @@ def extract_json_array(raw_text: str) -> list[dict[str, Any]]:
     return [item for item in parsed if isinstance(item, dict)]
 
 
-def build_tool_catalog(registry: Any, *, max_tools: int = 32) -> list[dict[str, Any]]:
-    """Produce un catalogo compatto dei tool reali disponibili nel ToolRegistry."""
+def build_tool_catalog(
+    registry: Any,
+    *,
+    goal_text: str = "",
+    max_tools: int | None = None,
+    preferred_domains: list[str] | tuple[str, ...] | None = None,
+    extra_names: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Produce un catalogo compatto dei tool reali usando selezione per dominio (mai taglio alfabetico)."""
     if registry is None:
         return []
-    if hasattr(registry, "list_catalog"):
-        raw_items = registry.list_catalog()
+    if hasattr(registry, "select_tools_for_goal"):
+        raw_items = registry.select_tools_for_goal(
+            goal_text,
+            max_tools=max_tools,
+            include_unavailable=True,
+            preferred_domains=preferred_domains,
+            extra_names=extra_names,
+        )
+    elif hasattr(registry, "list_catalog"):
+        listed = registry.list_catalog()
+        raw_items = listed if max_tools is None else listed[:max_tools]
     else:
         return []
     compact: list[dict[str, Any]] = []
-    for item in raw_items[:max_tools]:
+    for item in raw_items:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip().lower()
@@ -943,16 +986,19 @@ def build_tool_catalog(registry: Any, *, max_tools: int = 32) -> list[dict[str, 
         avail = item.get("availability") if isinstance(item.get("availability"), dict) else {}
         schema = item.get("parameters_schema") if isinstance(item.get("parameters_schema"), dict) else {}
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-        compact.append(
-            {
-                "name": name,
-                "description": str(item.get("description") or "")[:140],
-                "available": bool(avail.get("available", True)),
-                "risk": str(item.get("risk_level") or ("high" if name in HIGH_RISK_HINT_TOOLS else "medium")),
-                "requires_gui_approval": name in HIGH_RISK_HINT_TOOLS or str(item.get("risk_level") or "") == "high",
-                "params": list(props.keys())[:10],
-            }
-        )
+        entry: dict[str, Any] = {
+            "name": name,
+            "domain": str(item.get("domain") or "general"),
+            "description": str(item.get("description") or "")[:160],
+            "available": bool(avail.get("available", True)),
+            "risk": str(item.get("risk_level") or ("high" if name in HIGH_RISK_HINT_TOOLS else "medium")),
+            "requires_gui_approval": name in HIGH_RISK_HINT_TOOLS or str(item.get("risk_level") or "") == "high",
+            "params": list(props.keys())[:12],
+        }
+        req = schema.get("required")
+        if isinstance(req, list) and req:
+            entry["required"] = [str(r) for r in req[:8]]
+        compact.append(entry)
     return compact
 
 
@@ -1012,6 +1058,7 @@ class UniversalComputerPlanner:
         context: ReasoningContext | None = None,
         max_actions: int | None = None,
         force: bool = False,
+        model_name: str | None = None,
     ) -> list[PlannedAction]:
         """Interpreta semanticamente l'obiettivo considerando contesto, memoria e stato reale."""
         if registry is None or provider is None or not hasattr(provider, "generate"):
@@ -1020,7 +1067,8 @@ class UniversalComputerPlanner:
         if not force and not should_consult_planner(text, history):
             return []
 
-        catalog = build_tool_catalog(registry)
+        # Catalogo completo (o ordinato per rilevanza semantica): nessun tool viene tagliato alfabeticamente.
+        catalog = build_tool_catalog(registry, goal_text=text, max_tools=None)
         if not catalog:
             return []
 
@@ -1054,9 +1102,9 @@ class UniversalComputerPlanner:
                 prompt_parts.append(
                     "Contesto di sistema attuale:\n" + json.dumps(context.system_hints, ensure_ascii=False)[:600]
                 )
-        prompt_parts.append(f"Catalogo tool reali:\n{json.dumps(catalog, ensure_ascii=False)}")
+        prompt_parts.append(f"Catalogo tool reali ({len(catalog)} disponibili per dominio):\n{json.dumps(catalog, ensure_ascii=False)}")
 
-        req = _build_generation_request(_DISCOVERY_SYSTEM_PROMPT, "\n\n".join(prompt_parts))
+        req = _build_generation_request(_DISCOVERY_SYSTEM_PROMPT, "\n\n".join(prompt_parts), model=model_name)
         try:
             gen_result = await provider.generate(req)
         except Exception:
@@ -1099,11 +1147,12 @@ class UniversalComputerPlanner:
         provider: Any | None,
         tried_keys: set[tuple[str, str]] | None = None,
         experience_hints: str = "",
+        model_name: str | None = None,
     ) -> list[PlannedAction]:
         """Ragionamento adattivo: analizza un fallimento reale e propone al massimo 1 strategia alternativa."""
         if registry is None or provider is None or not hasattr(provider, "generate"):
             return []
-        catalog = build_tool_catalog(registry)
+        catalog = build_tool_catalog(registry, goal_text=f"{goal_text} {failed_action.tool}", max_tools=None)
         if not catalog:
             return []
         valid_names = {entry["name"] for entry in catalog}
@@ -1124,9 +1173,9 @@ class UniversalComputerPlanner:
             f"Obiettivo utente:\n{goal_text.strip()[:500]}\n\n"
             f"Tentativo fallito:\n{json.dumps({'tool': failed_action.tool, 'args': failed_action.args, 'error': error_summary[:300]}, ensure_ascii=False)}"
             f"{payload_hint}{exp_block}\n\n"
-            f"Catalogo tool reali:\n{json.dumps(catalog, ensure_ascii=False)}"
+            f"Catalogo tool reali ({len(catalog)} disponibili per dominio):\n{json.dumps(catalog, ensure_ascii=False)}"
         )
-        req = _build_generation_request(_RECOVERY_SYSTEM_PROMPT, user_prompt)
+        req = _build_generation_request(_RECOVERY_SYSTEM_PROMPT, user_prompt, model=model_name)
         try:
             gen_result = await provider.generate(req)
         except Exception:
@@ -1142,15 +1191,54 @@ class UniversalComputerPlanner:
         )
 
 
-def build_ollama_tool_schemas(registry: Any | None, *, max_tools: int = 24) -> list[dict[str, Any]]:
-    """Converte i tool registrati e disponibili in schemi nativi Ollama `tools`."""
-    if registry is None or not hasattr(registry, "list_catalog"):
+DISCOVER_TOOLS_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "tools.discover",
+        "description": (
+            "Scopre ulteriori strumenti reali registrati in JARVIS quando lo strumento necessario "
+            "non compare ancora nello schema corrente. Sola lettura, non concede permessi."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Cosa cerchi (es. 'powershell', 'clipboard', 'duplicati', 'finestre')."},
+                "domain": {"type": "string", "description": "Dominio opzionale (es. computer_perception, ui_automation, file_system, browser, memory)."},
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+def build_ollama_tool_schemas(
+    registry: Any | None,
+    *,
+    goal_text: str = "",
+    max_tools: int | None = 36,
+    preferred_domains: list[str] | tuple[str, ...] | None = None,
+    extra_names: list[str] | tuple[str, ...] | set[str] | None = None,
+    include_discover_tool: bool = False,
+) -> list[dict[str, Any]]:
+    """Converte i tool reali selezionati per dominio in schemi nativi Ollama ``tools``."""
+    if registry is None:
         return []
-    raw_items = registry.list_catalog()
+    if hasattr(registry, "select_tools_for_goal"):
+        raw_items = registry.select_tools_for_goal(
+            goal_text,
+            max_tools=max_tools,
+            include_unavailable=False,
+            preferred_domains=preferred_domains,
+            extra_names=extra_names,
+        )
+    elif hasattr(registry, "list_catalog"):
+        listed = registry.list_catalog()
+        raw_items = listed if max_tools is None else listed[:max_tools]
+    else:
+        return []
+
     schemas: list[dict[str, Any]] = []
     for item in raw_items:
-        if len(schemas) >= max_tools:
-            break
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()
@@ -1162,16 +1250,30 @@ def build_ollama_tool_schemas(registry: Any | None, *, max_tools: int = 24) -> l
         params = item.get("parameters_schema")
         if not isinstance(params, dict) or params.get("type") != "object":
             params = {"type": "object", "properties": {}}
+        else:
+            props = params.get("properties")
+            clean_params: dict[str, Any] = {
+                "type": "object",
+                "properties": dict(props) if isinstance(props, dict) else {},
+            }
+            req = params.get("required")
+            if isinstance(req, list):
+                valid_req = [r for r in req if isinstance(r, str) and r in clean_params["properties"]]
+                if valid_req:
+                    clean_params["required"] = valid_req
+            params = clean_params
         schemas.append(
             {
                 "type": "function",
                 "function": {
                     "name": name,
-                    "description": str(item.get("description") or item.get("title") or name)[:300],
+                    "description": str(item.get("description") or item.get("title") or name)[:320],
                     "parameters": params,
                 },
             }
         )
+    if include_discover_tool:
+        schemas.append(DISCOVER_TOOLS_SCHEMA)
     return schemas
 
 
@@ -1183,6 +1285,7 @@ async def run_native_or_json_tool_step(
     tool_results_history: list[dict[str, Any]] | None = None,
     model_name: str | None = None,
     max_actions: int = 4,
+    context: ReasoningContext | None = None,
 ) -> tuple[list[PlannedAction], str]:
     """Propone le prossime azioni usando tool calling nativo Ollama con fallback JSON validato.
 
@@ -1192,7 +1295,7 @@ async def run_native_or_json_tool_step(
     if registry is None or provider is None or not hasattr(provider, "generate"):
         return [], "unavailable"
 
-    schemas = build_ollama_tool_schemas(registry)
+    schemas = build_ollama_tool_schemas(registry, goal_text=goal_text, max_tools=36)
     if not schemas:
         return [], "empty_registry"
     valid_names = {s["function"]["name"] for s in schemas}
@@ -1261,18 +1364,26 @@ async def run_native_or_json_tool_step(
             pass
 
     # 2) Fallback controllato e validato: JSON strutturato (format="json").
-    reasoner = UniversalComputerReasoner(max_actions=max_actions)
-    fallback_actions = await reasoner.plan_goal(
+    planner = UniversalComputerPlanner(max_actions=max_actions)
+    fallback_actions = await planner.plan_goal(
         goal_text + history_block,
         registry=registry,
         provider=provider,
+        context=context,
         max_actions=max_actions,
         force=True,
+        model_name=model_name,
     )
     return fallback_actions, "json_fallback" if fallback_actions else "no_action"
 
 
-def _build_generation_request(system_prompt: str, user_prompt: str, *, response_format: str | None = "json") -> Any:
+def _build_generation_request(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    response_format: str | None = "json",
+    model: str | None = None,
+) -> Any:
     """Costruisce una GenerationRequest compatibile con ModelProvider senza hard-fail nei test isolati."""
     try:
         from app.providers.base import GenerationRequest, ProviderMessage
@@ -1282,6 +1393,7 @@ def _build_generation_request(system_prompt: str, user_prompt: str, *, response_
                 ProviderMessage(role="system", content=system_prompt),
                 ProviderMessage(role="user", content=user_prompt),
             ],
+            model=model,
             temperature=0.0,
             response_format=response_format,
         )
@@ -1293,7 +1405,7 @@ def _build_generation_request(system_prompt: str, user_prompt: str, *, response_
                 SimpleNamespace(role="system", content=system_prompt),
                 SimpleNamespace(role="user", content=user_prompt),
             ],
-            model=None,
+            model=model,
             conversation_id=None,
             temperature=0.0,
             num_ctx=None,

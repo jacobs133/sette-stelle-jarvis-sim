@@ -43,6 +43,26 @@ class ChatRequest(BaseModel):
     input_mode: Literal["text", "voice"] = "text"
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     num_ctx: int | None = Field(default=None, ge=256, le=262_144)
+    images: list[str] = Field(default_factory=list, max_length=4)
+
+    @field_validator("images")
+    @classmethod
+    def validate_images(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for raw in value[:4]:
+            item = (raw or "").strip()
+            if not item:
+                continue
+            # Rimuove eventuale prefisso data URI PNG/JPEG/WEBP consentito.
+            if item.startswith("data:"):
+                low = item[:32].lower()
+                if not any(low.startswith(p) for p in ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,")):
+                    raise ValueError("Formato immagine data URI non supportato (usa PNG, JPEG o WEBP base64).")
+                item = item.split(",", 1)[1].strip()
+            if len(item) > 8_000_000:
+                raise ValueError("Immagine allegata troppo grande (limite ~6 MB).")
+            cleaned.append(item)
+        return cleaned
 
     @field_validator("conversation_id", "project_id")
     @classmethod

@@ -215,7 +215,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "./backend[desktop,voice]"
+          python -m pip install "./backend[desktop,voice,vision,browser]"
           python -m PyInstaller --noconfirm --clean --distpath backend/dist --workpath backend/build backend/packaging/jarvis_backend.spec
 
       - name: Smoke test packaged backend executable
@@ -261,11 +261,12 @@ jobs:
                 $httpResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/api/v1/health" -Headers $authHeaders -TimeoutSec 6
                 $resp = $httpResp.Content | ConvertFrom-Json
                 $headerInstanceId = [string]($httpResp.Headers["X-Jarvis-Instance-Id"] | Select-Object -First 1)
-                if ($resp.connected -eq $true -and $null -ne $resp.message -and $resp.instance_id -eq $instanceId -and $headerInstanceId -eq $instanceId) {
+                $expectedVersion = [string](Get-Content (Join-Path $PWD "package.json") -Raw | ConvertFrom-Json).version
+                if ($resp.connected -eq $true -and $null -ne $resp.message -and $resp.instance_id -eq $instanceId -and $headerInstanceId -eq $instanceId -and $resp.backend_version -eq $expectedVersion) {
                   $ok = $true
                   break
                 }
-                $lastErr = "Risposta health non valida: $($resp | ConvertTo-Json -Compress) | header=$headerInstanceId"
+                $lastErr = "Risposta health non valida (attesa versione $expectedVersion): $($resp | ConvertTo-Json -Compress) | header=$headerInstanceId"
               } catch {
                 $lastErr = $_.Exception.Message
               }

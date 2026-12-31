@@ -25,6 +25,7 @@ from app.providers.base import (
     ModelCapabilities,
     ModelProvider,
     ProviderHealth,
+    ProviderStreamEvent,
     ProviderToolCall,
 )
 
@@ -462,13 +463,85 @@ class OllamaProvider(ModelProvider):
             tool_calls=tool_calls,
         )
 
-    def stream(self, request: GenerationRequest) -> AsyncIterator[str]:
+    @staticmethod
+    def _accumulate_stream_tool_calls(
+        acc: list[dict[str, object]],
+        raw_calls: object,
+    ) -> None:
+        """Accumula frammenti incrementali di ``message.tool_calls`` ricevuti in streaming NDJSON."""
+        if not isinstance(raw_calls, list):
+            return
+        for pos, entry in enumerate(raw_calls):
+            if not isinstance(entry, dict):
+                continue
+            raw_idx = entry.get("index")
+            idx = int(raw_idx) if isinstance(raw_idx, int) and raw_idx >= 0 else pos
+            while len(acc) <= idx:
+                acc.append({"name": "", "args_str": "", "args_dict": {}, "has_dict": False, "call_id": None})
+            slot = acc[idx]
+            if entry.get("id") is not None:
+                slot["call_id"] = str(entry["id"])
+            fn = entry.get("function")
+            if not isinstance(fn, dict):
+                continue
+            fn_name = fn.get("name")
+            if isinstance(fn_name, str) and fn_name.strip():
+                existing = str(slot.get("name") or "")
+                # Se il modello invia il nome completo ripetuto non concatenare due volte.
+                if not existing or existing == fn_name.strip():
+                    slot["name"] = fn_name.strip()
+                elif fn_name.startswith(existing):
+                    slot["name"] = fn_name.strip()
+                else:
+                    slot["name"] = (existing + fn_name).strip()
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                merged = dict(slot.get("args_dict") or {})  # type: ignore[arg-type]
+                merged.update(raw_args)
+                slot["args_dict"] = merged
+                slot["has_dict"] = True
+            elif isinstance(raw_args, str):
+                slot["args_str"] = str(slot.get("args_str") or "") + raw_args
+
+    @staticmethod
+    def _finalize_stream_tool_calls(acc: list[dict[str, object]]) -> tuple[ProviderToolCall, ...]:
+        parsed: list[ProviderToolCall] = []
+        for idx, slot in enumerate(acc):
+            name = str(slot.get("name") or "").strip()
+            if not name:
+                continue
+            if slot.get("has_dict"):
+                args = dict(slot.get("args_dict") or {})  # type: ignore[arg-type]
+            else:
+                raw_str = str(slot.get("args_str") or "").strip()
+                if raw_str:
+                    try:
+                        loaded = json.loads(raw_str)
+                        args = loaded if isinstance(loaded, dict) else {}
+                    except ValueError:
+                        args = {}
+                else:
+                    args = {}
+            call_id = slot.get("call_id")
+            parsed.append(
+                ProviderToolCall(
+                    name=name,
+                    arguments=args,
+                    call_id=str(call_id) if call_id is not None else f"call_{idx}",
+                )
+            )
+        return tuple(parsed)
+
+    def stream_events(self, request: GenerationRequest) -> AsyncIterator[ProviderStreamEvent]:
+        """Streaming NDJSON reale che emette testo visibile e ``tool_calls`` accumulati."""
         model_name, payload = self._chat_payload(request, stream=True)
 
-        async def _ndjson_stream() -> AsyncIterator[str]:
+        async def _event_stream() -> AsyncIterator[ProviderStreamEvent]:
             thinking_filter = _ThinkingTagFilter()
             emitted_visible = False
             saw_done = False
+            resolved_model = model_name
+            tool_acc: list[dict[str, object]] = []
 
             try:
                 async with (
@@ -516,19 +589,22 @@ class OllamaProvider(ModelProvider):
                                 code="provider_stream_error",
                             )
 
-                        # Il campo message.thinking viene intenzionalmente ignorato:
-                        # non deve essere esposto all'utente né al futuro TTS.
+                        chunk_model = data.get("model")
+                        if isinstance(chunk_model, str) and chunk_model.strip():
+                            resolved_model = chunk_model.strip()
+
                         message_obj = data.get("message")
                         if isinstance(message_obj, dict):
+                            if "tool_calls" in message_obj and message_obj.get("tool_calls"):
+                                self._accumulate_stream_tool_calls(tool_acc, message_obj.get("tool_calls"))
                             raw_delta = message_obj.get("content")
                             if isinstance(raw_delta, str) and raw_delta:
                                 visible = thinking_filter.feed(raw_delta)
                                 if visible:
                                     if not emitted_visible and not visible.strip():
-                                        # Evita spazi/a capo iniziali subito dopo thinking.
                                         continue
                                     emitted_visible = True
-                                    yield visible
+                                    yield ProviderStreamEvent(kind="text", text=visible, model=resolved_model)
 
                         if data.get("done") is True:
                             saw_done = True
@@ -551,12 +627,31 @@ class OllamaProvider(ModelProvider):
             tail = thinking_filter.flush()
             if tail and (emitted_visible or tail.strip()):
                 emitted_visible = True
-                yield tail
+                yield ProviderStreamEvent(kind="text", text=tail, model=resolved_model)
 
-            if not emitted_visible:
+            final_calls = self._finalize_stream_tool_calls(tool_acc)
+            if final_calls:
+                yield ProviderStreamEvent(kind="tool_calls", tool_calls=final_calls, model=resolved_model)
+            elif not emitted_visible:
                 raise ProviderResponseError(
                     "Ollama ha restituito una risposta vuota.",
                     code="empty_stream_response",
                 )
+            yield ProviderStreamEvent(kind="done", model=resolved_model)
 
-        return _ndjson_stream()
+        return _event_stream()
+
+    def stream(self, request: GenerationRequest) -> AsyncIterator[str]:
+        async def _text_only() -> AsyncIterator[str]:
+            emitted = False
+            saw_tool_calls = False
+            async for ev in self.stream_events(request):
+                if ev.kind == "text" and ev.text:
+                    emitted = True
+                    yield ev.text
+                elif ev.kind == "tool_calls" and ev.tool_calls:
+                    saw_tool_calls = True
+            if not emitted and saw_tool_calls:
+                return
+
+        return _text_only()

@@ -365,48 +365,50 @@ class ChatActionBridge:
         }
         return mapping.get(ov, "needs_review")
 
-    def _sync_orchestrator_task(self, *, goal_text: str, conversation_id: str, ctx: ChatActionContext) -> str | None:
-        """Persiste nel TaskOrchestrator l'esecuzione reale multi-tool avviata dalla chat/voce."""
+    def _sync_orchestrator_task(
+        self,
+        *,
+        goal_text: str,
+        conversation_id: str,
+        ctx: ChatActionContext,
+        existing_task_id: str | None = None,
+    ) -> str | None:
+        """Registra nel TaskOrchestrator l'esecuzione reale usando SOLO le API pubbliche del ciclo di vita."""
         orch = self._orchestrator
         if orch is None or not ctx.outcomes:
             return None
         try:
             canonical_status = self._map_canonical_task_status(ctx)
-            # Mappa verso gli stati supportati dallo schema SQLite persistente di TaskOrchestrator.
-            ops_status = {
-                "succeeded": "completed",
-                "awaiting_permission": "waiting_approval",
-                "partially_completed": "partially_completed",
-                "needs_review": "needs_review",
-                "failed": "failed",
-                "cancelled": "cancelled",
-            }.get(canonical_status, "needs_review")
-            steps = [
-                {
-                    "seq": idx,
-                    "agent_id": "system",
-                    "description": f"{o.tool}: {o.status}",
-                    "tool_name": o.tool,
-                    "args": o.args,
-                    "idempotent": True,
-                }
-                for idx, o in enumerate(ctx.outcomes[:12], start=1)
-            ]
-            created = orch.create_task(
-                title=goal_text.strip()[:120],
-                goal=goal_text.strip()[:2000],
-                origin="chat",
-                conversation_id=conversation_id,
-                steps=steps,
-            )
-            task_id = str(created["task"]["id"])
             summary = "; ".join(f"{o.tool}={o.status}" for o in ctx.outcomes[:6])
-            orch._ops.update_task(
-                task_id,
-                status=ops_status,
-                result_summary=f"[{canonical_status}] {summary}"[:600],
-            )
-            return task_id
+            if hasattr(orch, "begin_live_task") and hasattr(orch, "record_live_step") and hasattr(orch, "finalize_live_task"):
+                task_id = existing_task_id or orch.begin_live_task(
+                    title=goal_text.strip()[:120],
+                    goal=goal_text.strip()[:2000],
+                    origin="chat",
+                    conversation_id=conversation_id,
+                )
+                if not task_id:
+                    return None
+                for idx, o in enumerate(ctx.outcomes[:16], start=1):
+                    orch.record_live_step(
+                        task_id,
+                        seq=idx,
+                        tool_name=o.tool,
+                        args=o.args,
+                        status=o.status,
+                        stage=o.stage,
+                        evidence=o.evidence or o.summary,
+                        error=o.error,
+                        agent_id="system",
+                        tainted=ctx.tainted,
+                    )
+                orch.finalize_live_task(
+                    task_id,
+                    status=canonical_status,
+                    result_summary=f"[{canonical_status}] {summary}"[:600],
+                )
+                return str(task_id)
+            return None
         except Exception:
             return None
 
@@ -472,6 +474,27 @@ class ChatActionBridge:
             pass
 
     def _collect_experience_context(self, goal_text: str) -> tuple[str, list[dict[str, Any]]]:
+        registry = self._resolve_registry()
+        all_names: list[str] = []
+        if registry is not None:
+            if hasattr(registry, "select_tools_for_goal"):
+                all_names = [
+                    str(e.get("name") or "").strip().lower()
+                    for e in registry.select_tools_for_goal(goal_text, max_tools=None)
+                    if str(e.get("name") or "").strip()
+                ]
+            elif hasattr(registry, "list_catalog"):
+                all_names = [
+                    str(e.get("name") or "").strip().lower()
+                    for e in registry.list_catalog()
+                    if str(e.get("name") or "").strip()
+                ]
+        orch = self._orchestrator
+        if orch is not None and hasattr(orch, "get_experience_guidance"):
+            try:
+                return orch.get_experience_guidance(goal_text, all_names)
+            except Exception:
+                pass
         store = self._experiences
         if store is None:
             return "", []
@@ -484,12 +507,8 @@ class ChatActionBridge:
         except Exception:
             hints = ""
         try:
-            registry = self._resolve_registry()
-            if hasattr(store, "get_strategy_advice") and registry is not None and hasattr(registry, "list_catalog"):
-                for entry in registry.list_catalog()[:24]:
-                    name = str(entry.get("name") or "").strip().lower()
-                    if not name:
-                        continue
+            if hasattr(store, "get_strategy_advice"):
+                for name in all_names:
                     advice = store.get_strategy_advice(name, context_text=goal_text)
                     if advice.get("should_avoid"):
                         avoided.append(advice)
@@ -584,6 +603,7 @@ class ChatActionBridge:
         ctx: ChatActionContext,
         task_tag: str,
         tried_keys: set[tuple[str, str]],
+        selected_model: str | None = None,
     ) -> ExecutionOutcome | None:
         registry = self._resolve_registry()
         if (
@@ -604,6 +624,7 @@ class ChatActionBridge:
             provider=self._provider,
             tried_keys=tried_keys,
             experience_hints=exp_hints,
+            model_name=selected_model,
         )
         if not alternatives:
             return None
@@ -651,6 +672,33 @@ class ChatActionBridge:
         )
         return outcome
 
+    @staticmethod
+    def _is_complex_natural_request(text: str) -> bool:
+        """Identifica richieste articolate/multi-step che devono passare prima dall'intelligenza AI."""
+        low = (text or "").lower()
+        return any(
+            cue in low
+            for cue in (
+                " poi ",
+                " e poi ",
+                " dopo ",
+                " infine ",
+                " confronta",
+                " compar",
+                " riepilogo",
+                " riassumi",
+                " prepara un ",
+                " schermo intero",
+                " youtube",
+                " controlla se ",
+                " continua il lavoro",
+                " stavamo facendo",
+                " abbiamo creato ieri",
+                " altri tre",
+                " altre tre",
+            )
+        )
+
     async def run_for_message(
         self,
         message: str,
@@ -658,6 +706,8 @@ class ChatActionBridge:
         conversation_id: str,
         history: Sequence[Any] | None = None,
         memory_summary: str = "",
+        selected_model: str | None = None,
+        defer_complex_to_agent: bool = False,
     ) -> ChatActionContext:
         ctx = ChatActionContext()
         text = message.strip()
@@ -667,6 +717,10 @@ class ChatActionBridge:
         direct_actor = "user_chat_direct"
         normalized_history = self._normalize_history(history)
         tried_keys: set[tuple[str, str]] = set()
+        # Se il modello supporta native tool calling e la richiesta è complessa/multi-step,
+        # lasciamo che sia l'agente nativo a comprenderla e pianificarla invece delle regex.
+        if defer_complex_to_agent and self._is_complex_natural_request(text):
+            return ctx
 
         browser_search = parse_browser_search(text)
         explorer_folder = parse_explorer_folder(text)
@@ -1454,6 +1508,7 @@ class ChatActionBridge:
             (not ctx.executed_tools and not ctx.blocks)
             or (has_multi_step_cue and not has_blocking_state)
         )
+        live_task_id: str | None = None
         if (
             should_chain_planner
             and self._tool_engine is not None
@@ -1488,7 +1543,15 @@ class ChatActionBridge:
                 registry=registry,
                 provider=self._provider,
                 context=reasoning_ctx,
+                model_name=selected_model,
             )
+            if discovered and self._orchestrator is not None and hasattr(self._orchestrator, "begin_live_task"):
+                live_task_id = self._orchestrator.begin_live_task(
+                    title=text[:120],
+                    goal=text[:2000],
+                    origin="chat",
+                    conversation_id=conversation_id,
+                )
             for action in discovered:
                 action_key = (action.tool, json.dumps(action.args, sort_keys=True, ensure_ascii=False))
                 if action_key in tried_keys:
@@ -1499,7 +1562,7 @@ class ChatActionBridge:
                     action.args,
                     actor=direct_actor,
                     agent_id="system",
-                    task_id=task_tag,
+                    task_id=live_task_id or task_tag,
                     reason=action.reason or f"Azione ragionata dinamicamente: {action.tool}",
                 )
                 outcome = self._record_outcome(ctx, action.tool, action.args, res)
@@ -1530,8 +1593,9 @@ class ChatActionBridge:
                             failed_action=action,
                             failed_result=res,
                             ctx=ctx,
-                            task_tag=task_tag,
+                            task_tag=live_task_id or task_tag,
                             tried_keys=tried_keys,
+                            selected_model=selected_model,
                         )
 
         for recorded in ctx.outcomes:
@@ -1542,6 +1606,7 @@ class ChatActionBridge:
                 goal_text=text,
                 conversation_id=conversation_id,
                 ctx=ctx,
+                existing_task_id=locals().get("live_task_id"),
             )
             try:
                 from app.observability.tracing import record_trace_event

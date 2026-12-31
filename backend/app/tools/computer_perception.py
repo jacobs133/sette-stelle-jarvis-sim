@@ -97,6 +97,55 @@ def _parse_ordinal_and_position(query: str) -> tuple[str, int | None, str | None
     return cleaned or (query or "").strip(), ordinal, position
 
 
+def normalize_bounds_payload(payload: dict[str, Any] | None, *, default_w: int = 48, default_h: int = 32) -> dict[str, int] | None:
+    """Converte in modo coerente sia ``bounds`` sia coordinate ``{x, y}`` in un bounding box canonico."""
+    if not isinstance(payload, dict):
+        return None
+    raw_bounds = payload.get("bounds")
+    if isinstance(raw_bounds, dict):
+        try:
+            left = int(raw_bounds.get("left", 0))
+            top = int(raw_bounds.get("top", 0))
+            if "right" in raw_bounds and "bottom" in raw_bounds:
+                right = int(raw_bounds["right"])
+                bottom = int(raw_bounds["bottom"])
+            else:
+                right = left + max(1, int(raw_bounds.get("width", default_w)))
+                bottom = top + max(1, int(raw_bounds.get("height", default_h)))
+            if right > left and bottom > top:
+                return {
+                    "left": left,
+                    "top": top,
+                    "right": right,
+                    "bottom": bottom,
+                    "width": right - left,
+                    "height": bottom - top,
+                }
+        except (TypeError, ValueError):
+            pass
+    if "x" in payload and "y" in payload:
+        try:
+            cx = int(round(float(payload["x"])))
+            cy = int(round(float(payload["y"])))
+            half_w = max(8, default_w // 2)
+            half_h = max(8, default_h // 2)
+            left = cx - half_w
+            top = cy - half_h
+            right = left + half_w * 2
+            bottom = top + half_h * 2
+            return {
+                "left": left,
+                "top": top,
+                "right": right,
+                "bottom": bottom,
+                "width": right - left,
+                "height": bottom - top,
+            }
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 @dataclass(slots=True)
 class UIElement:
     """Elemento semantico UI normalizzato proveniente da UI Automation, OCR o vision locale."""
@@ -624,16 +673,17 @@ def resolve_target(
         score, strategy, el = scored[0]
         return _format_resolution(snapshot, q_clean, score, strategy, el)
 
-    # 5. Fallback locale con modello Vision (solo se configurato)
+    # 5. Fallback locale con modello Vision (accetta sia bounds sia x/y tramite schema unificato)
     if vision_localizer is not None:
         try:
             vis = vision_localizer(snapshot, q_clean)
-            if isinstance(vis, dict) and vis.get("found") and isinstance(vis.get("bounds"), dict):
+            v_bounds = normalize_bounds_payload(vis) if isinstance(vis, dict) and vis.get("found") else None
+            if isinstance(vis, dict) and vis.get("found") and v_bounds is not None:
                 v_el = UIElement(
                     element_id=f"vision:{uuid.uuid4().hex[:8]}",
                     name=str(vis.get("label") or q_clean),
                     control_type=str(vis.get("control_type") or "visual_region"),
-                    bounds=vis["bounds"],
+                    bounds=v_bounds,
                     source="vision",
                     confidence=float(vis.get("confidence") or 0.65),
                 )
@@ -1058,15 +1108,21 @@ class ComputerPerceptionEngine:
         self.memory = ScreenMemory(max_entries=memory_size)
         self.scheduler = PerceptionScheduler()
         self._vision_localizer: Callable[[PerceptionSnapshot, str], dict[str, Any] | None] | None = None
+        self._async_vision_localizer: Callable[[PerceptionSnapshot, str], Any] | None = None
         from app.tools.screen_capture import FrameLifecycleManager
 
         self.frames = FrameLifecycleManager()
         self._last_frame_id: str | None = None
 
     def set_vision_localizer(self, fn: Callable[[PerceptionSnapshot, str], dict[str, Any] | None] | None) -> None:
-        """Registra opzionalmente un localizzatore vision locale come fallback dopo UIA/OCR."""
+        """Registra opzionalmente un localizzatore vision locale sincrono come fallback dopo UIA/OCR."""
         with self._lock:
             self._vision_localizer = fn
+
+    def set_async_vision_localizer(self, fn: Callable[[PerceptionSnapshot, str], Any] | None) -> None:
+        """Registra un localizzatore vision asincrono sicuro anche dentro un event loop FastAPI attivo."""
+        with self._lock:
+            self._async_vision_localizer = fn
 
     def capture_frame_sync(
         self,
@@ -1181,6 +1237,69 @@ class ComputerPerceptionEngine:
             vision_localizer=self._vision_localizer,
         )
 
+    async def resolve_async(
+        self,
+        query: str,
+        *,
+        control_type: str | None = None,
+        element_ref: str | None = None,
+        automation_id: str | None = None,
+        fallback_coords: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        """Risolve un elemento UI usando anche il localizzatore Vision asincrono senza bloccare l'event loop."""
+        snap = self.latest
+        if snap is None:
+            return {
+                "found": False,
+                "ambiguous": False,
+                "reason": "Nessuno snapshot di percezione disponibile. Acquisisci prima uno snapshot.",
+            }
+        # Prima prova UIA/OCR/ref/automation_id senza chiamare vision sincrona sul loop.
+        base = resolve_target(
+            snap,
+            query,
+            control_type=control_type,
+            element_ref=element_ref,
+            automation_id=automation_id,
+            fallback_coords=None,
+            vision_localizer=None,
+        )
+        if base.get("found") or base.get("ambiguous"):
+            return base
+        # Fallback asincrono reale con modello multimodale locale.
+        async_loc = self._async_vision_localizer
+        if async_loc is not None:
+            try:
+                vis = await async_loc(snap, query)
+                v_bounds = normalize_bounds_payload(vis) if isinstance(vis, dict) and vis.get("found") else None
+                if isinstance(vis, dict) and vis.get("found") and v_bounds is not None:
+                    v_el = UIElement(
+                        element_id=f"vision:{uuid.uuid4().hex[:8]}",
+                        name=str(vis.get("label") or query),
+                        control_type=str(vis.get("control_type") or "visual_region"),
+                        bounds=v_bounds,
+                        source="vision",
+                        confidence=float(vis.get("confidence") or 0.65),
+                    )
+                    return _format_resolution(snap, query, v_el.confidence, "vision_localization", v_el)
+            except Exception:
+                pass
+        if fallback_coords is not None:
+            sx, sy = int(fallback_coords[0]), int(fallback_coords[1])
+            return {
+                "found": True,
+                "ambiguous": False,
+                "query": query,
+                "strategy": "screenshot_coords",
+                "confidence": 0.4,
+                "preferred_method": "screenshot_coords",
+                "element": None,
+                "click_coords": [sx, sy],
+                "snapshot_hash": snap.content_hash,
+                "snapshot_id": snap.snapshot_id,
+            }
+        return base
+
     def status(self) -> dict[str, Any]:
         snap = self.latest
         return {
@@ -1195,7 +1314,8 @@ class ComputerPerceptionEngine:
             "element_count": len(snap.elements) if snap else 0,
             "screen_memory_count": len(self.memory),
             "live_frames_count": self.frames.live_count(),
-            "vision_localizer_configured": self._vision_localizer is not None,
+            "vision_localizer_configured": self._vision_localizer is not None or self._async_vision_localizer is not None,
+            "async_vision_localizer_configured": self._async_vision_localizer is not None,
             "scheduler": self.scheduler.status(),
             "local_only": True,
         }

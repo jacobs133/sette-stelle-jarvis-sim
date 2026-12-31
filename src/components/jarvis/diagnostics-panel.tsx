@@ -156,7 +156,7 @@ export function DiagnosticsPanel() {
   const browserMode = String(cdp?.browser_mode ?? health?.browser?.browser_mode ?? "none");
 
   return (
-    <Panel title="Diagnostica & Tracing Esecutivo (v0.5.3)">
+    <Panel title="Diagnostica & Tracing Esecutivo (v0.6.0)">
       {!canQuery ? (
         <div className="empty-state">
           Collega il backend locale per ispezionare tracce strutturate, stato vision e collegamento
