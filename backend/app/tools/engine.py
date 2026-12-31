@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.events.bus import EventBus
+from app.observability.tracing import record_trace_event
 from app.ops_store.repository import NoOpOperationsStore, OperationsStore
 from app.security.audit import AuditService
 from app.security.auth import redact_secrets
@@ -139,6 +140,20 @@ class ToolExecutionEngine:
         safe_args = dict(args or {})
         args_redacted = _redact_args(safe_args)
         spec_risk = resolve_operation_spec(clean_name).risk_level
+        record_trace_event(
+            event_type="tool_selected",
+            component="tool_engine",
+            task_id=task_id,
+            summary=f"Tool selezionato: {clean_name} (rischio {spec_risk})",
+            data={"tool_name": clean_name, "risk_level": spec_risk, "actor": actor, "agent_id": agent_id},
+        )
+        record_trace_event(
+            event_type="tool_args",
+            component="tool_engine",
+            task_id=task_id,
+            summary=f"Argomenti redatti per {clean_name}",
+            data={"tool_name": clean_name, "args": args_redacted},
+        )
 
         # 1) Kill Switch globale: arresta ogni esecuzione finché l'utente non resetta.
         if self._kill_switch.is_active:
@@ -264,6 +279,20 @@ class ToolExecutionEngine:
             )
             return self._persist_and_emit(res, agent_id=agent_id, task_id=task_id, step_id=step_id, args_redacted=args_redacted)
 
+        record_trace_event(
+            event_type="permission_decision",
+            component="permission_manager",
+            task_id=task_id,
+            status="ok" if evaluation.allowed else ("awaiting_permission" if evaluation.requires_ui_confirmation else "denied"),
+            summary=f"Permesso {clean_name}: {'ALLOW' if evaluation.allowed else ('ASK_GUI' if evaluation.requires_ui_confirmation else 'DENY')}",
+            data={
+                "tool_name": clean_name,
+                "allowed": evaluation.allowed,
+                "requires_ui_confirmation": evaluation.requires_ui_confirmation,
+                "effective_risk": evaluation.effective_risk,
+                "violation_code": evaluation.violation_code,
+            },
+        )
         if not evaluation.allowed:
             status = "awaiting_approval" if evaluation.requires_ui_confirmation else "denied"
             res = ToolResult(
@@ -282,6 +311,14 @@ class ToolExecutionEngine:
                 taint_sources=taint_sources,
             )
             return self._persist_and_emit(res, agent_id=agent_id, task_id=task_id, step_id=step_id, args_redacted=args_redacted)
+
+        record_trace_event(
+            event_type="execution_start",
+            component="tool_engine",
+            task_id=task_id,
+            summary=f"Esecuzione avviata: {clean_name}",
+            data={"tool_name": clean_name, "timeout_s": float(timeout_s or adapter.spec.default_timeout_s)},
+        )
 
         # 6) Esecuzione isolata con timeout e race immediata contro il cancel event del Kill Switch.
         effective_timeout = max(1.0, min(300.0, float(timeout_s or adapter.spec.default_timeout_s)))

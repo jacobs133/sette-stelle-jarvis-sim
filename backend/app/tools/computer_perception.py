@@ -1058,11 +1058,70 @@ class ComputerPerceptionEngine:
         self.memory = ScreenMemory(max_entries=memory_size)
         self.scheduler = PerceptionScheduler()
         self._vision_localizer: Callable[[PerceptionSnapshot, str], dict[str, Any] | None] | None = None
+        from app.tools.screen_capture import FrameLifecycleManager
+
+        self.frames = FrameLifecycleManager()
+        self._last_frame_id: str | None = None
 
     def set_vision_localizer(self, fn: Callable[[PerceptionSnapshot, str], dict[str, Any] | None] | None) -> None:
         """Registra opzionalmente un localizzatore vision locale come fallback dopo UIA/OCR."""
         with self._lock:
             self._vision_localizer = fn
+
+    def capture_frame_sync(
+        self,
+        *,
+        monitor_index: int = 1,
+        region: dict[str, int] | None = None,
+        all_monitors: bool = False,
+        max_dim: int = 1600,
+        ttl_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """Acquisisce e registra un frame reale desktop preservandolo vivo fino al consumo."""
+        from app.tools.screen_capture import capture_desktop_frame_sync, compute_visual_change
+
+        prev = self.frames.get(self._last_frame_id) if self._last_frame_id else None
+        frame, info = capture_desktop_frame_sync(
+            monitor_index=monitor_index,
+            region=region,
+            all_monitors=all_monitors,
+            max_dim=max_dim,
+            ttl_seconds=ttl_seconds,
+        )
+        if frame is None:
+            return {"ok": False, "status": info.get("status", "unavailable"), "reason": info.get("reason", ""), "frame": None}
+        change = compute_visual_change(prev, frame)
+        self.frames.store(frame)
+        with self._lock:
+            self._last_frame_id = frame.frame_id
+        return {
+            "ok": True,
+            "status": "succeeded",
+            "frame": frame,
+            "frame_meta": frame.metadata(),
+            "change": change,
+        }
+
+    async def capture_frame(
+        self,
+        *,
+        monitor_index: int = 1,
+        region: dict[str, int] | None = None,
+        all_monitors: bool = False,
+        max_dim: int = 1600,
+        ttl_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.capture_frame_sync,
+            monitor_index=monitor_index,
+            region=region,
+            all_monitors=all_monitors,
+            max_dim=max_dim,
+            ttl_seconds=ttl_seconds,
+        )
+
+    def release_frame(self, frame_id: str) -> bool:
+        return self.frames.release(frame_id)
 
     def record_snapshot(
         self,
@@ -1135,6 +1194,7 @@ class ComputerPerceptionEngine:
             "monitor_count": len(snap.monitors) if snap else 0,
             "element_count": len(snap.elements) if snap else 0,
             "screen_memory_count": len(self.memory),
+            "live_frames_count": self.frames.live_count(),
             "vision_localizer_configured": self._vision_localizer is not None,
             "scheduler": self.scheduler.status(),
             "local_only": True,

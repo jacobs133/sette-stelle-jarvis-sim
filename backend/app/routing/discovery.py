@@ -47,6 +47,7 @@ def _infer_profile(
     *,
     loaded_names: set[str],
     provider_name: str = "ollama",
+    show_caps: dict[str, Any] | None = None,
 ) -> ModelProfile | None:
     name = str(raw.get("name") or raw.get("model") or "").strip()
     if not name:
@@ -82,8 +83,13 @@ def _infer_profile(
     lower = f"{name} {family}".lower()
     is_coding = any(h in lower for h in _CODING_HINTS)
     is_reasoning = any(h in lower for h in _REASONING_HINTS)
-    is_multimodal = any(h in lower for h in _MULTIMODAL_HINTS)
-    supports_tools = any(h in lower for h in _TOOLS_HINTS)
+    # Se /api/show è disponibile usiamo le capacità REALI dichiarate da Ollama (mai indovinate).
+    if isinstance(show_caps, dict) and show_caps.get("verified"):
+        is_multimodal = bool(show_caps.get("supports_vision", False))
+        supports_tools = bool(show_caps.get("supports_tools", False))
+    else:
+        is_multimodal = any(h in lower for h in _MULTIMODAL_HINTS)
+        supports_tools = any(h in lower for h in _TOOLS_HINTS)
 
     # Qualità e velocità stimate sulla dimensione + famiglia (non solo parametri!).
     if param_b is None:
@@ -179,6 +185,7 @@ class OllamaModelDiscovery(ModelDiscoveryProvider):
         self._lock = asyncio.Lock()
         self._cached: DiscoverySnapshot | None = None
         self._cached_at = 0.0
+        self._caps_cache: dict[str, dict[str, Any]] = {}
 
     @property
     def provider_name(self) -> str:
@@ -270,14 +277,46 @@ class OllamaModelDiscovery(ModelDiscoveryProvider):
 
             profiles: list[ModelProfile] = []
             seen: set[str] = set()
-            for item in raw_models:
-                if not isinstance(item, dict):
-                    continue
-                profile = _infer_profile(item, loaded_names=loaded_names, provider_name="ollama")
-                if profile is None or profile.name in seen:
-                    continue
-                seen.add(profile.name)
-                profiles.append(profile)
+            async with self._client() as show_client:
+                for item in raw_models:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_name = str(item.get("name") or item.get("model") or "").strip()
+                    raw_digest = str(item.get("digest") or "")[:12]
+                    cache_key = f"{raw_name}@{raw_digest}"
+                    show_caps = self._caps_cache.get(cache_key)
+                    if show_caps is None and raw_name and not _is_embedding_model(raw_name, str((item.get("details") or {}).get("family") or "")):
+                        try:
+                            sr = await show_client.post("/api/show", json={"model": raw_name})
+                            if sr.status_code == 200:
+                                sdata = sr.json()
+                                if isinstance(sdata, dict):
+                                    scaps = sdata.get("capabilities")
+                                    scaps_l = [str(c).strip().lower() for c in scaps if isinstance(c, str)] if isinstance(scaps, list) else []
+                                    sinfo = sdata.get("model_info") if isinstance(sdata.get("model_info"), dict) else {}
+                                    show_caps = {
+                                        "verified": True,
+                                        "capabilities": scaps_l,
+                                        "supports_vision": "vision" in scaps_l or any(
+                                            isinstance(k, str) and ("vision" in k.lower() or "mmproj" in k.lower())
+                                            for k in sinfo.keys()
+                                        ),
+                                        "supports_tools": "tools" in scaps_l,
+                                        "supports_thinking": "thinking" in scaps_l,
+                                    }
+                                    self._caps_cache[cache_key] = show_caps
+                        except (httpx.HTTPError, ValueError):
+                            pass
+                    profile = _infer_profile(
+                        item,
+                        loaded_names=loaded_names,
+                        provider_name="ollama",
+                        show_caps=show_caps,
+                    )
+                    if profile is None or profile.name in seen:
+                        continue
+                    seen.add(profile.name)
+                    profiles.append(profile)
 
             snap = DiscoverySnapshot(
                 ollama_available=True,

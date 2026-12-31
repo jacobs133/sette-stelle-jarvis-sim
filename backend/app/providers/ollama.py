@@ -18,11 +18,14 @@ from app.errors import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from app.observability.tracing import record_trace_event
 from app.providers.base import (
     GenerationRequest,
     GenerationResult,
+    ModelCapabilities,
     ModelProvider,
     ProviderHealth,
+    ProviderToolCall,
 )
 
 _THINK_OPEN = "<think>"
@@ -141,6 +144,68 @@ class OllamaProvider(ModelProvider):
             transport=self._transport,
         )
 
+    @staticmethod
+    def _serialize_message(m: object) -> dict[str, object]:
+        role = getattr(m, "role", "user")
+        content = getattr(m, "content", "")
+        item: dict[str, object] = {"role": role, "content": content}
+        images = tuple(getattr(m, "images", ()) or ())
+        if images:
+            item["images"] = [img for img in images if isinstance(img, str) and img.strip()]
+        tool_calls = tuple(getattr(m, "tool_calls", ()) or ())
+        if tool_calls:
+            serialized_calls: list[dict[str, object]] = []
+            for tc in tool_calls:
+                serialized_calls.append(
+                    {
+                        "function": {
+                            "name": tc.name,
+                            "arguments": dict(tc.arguments or {}),
+                        }
+                    }
+                )
+            item["tool_calls"] = serialized_calls
+        tool_name = getattr(m, "tool_name", None)
+        if tool_name:
+            item["tool_name"] = str(tool_name)
+        return item
+
+    @staticmethod
+    def _parse_tool_calls(message_obj: dict[str, object]) -> tuple[ProviderToolCall, ...]:
+        raw_calls = message_obj.get("tool_calls")
+        if not isinstance(raw_calls, list):
+            return ()
+        parsed: list[ProviderToolCall] = []
+        for idx, entry in enumerate(raw_calls):
+            if not isinstance(entry, dict):
+                continue
+            fn = entry.get("function")
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    loaded = json.loads(raw_args)
+                    args = loaded if isinstance(loaded, dict) else {}
+                except ValueError:
+                    args = {}
+            elif isinstance(raw_args, dict):
+                args = dict(raw_args)
+            else:
+                args = {}
+            call_id = entry.get("id")
+            parsed.append(
+                ProviderToolCall(
+                    name=name,
+                    arguments=args,
+                    call_id=str(call_id) if call_id is not None else f"call_{idx}",
+                )
+            )
+        return tuple(parsed)
+
     def _chat_payload(
         self, request: GenerationRequest, *, stream: bool
     ) -> tuple[str, dict[str, object]]:
@@ -148,8 +213,14 @@ class OllamaProvider(ModelProvider):
         payload: dict[str, object] = {
             "model": model_name,
             "stream": stream,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            "messages": [self._serialize_message(m) for m in request.messages],
         }
+        if request.tools:
+            payload["tools"] = list(request.tools)
+        if request.response_format is not None:
+            payload["format"] = request.response_format
+        if request.think is not None:
+            payload["think"] = bool(request.think)
         options: dict[str, object] = {}
         if request.temperature is not None:
             options["temperature"] = max(0.0, min(2.0, float(request.temperature)))
@@ -158,6 +229,56 @@ class OllamaProvider(ModelProvider):
         if options:
             payload["options"] = options
         return model_name, payload
+
+    async def show_model(self, model_name: str) -> ModelCapabilities:
+        """Interroga POST /api/show su Ollama per rilevare capacità reali (vision, tools, thinking)."""
+        clean = (model_name or self._default_model).strip()
+        if not clean:
+            return ModelCapabilities(model="", source="unavailable")
+        try:
+            async with self._client(self._health_timeout) as client:
+                response = await client.post("/api/show", json={"model": clean})
+        except httpx.HTTPError:
+            return ModelCapabilities(model=clean, source="ollama_unreachable")
+        if response.status_code != 200:
+            return ModelCapabilities(model=clean, source=f"http_{response.status_code}")
+        try:
+            data = response.json()
+        except ValueError:
+            return ModelCapabilities(model=clean, source="invalid_json")
+        if not isinstance(data, dict):
+            return ModelCapabilities(model=clean, source="invalid_payload")
+
+        caps_raw = data.get("capabilities")
+        caps = tuple(str(c).strip().lower() for c in caps_raw if isinstance(c, str) and c.strip()) if isinstance(caps_raw, list) else ()
+        details = data.get("details") if isinstance(data.get("details"), dict) else {}
+        model_info = data.get("model_info") if isinstance(data.get("model_info"), dict) else {}
+        family = str(details.get("family") or "unknown").strip().lower() or "unknown"
+        param_size = str(details.get("parameter_size") or "").strip() or None
+
+        ctx_len: int | None = None
+        for k, v in model_info.items():
+            if isinstance(k, str) and k.endswith(".context_length") and isinstance(v, (int, float)) and v > 0:
+                ctx_len = int(v)
+                break
+
+        has_vision = "vision" in caps or any(
+            isinstance(k, str) and ("vision" in k.lower() or "mmproj" in k.lower())
+            for k in model_info.keys()
+        )
+        has_tools = "tools" in caps
+        has_thinking = "thinking" in caps
+        return ModelCapabilities(
+            model=clean,
+            capabilities=caps,
+            supports_vision=has_vision,
+            supports_tools=has_tools,
+            supports_thinking=has_thinking,
+            family=family,
+            parameter_size=param_size,
+            context_length=ctx_len,
+            source="ollama_show",
+        )
 
     async def list_models(self) -> list[str]:
         try:
@@ -252,16 +373,34 @@ class OllamaProvider(ModelProvider):
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
         model_name, payload = self._chat_payload(request, stream=False)
+        image_count = sum(len(getattr(m, "images", ()) or ()) for m in request.messages)
+        tool_count = len(request.tools or [])
         started = time.perf_counter()
 
         try:
             async with self._client(self._chat_timeout) as client:
                 response = await client.post("/api/chat", json=payload)
         except httpx.TimeoutException as exc:
+            record_trace_event(
+                event_type="observation",
+                component="ollama",
+                status="error",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                summary=f"Timeout chiamata Ollama ({model_name})",
+                data={"model": model_name, "image_count": image_count, "tool_count": tool_count},
+            )
             raise ProviderTimeoutError(
                 "Ollama ha superato il tempo limite durante la generazione della risposta."
             ) from exc
         except httpx.HTTPError as exc:
+            record_trace_event(
+                event_type="observation",
+                component="ollama",
+                status="error",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                summary=f"Ollama non raggiungibile ({model_name})",
+                data={"model": model_name, "image_count": image_count, "tool_count": tool_count},
+            )
             raise ProviderUnavailableError(
                 "Ollama non è raggiungibile. Avvia Ollama sul computer e riprova."
             ) from exc
@@ -271,6 +410,14 @@ class OllamaProvider(ModelProvider):
                 f"Il modello '{model_name}' non è installato in Ollama."
             )
         if response.status_code != 200:
+            record_trace_event(
+                event_type="observation",
+                component="ollama",
+                status="error",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                summary=f"Ollama HTTP {response.status_code} ({model_name})",
+                data={"model": model_name, "status_code": response.status_code, "image_count": image_count},
+            )
             raise ProviderResponseError(
                 f"Errore di Ollama durante la generazione (HTTP {response.status_code})."
             )
@@ -281,21 +428,38 @@ class OllamaProvider(ModelProvider):
             raise ProviderResponseError("Risposta JSON non valida da Ollama (/api/chat).") from exc
 
         message_obj = data.get("message")
-        raw_content = message_obj.get("content") if isinstance(message_obj, dict) else None
-        if not isinstance(raw_content, str):
+        if not isinstance(message_obj, dict):
             raise ProviderResponseError("Ollama ha restituito una risposta vuota o inattesa.")
 
-        content = _strip_thinking_tags(raw_content).strip()
-        if not content:
+        tool_calls = self._parse_tool_calls(message_obj)
+        raw_content = message_obj.get("content")
+        content = _strip_thinking_tags(raw_content).strip() if isinstance(raw_content, str) else ""
+
+        if not content and not tool_calls:
             raise ProviderResponseError("Ollama ha restituito una risposta vuota o inattesa.")
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         resolved_model = data.get("model") if isinstance(data.get("model"), str) else model_name
+        record_trace_event(
+            event_type="observation",
+            component="ollama",
+            status="ok",
+            duration_ms=float(elapsed_ms),
+            summary=f"Risposta Ollama ({resolved_model}, tool_calls={len(tool_calls)}, imgs={image_count})",
+            data={
+                "model": resolved_model,
+                "duration_ms": elapsed_ms,
+                "tool_calls": [tc.name for tc in tool_calls],
+                "image_count": image_count,
+                "response_format": "json" if request.response_format is not None else "text",
+            },
+        )
         return GenerationResult(
             text=content,
             provider=self.name,
             model=resolved_model,
             duration_ms=elapsed_ms,
+            tool_calls=tool_calls,
         )
 
     def stream(self, request: GenerationRequest) -> AsyncIterator[str]:

@@ -8,6 +8,7 @@ from app.api.v1 import (
     agents_api,
     audit_api,
     chat,
+    diagnostics_api,
     events,
     health,
     memory,
@@ -31,6 +32,7 @@ api_v1_router.include_router(router_api.router)
 api_v1_router.include_router(settings_api.router)
 api_v1_router.include_router(events.router)
 api_v1_router.include_router(system_api.router)
+api_v1_router.include_router(diagnostics_api.router)
 api_v1_router.include_router(permissions_api.router)
 api_v1_router.include_router(audit_api.router)
 api_v1_router.include_router(resources_api.router)

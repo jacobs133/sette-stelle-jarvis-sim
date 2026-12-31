@@ -103,6 +103,33 @@ _GENERAL_KNOWLEDGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Riconoscimento semantico ampio per richieste visive naturali (IT/EN).
+_VISION_INTENT_RE = re.compile(
+    r"\b("
+    r"cosa\s+(?:sto|stiamo|c'[eè]|vedi|appare|compare)\s+(?:guardando|vedendo|sullo?\s+schermo|qui|ora)|"
+    r"(?:guarda|osserva|vedi|leggi|analizza|descrivi|descrivimi|controlla|verifica)\s+"
+    r"(?:lo\s+schermo|la\s+schermata|questa\s+finestra|la\s+finestra|cosa\s+sta\s+succedendo|"
+    r"cosa\s+c'[eè]|cosa\s+compare|cosa\s+appare|l'errore|questo\s+errore|questo\s+messaggio|"
+    r"questo\s+pulsante|questo\s+bottone|questo\s+tasto|questo\s+elemento|questo\s+campo|"
+    r"questa\s+icona|questo\s+popup|questo\s+avviso|questa\s+dialog|qui|a\s+schermo|il\s+desktop)|"
+    r"(?:che|quale)\s+(?:errore|messaggio|finestra|schermata|popup|dialog|avviso)\s+"
+    r"(?:[eè]\s+compars[oa]|compare|vedi|c'[eè]|appare|mi\s+[eè]\s+uscit[oa])|"
+    r"dove\s+(?:devo|dovrei|posso)\s+cliccare|"
+    r"cos'[eè]\s+(?:questo|questa)\s+(?:errore|finestra|schermata|pulsante|bottone|icona|avviso|popup)|"
+    r"(?:cosa\s+vedi|dimmi\s+cosa\s+vedi|look\s+at\s+(?:the|my)\s+screen|what(?:'s| is)\s+on\s+(?:the|my)\s+screen|"
+    r"describe\s+this\s+window|where\s+should\s+i\s+click|what\s+error\s+(?:is\s+this|appeared))"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_vision_intent(message: str) -> bool:
+    """Riconosce se una richiesta naturale richiede osservazione visiva dello schermo."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    return bool(_VISION_INTENT_RE.search(text))
+
 
 def classify_task(
     message: str,
@@ -257,6 +284,9 @@ def classify_task(
     if memory_items_count > 0:
         signals.append(f"memoria:{memory_items_count}")
 
+    requires_vision = detect_vision_intent(text)
+    if requires_vision:
+        signals.append("richiesta_visiva")
     complexity = round(max(0.0, min(1.0, complexity)), 3)
     confidence = round(max(0.35, min(0.98, top_score / 3.8)), 3)
 
@@ -270,4 +300,5 @@ def classify_task(
         memory_items_count=memory_items_count,
         confidence=confidence,
         signals=tuple(signals[:6]),
+        requires_vision=requires_vision,
     )

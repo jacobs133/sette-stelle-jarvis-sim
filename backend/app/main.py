@@ -57,6 +57,8 @@ from app.voice.providers.turn_manager import VoiceTurnManager
 from app.voice.providers.wakeword import LocalWakeWordEngine
 from app.voice.registry import VoiceRegistry, build_default_voice_registry
 from app.voice.service import VoiceService, apply_persisted_voice_config, resolve_startup_voice_settings
+from app.observability.tracing import TraceStore, set_trace_store
+from app.tools.screen_capture import OllamaVisionService
 from app.web.browser_adapter import IsolatedBrowserAdapter
 from app.web.fetch_client import SafeWebFetchClient
 from app.web.policy import WebPolicy
@@ -249,6 +251,29 @@ def create_app(
     active_app_launcher = WindowsAppLauncher()
     active_app_adapters = build_default_app_adapter_registry()
     active_perception = ComputerPerceptionEngine()
+    active_trace_log_path = (resolved_data_dir / "logs" / "traces.jsonl") if resolved_data_dir is not None else None
+    active_trace_store = TraceStore(jsonl_path=active_trace_log_path)
+    set_trace_store(active_trace_store)
+    active_vision_service = OllamaVisionService(provider=active_provider, model_router=active_router)
+
+    # Collega finalmente un localizzatore vision locale come fallback dopo UIA/OCR (senza bloccare loop asincrono).
+    def _vision_localizer_sync(snapshot: object, query: str) -> dict[str, object] | None:
+        frame = active_perception.frames.latest()
+        if frame is None:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+            if loop.is_running():
+                return None
+        except RuntimeError:
+            pass
+        try:
+            return asyncio.run(active_vision_service.locate_target(frame, query))
+        except Exception:
+            return None
+
+    active_perception.set_vision_localizer(_vision_localizer_sync)
+
     # F4: Web Intelligence & Isolated Browser (inizializzati prima della registrazione tool)
     active_web_policy = WebPolicy()
     active_web_fetch = SafeWebFetchClient(policy=active_web_policy)
@@ -273,6 +298,8 @@ def create_app(
         launcher=active_app_launcher,
         perception_engine=active_perception,
         app_adapters=active_app_adapters,
+        vision_service=active_vision_service,
+        browser_adapter=active_browser,
     ):
         active_tool_registry.register(_tool)
     active_tool_registry.register(PowerShellTool(active_kill_switch))
@@ -320,6 +347,7 @@ def create_app(
         model_router=active_router,
         experience_store=active_experience_store,
     )
+    active_action_bridge.attach_orchestrator(active_orchestrator)
 
     # F6: Wake Word locale CPU («Jarvis»), Turn Manager (3 modalità) & Proactivity
     wake_models_dir = (resolved_data_dir / "voice_models" / "wakeword") if resolved_data_dir is not None else None
@@ -484,6 +512,8 @@ def create_app(
     app.state.app_launcher = active_app_launcher
     app.state.app_adapters = active_app_adapters
     app.state.perception_engine = active_perception
+    app.state.vision_service = active_vision_service
+    app.state.trace_store = active_trace_store
     app.state.web_policy = active_web_policy
     app.state.web_fetch_client = active_web_fetch
     app.state.web_search_provider = active_web_search

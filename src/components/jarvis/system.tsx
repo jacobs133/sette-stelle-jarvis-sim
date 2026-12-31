@@ -6,6 +6,7 @@ import { fetchResourcesStatus, type ResourcesStatusDto } from "@/lib/jarvis/perm
 import { GovernancePanel } from "./governance-panel";
 import { AutonomyPanel } from "./autonomy-panel";
 import { ComputerActivityPanel } from "./computer-activity-panel";
+import { DiagnosticsPanel } from "./diagnostics-panel";
 import { PageHeading, Panel, Badge } from "./shared";
 
 function fmtGb(value: number | null | undefined): string {
@@ -201,6 +202,7 @@ export function SystemPage() {
         </Panel>
       </div>
       <GovernancePanel resourcesStatus={resourcesStatus} onResourcesRefresh={loadResources} />
+      <DiagnosticsPanel />
       <ComputerActivityPanel />
       <AutonomyPanel />
     </div>

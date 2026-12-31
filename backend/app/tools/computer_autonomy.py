@@ -129,11 +129,13 @@ def _sha256_file(path: Path) -> str:
 class ScreenUnderstandingTool(ToolAdapter):
     """Lettura locale dello schermo e della finestra attiva (zero upload cloud)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, perception_engine: Any | None = None, vision_service: Any | None = None) -> None:
+        self._perception = perception_engine
+        self._vision = vision_service
         self._spec = ToolSpec(
             name="os.screen_read",
             title="Comprensione schermo",
-            description="Legge titolo/dimensioni della finestra attiva e, se installati localmente, esegue screenshot/OCR locali senza cloud.",
+            description="Acquisisce finestra attiva, UI Automation, screenshot reale locale, OCR e analisi visiva multimodale (se un modello vision locale è installato).",
             category="os",
             read_only=True,
             idempotent=True,
@@ -142,9 +144,15 @@ class ScreenUnderstandingTool(ToolAdapter):
                 "type": "object",
                 "properties": {
                     "include_ocr": {"type": "boolean"},
+                    "include_image": {"type": "boolean"},
+                    "describe_query": {"type": "string"},
+                    "monitor_index": {"type": "integer", "minimum": 1},
                 },
             },
         )
+
+    def attach_vision_service(self, vision_service: Any | None) -> None:
+        self._vision = vision_service
 
     @property
     def spec(self) -> ToolSpec:
@@ -159,7 +167,7 @@ class ScreenUnderstandingTool(ToolAdapter):
             )
         return ToolAvailability(
             available=True,
-            reason="Finestra attiva disponibile tramite user32; OCR locale opzionale (mss/PIL + pytesseract).",
+            reason="Finestra attiva e cattura schermo disponibili localmente; OCR e vision multimodale opzionali.",
             platform="windows",
         )
 
@@ -175,6 +183,10 @@ class ScreenUnderstandingTool(ToolAdapter):
             )
 
         include_ocr = bool(args.get("include_ocr", False))
+        include_image = bool(args.get("include_image", False))
+        describe_query = str(args.get("describe_query") or "").strip()
+        monitor_index = max(1, int(args.get("monitor_index") or 1))
+        need_frame = include_ocr or include_image or bool(describe_query)
 
         def _run() -> dict[str, Any]:
             import ctypes
@@ -205,6 +217,8 @@ class ScreenUnderstandingTool(ToolAdapter):
                 "ocr_available": False,
                 "ocr_engine": "none",
                 "ocr_text": None,
+                "vision_available": False,
+                "vision_description": None,
                 "local_only": True,
             }
 
@@ -216,8 +230,8 @@ class ScreenUnderstandingTool(ToolAdapter):
                     from PIL import Image  # type: ignore[import-not-found]
 
                     with mss.mss() as sct:
-                        monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                        shot = sct.grab(monitor)
+                        idx = monitor_index if 1 <= monitor_index < len(sct.monitors) else (1 if len(sct.monitors) > 1 else 0)
+                        shot = sct.grab(sct.monitors[idx])
                         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                     text = str(pytesseract.image_to_string(img, lang="ita+eng") or "").strip()
                     data["ocr_available"] = True
@@ -281,11 +295,59 @@ class ScreenUnderstandingTool(ToolAdapter):
 
         data = await asyncio.to_thread(_run)
         title = data["active_window"]["title"] or "(senza titolo)"
+
+        # Acquisizione frame reale coordinata e mantenuta viva fino al termine dell'analisi vision.
+        captured_frame = None
+        if need_frame and self._perception is not None and hasattr(self._perception, "capture_frame"):
+            cap = await self._perception.capture_frame(monitor_index=monitor_index)
+            if cap.get("ok") and cap.get("frame") is not None:
+                captured_frame = cap["frame"]
+                data["frame"] = cap.get("frame_meta")
+                data["visual_change"] = cap.get("change")
+                if include_image:
+                    data["frame_id"] = captured_frame.frame_id
+            else:
+                data["frame_error"] = str(cap.get("reason") or "frame_unavailable")
+
+        # Analisi visiva reale tramite modello vision multimodale locale (mai finta).
+        if describe_query and captured_frame is not None and self._vision is not None:
+            try:
+                vis = await self._vision.describe_frame(
+                    captured_frame,
+                    question=describe_query,
+                    ocr_hint=data.get("ocr_text"),
+                    window_title=title,
+                )
+                data["vision_status"] = vis.get("status")
+                if vis.get("ok"):
+                    data["vision_available"] = True
+                    data["vision_model"] = vis.get("model")
+                    data["vision_description"] = str(vis.get("description") or "")[:4000]
+                else:
+                    data["vision_reason"] = str(vis.get("error") or "vision_unavailable")
+            finally:
+                # Rilascia esplicitamente il frame se il chiamante non ne ha chiesto l'ID per riuso.
+                if not include_image and self._perception is not None:
+                    self._perception.release_frame(captured_frame.frame_id)
+        elif describe_query and captured_frame is None:
+            data["vision_status"] = "frame_unavailable"
+            data["vision_reason"] = data.get("frame_error") or "Impossibile catturare lo screenshot locale."
+        elif describe_query and self._vision is None:
+            data["vision_status"] = "vision_service_missing"
+            data["vision_reason"] = "Servizio vision locale non inizializzato."
+
+        summary_parts = [f"Finestra attiva: {title}"]
+        if data.get("ocr_available"):
+            summary_parts.append(f"OCR {data['ocr_engine']}")
+        if data.get("vision_available"):
+            summary_parts.append(f"Vision {data.get('vision_model')}")
+        elif describe_query and data.get("vision_reason"):
+            summary_parts.append("Vision non disponibile")
         return ToolResult(
             ok=True,
             tool_name=self.spec.name,
             status="succeeded",
-            summary=f"Finestra attiva: {title}" + (f" · OCR {data['ocr_engine']}" if data.get("ocr_available") else ""),
+            summary=" · ".join(summary_parts),
             data=data,
         )
 
@@ -1192,26 +1254,108 @@ class AppActionTool(ToolAdapter):
                 safe_url = _validate_https_url(raw_url)
             else:
                 term = ""
+                engine = "direct"
                 safe_url = _validate_https_url(str(args["url"]))
+
+            # 1) Se il browser reale ha una sessione CDP opt-in collegata, esegui e verifica direttamente nella pagina.
+            browser_adapter = getattr(self, "_browser_adapter", None)
+            if browser_adapter is not None and getattr(browser_adapter, "is_cdp_attached", False):
+                if action == "search" and term:
+                    cdp_res = await browser_adapter.search_web(term, engine=engine if engine in {"duckduckgo", "google", "bing"} else "duckduckgo")
+                else:
+                    cdp_res = await browser_adapter.navigate(safe_url)
+                if cdp_res.get("ok") and cdp_res.get("verified"):
+                    count = int(cdp_res.get("count") or len(cdp_res.get("results") or []))
+                    summary = (
+                        f"Ricerca '{term}' eseguita e verificata nel browser collegato via CDP ({count} risultati)."
+                        if action == "search"
+                        else f"URL aperto e verificato nel browser collegato via CDP: {cdp_res.get('title') or safe_url}"
+                    )
+                    return ToolResult(
+                        ok=True,
+                        tool_name=self.spec.name,
+                        status="succeeded",
+                        summary=summary,
+                        data={**cdp_res, "browser_mode": "cdp_attached", "url": safe_url, "query": term or None},
+                        tainted=True,
+                        taint_sources=("web",),
+                    )
+                return ToolResult(
+                    ok=False,
+                    tool_name=self.spec.name,
+                    status="partially_completed",
+                    summary=str(cdp_res.get("error") or f"CDP collegato ma navigazione non verificata per '{term or safe_url}'."),
+                    error=str(cdp_res.get("error") or "cdp_unverified"),
+                    error_code="cdp_unverified",
+                    data={**cdp_res, "browser_mode": "cdp_attached", "url": safe_url, "query": term or None},
+                    tainted=True,
+                    taint_sources=("web",),
+                )
+
             if sys.platform != "win32":
                 return ToolResult(
                     ok=False,
                     tool_name=self.spec.name,
                     status="unavailable",
-                    summary="URL HTTPS validato ma apertura browser desktop disponibile solo su Windows 11.",
-                    error="Eseguire su Windows 11 per aprire il browser.",
+                    summary="URL HTTPS validato ma apertura browser desktop disponibile solo su Windows 11 (e nessuna sessione CDP collegata).",
+                    error="Eseguire su Windows 11 o collegare il browser via CDP opt-in.",
                     error_code="windows_only",
-                    data={"url": safe_url, "app": app, "query": term or None},
+                    data={"url": safe_url, "app": app, "query": term or None, "browser_mode": "none"},
                 )
             target_app, _ = await asyncio.to_thread(self._launcher.resolve, app)
             if target_app is not None and target_app.kind == "exe" and os.path.isfile(target_app.target):
                 proc = subprocess.Popen([target_app.target, safe_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
                 self._ks.register_subprocess(proc)
-                label_msg = f"Aperta ricerca '{term}' in {target_app.name}" if term else f"Aperto URL HTTPS in {target_app.name}"
-                return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=label_msg, data={"url": safe_url, "query": term or None, "pid": proc.pid, "app": target_app.name})
+                await asyncio.sleep(0.25)
+                rc = proc.poll()
+                if rc is not None and rc != 0:
+                    return ToolResult(
+                        ok=False,
+                        tool_name=self.spec.name,
+                        status="failed",
+                        summary=f"Avvio di {target_app.name} terminato con codice {rc}.",
+                        error=f"process_exited_{rc}",
+                        error_code="app_launch_failed",
+                        data={"url": safe_url, "query": term or None, "pid": proc.pid, "exit_code": rc, "app": target_app.name},
+                    )
+                # Focus della finestra esistente o appena aperta (best-effort)
+                try:
+                    await asyncio.to_thread(self._launcher.focus_or_launch, app, kill_switch=self._ks)
+                except Exception:
+                    pass
+                # Onestà operativa: senza CDP/DOM non possiamo verificare che la pagina o i risultati siano realmente leggibili.
+                label_msg = (
+                    f"Scheda aperta in {target_app.name} per '{term}' (contenuto pagina non verificabile senza CDP opt-in o ricerca web integrata)."
+                    if term
+                    else f"Richiesta apertura URL in {target_app.name} (caricamento DOM non verificato senza CDP)."
+                )
+                return ToolResult(
+                    ok=True,
+                    tool_name=self.spec.name,
+                    status="partially_completed",
+                    summary=label_msg,
+                    data={
+                        "url": safe_url,
+                        "query": term or None,
+                        "pid": proc.pid,
+                        "app": target_app.name,
+                        "browser_mode": "external_launch_only",
+                        "page_verified": False,
+                    },
+                )
             os.startfile(safe_url)  # type: ignore[attr-defined]
-            label_msg = f"Aperta ricerca '{term}' nel browser predefinito" if term else "Aperto URL HTTPS nel browser predefinito"
-            return ToolResult(ok=True, tool_name=self.spec.name, status="succeeded", summary=label_msg, data={"url": safe_url, "query": term or None})
+            label_msg = (
+                f"Scheda aperta nel browser predefinito per '{term}' (contenuto non verificato senza CDP o provider web)."
+                if term
+                else "Richiesta apertura URL nel browser predefinito (caricamento non verificato)."
+            )
+            return ToolResult(
+                ok=True,
+                tool_name=self.spec.name,
+                status="partially_completed",
+                summary=label_msg,
+                data={"url": safe_url, "query": term or None, "browser_mode": "external_launch_only", "page_verified": False},
+            )
 
         if app == "discord" and action == "draft_message":
             draft = redact_secrets(str(args.get("draft_text") or "").strip())[:1000]
@@ -1444,14 +1588,18 @@ def build_computer_autonomy_tools(
     launcher: WindowsAppLauncher | None = None,
     perception_engine: Any | None = None,
     app_adapters: ApplicationAdapterRegistry | None = None,
+    vision_service: Any | None = None,
+    browser_adapter: Any | None = None,
 ) -> list[ToolAdapter]:
     active_launcher = launcher or WindowsAppLauncher()
+    app_action_tool = AppActionTool(path_guard, kill_switch, active_launcher, app_adapters=app_adapters)
+    app_action_tool._browser_adapter = browser_adapter  # type: ignore[attr-defined]
     return [
-        ScreenUnderstandingTool(),
+        ScreenUnderstandingTool(perception_engine=perception_engine, vision_service=vision_service),
         InputControlTool(kill_switch, perception_engine=perception_engine),
         ClipboardTool(),
         MediaControlTool(),
-        AppActionTool(path_guard, kill_switch, active_launcher, app_adapters=app_adapters),
+        app_action_tool,
         FindDuplicatesTool(path_guard),
         FileOrganizeTool(path_guard),
     ]

@@ -9,17 +9,44 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 ProviderReadiness = Literal["ollama_unreachable", "model_missing", "model_ready"]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderToolCall:
+    """Invocazione tool strutturata restituita dal modello (native tool calling)."""
+
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    call_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCapabilities:
+    """Capacità reali rilevate dal runtime locale per un modello specifico."""
+
+    model: str
+    capabilities: tuple[str, ...] = ()
+    supports_vision: bool = False
+    supports_tools: bool = False
+    supports_thinking: bool = False
+    family: str = "unknown"
+    parameter_size: str | None = None
+    context_length: int | None = None
+    source: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
 class ProviderMessage:
     """Messaggio indipendente dal formato specifico di un singolo provider."""
 
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     content: str
+    images: tuple[str, ...] = ()
+    tool_calls: tuple[ProviderToolCall, ...] = ()
+    tool_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,16 +71,20 @@ class GenerationRequest:
     conversation_id: str | None = None
     temperature: float | None = None
     num_ctx: int | None = None
+    tools: list[dict[str, Any]] | None = None
+    response_format: str | dict[str, Any] | None = None
+    think: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class GenerationResult:
-    """Risultato completo della generazione (modalità non-streaming di Fase 1)."""
+    """Risultato completo della generazione (supporta testo e tool_calls nativi)."""
 
     text: str
     provider: str
     model: str
     duration_ms: int
+    tool_calls: tuple[ProviderToolCall, ...] = ()
 
 
 class ModelProvider(ABC):
@@ -71,6 +102,10 @@ class ModelProvider(ABC):
     @abstractmethod
     async def list_models(self) -> list[str]:
         """Restituisce i nomi dei modelli installati localmente."""
+
+    async def show_model(self, model_name: str) -> ModelCapabilities:
+        """Restituisce le capacità reali di un modello (override consigliato dai provider)."""
+        return ModelCapabilities(model=model_name, source="unsupported")
 
     @abstractmethod
     async def generate(self, request: GenerationRequest) -> GenerationResult:

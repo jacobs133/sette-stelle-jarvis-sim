@@ -120,6 +120,7 @@ class TaskClassification:
     memory_items_count: int = 0
     confidence: float = 0.6
     signals: tuple[str, ...] = ()
+    requires_vision: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,8 +21,36 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import urlparse
+
+from app.observability.tracing import record_trace_event
 from app.tools.lifecycle import KillSwitchController
 from app.web.policy import WebPolicy
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def validate_cdp_endpoint(endpoint_url: str) -> tuple[bool, str, str | None]:
+    """Valida che l'endpoint CDP sia strettamente loopback locale senza credenziali."""
+    raw = (endpoint_url or "").strip()
+    if not raw:
+        return False, "Endpoint CDP vuoto.", None
+    parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "ws"}:
+        return False, "Solo endpoint locali http:// o ws:// sono ammessi per CDP.", None
+    if parsed.username or parsed.password:
+        return False, "Credenziali non ammesse nell'endpoint CDP.", None
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        return False, f"CDP ammesso solo su loopback locale (ricevuto '{host or 'vuoto'}').", None
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "Porta CDP non valida.", None
+    if port is None or not (1024 <= port <= 65535):
+        return False, "Specifica una porta locale valida (1024–65535, es. 9222).", None
+    normalized = f"{parsed.scheme}://{host}:{port}"
+    return True, "", normalized
 
 
 def detect_installed_browser() -> tuple[str | None, str | None]:
@@ -65,6 +93,9 @@ class IsolatedBrowserAdapter:
         self._policy = policy or WebPolicy()
         self._kill_switch = kill_switch
         self._playwright: Any = None
+        self._cdp_browser: Any = None
+        self._cdp_attached = False
+        self._cdp_endpoint: str | None = None
         self._context: Any = None
         self._page: Any = None
         self._current_url: str | None = None
@@ -75,6 +106,32 @@ class IsolatedBrowserAdapter:
 
         if self._kill_switch is not None:
             self._kill_switch.register_hook("isolated_browser", self._on_kill_switch)
+
+    @property
+    def is_cdp_attached(self) -> bool:
+        return bool(self._cdp_attached and self._open and self._page is not None)
+
+    @property
+    def browser_mode(self) -> str:
+        if self._cdp_attached and self._open:
+            return "cdp_attached"
+        if self._open:
+            return "isolated"
+        return "none"
+
+    def cdp_status(self) -> dict[str, Any]:
+        return {
+            "attached": self.is_cdp_attached,
+            "endpoint": self._cdp_endpoint if self._cdp_attached else None,
+            "browser_mode": self.browser_mode,
+            "playwright_installed": self.playwright_installed(),
+            "opt_in_required": True,
+            "note": (
+                "Collegamento CDP attivo sul browser avviato esplicitamente con porta di debug locale."
+                if self.is_cdp_attached
+                else "Nessun collegamento CDP attivo. Per collegare il tuo Chrome/Edge già aperto, avvialo esplicitamente con --remote-debugging-port=9222 su 127.0.0.1 e conferma il collegamento."
+            ),
+        }
 
     def _record_history(self, url: str, title: str = "") -> None:
         clean_url = (url or "").strip()
@@ -130,12 +187,127 @@ class IsolatedBrowserAdapter:
             "browser_path": browser_path,
             "profile_dir": str(self._profile_dir) if self._profile_dir else None,
             "downloads_dir": str(self._downloads_dir) if self._downloads_dir else None,
-            "profile_isolated": True,
+            "profile_isolated": not self._cdp_attached,
+            "browser_mode": self.browser_mode,
+            "cdp_attached": self.is_cdp_attached,
+            "cdp_endpoint": self._cdp_endpoint if self._cdp_attached else None,
             "session_open": self._open,
             "current_url": self._current_url,
             "tabs_count": self._tab_count(),
             "downloads_count": len(self.list_downloads()),
         }
+
+    async def connect_cdp(self, endpoint_url: str = "http://127.0.0.1:9222") -> dict[str, Any]:
+        """Collega esplicitamente (opt-in utente) una sessione Chrome/Edge già aperta su loopback CDP."""
+        ok, err, normalized = validate_cdp_endpoint(endpoint_url)
+        if not ok or not normalized:
+            record_trace_event(
+                event_type="permission_decision",
+                component="browser",
+                status="denied",
+                summary=f"Endpoint CDP rifiutato: {err}",
+                data={"endpoint": endpoint_url[:120]},
+            )
+            return {"ok": False, "status": "denied", "error": err, "browser_mode": self.browser_mode}
+        if not self.playwright_installed():
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": "Playwright non installato: impossibile collegarsi via CDP.",
+                "browser_mode": self.browser_mode,
+            }
+        async with self._lock:
+            # Se era aperta una sessione isolata precedente, la chiude prima di agganciarsi al CDP opt-in.
+            if self._open and not self._cdp_attached:
+                try:
+                    if self._context is not None:
+                        await self._context.close()
+                except Exception:
+                    pass
+                try:
+                    if self._playwright is not None:
+                        await self._playwright.stop()
+                except Exception:
+                    pass
+                self._context = None
+                self._playwright = None
+                self._page = None
+                self._open = False
+            try:
+                from playwright.async_api import async_playwright  # type: ignore[import-not-found]
+
+                pw = await async_playwright().start()
+                browser = await pw.chromium.connect_over_cdp(normalized, timeout=8000)
+                contexts = list(getattr(browser, "contexts", []) or [])
+                ctx = contexts[0] if contexts else await browser.new_context()
+                pages = list(getattr(ctx, "pages", []) or [])
+                page = pages[0] if pages else await ctx.new_page()
+                self._playwright = pw
+                self._cdp_browser = browser
+                self._context = ctx
+                self._page = page
+                self._cdp_attached = True
+                self._cdp_endpoint = normalized
+                self._open = True
+                self._current_url = str(getattr(page, "url", "") or "about:blank")
+                record_trace_event(
+                    event_type="observation",
+                    component="browser",
+                    status="ok",
+                    summary=f"Collegato al browser utente via CDP opt-in ({normalized})",
+                    data={"endpoint": normalized, "tabs_count": len(pages), "browser_mode": "cdp_attached"},
+                )
+                return {
+                    "ok": True,
+                    "status": "cdp_attached",
+                    "browser_mode": "cdp_attached",
+                    "endpoint": normalized,
+                    "tabs_count": len(pages),
+                    "current_url": self._current_url,
+                }
+            except Exception as exc:
+                record_trace_event(
+                    event_type="observation",
+                    component="browser",
+                    status="error",
+                    summary=f"Connessione CDP non riuscita ({exc.__class__.__name__})",
+                    data={"endpoint": normalized},
+                )
+                return {
+                    "ok": False,
+                    "status": "unavailable",
+                    "error": (
+                        f"Impossibile collegarsi al browser su {normalized} ({exc.__class__.__name__}). "
+                        "Assicurati di aver avviato Chrome/Edge con --remote-debugging-port=<porta>."
+                    ),
+                    "browser_mode": self.browser_mode,
+                }
+
+    async def disconnect_cdp(self) -> dict[str, Any]:
+        """Scollega la sessione CDP senza chiudere il browser personale dell'utente."""
+        async with self._lock:
+            if not self._cdp_attached:
+                return {"ok": True, "status": "not_attached", "browser_mode": self.browser_mode}
+            try:
+                if self._playwright is not None:
+                    await self._playwright.stop()
+            except Exception:
+                pass
+            self._playwright = None
+            self._cdp_browser = None
+            self._context = None
+            self._page = None
+            self._cdp_attached = False
+            self._cdp_endpoint = None
+            self._open = False
+            self._current_url = None
+            record_trace_event(
+                event_type="observation",
+                component="browser",
+                status="ok",
+                summary="Sessione CDP scollegata (browser utente lasciato aperto).",
+            )
+            return {"ok": True, "status": "disconnected", "browser_mode": "none"}
 
     async def open(self, *, headless: bool = False) -> dict[str, Any]:
         st = self.status()
@@ -737,19 +909,25 @@ class IsolatedBrowserAdapter:
 
     async def close(self) -> dict[str, Any]:
         async with self._lock:
-            try:
-                if self._context is not None:
-                    await self._context.close()
-            except Exception:
-                pass
+            was_cdp = self._cdp_attached
+            # Se siamo collegati via CDP opt-in NON chiudiamo le schede/finestre personali dell'utente.
+            if not was_cdp:
+                try:
+                    if self._context is not None:
+                        await self._context.close()
+                except Exception:
+                    pass
             try:
                 if self._playwright is not None:
                     await self._playwright.stop()
             except Exception:
                 pass
             self._context = None
+            self._cdp_browser = None
             self._playwright = None
             self._page = None
+            self._cdp_attached = False
+            self._cdp_endpoint = None
             self._open = False
             self._current_url = None
-        return {"ok": True, "status": "closed"}
+        return {"ok": True, "status": "disconnected" if was_cdp else "closed", "browser_mode": "none"}

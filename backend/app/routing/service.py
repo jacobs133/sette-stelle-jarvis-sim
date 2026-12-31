@@ -219,6 +219,55 @@ class ModelRouterService:
     async def hardware_snapshot(self, *, force_refresh: bool = False) -> HardwareSnapshot:
         return await asyncio.to_thread(self._hardware.snapshot, force_refresh=force_refresh)
 
+    async def select_vision_model(self) -> tuple[str | None, str]:
+        """Seleziona un modello locale installato con reale capacità vision evitando conflitti VRAM.
+
+        Non scarica mai modelli automaticamente e non finge supporto vision su modelli testuali.
+        """
+        discovery, hardware = await asyncio.gather(
+            self._discovery.discover(force_refresh=False),
+            asyncio.to_thread(self._hardware.snapshot, force_refresh=False),
+        )
+        if not discovery.ollama_available:
+            return None, discovery.error or "Ollama non raggiungibile per selezionare un modello vision."
+
+        vision_models = [m for m in discovery.models if m.available and m.multimodal]
+        if not vision_models:
+            return None, (
+                "Nessun modello vision multimodale rilevato in Ollama "
+                "(installa manualmente un modello compatibile come 'qwen2.5vl:7b' o 'llava' se desiderato; "
+                "JARVIS non scarica modelli automaticamente)."
+            )
+
+        # Ordina privilegiando: già in VRAM -> entra nella VRAM libera senza sfrattare il modello principale -> qualità/velocità.
+        vram_free = hardware.vram_available_gb if hardware else None
+        ram_free = hardware.ram_available_gb if hardware else None
+
+        def _score_vision(m: object) -> tuple[int, int, float]:
+            loaded = 1 if getattr(m, "loaded_in_vram", False) else 0
+            est_vram = float(getattr(m, "estimated_vram_gb", 6.0))
+            fits_free = 1 if (vram_free is None or est_vram <= vram_free) else 0
+            if ram_free is not None and fits_free == 0 and est_vram > ram_free:
+                fits_free = -1
+            # Preferisce un modello efficiente che non entri in conflitto VRAM col modello principale (es. Qwen 3.5 27B).
+            efficiency = float(getattr(m, "speed_tier", 0.5)) * 0.55 + float(getattr(m, "quality_tier", 0.5)) * 0.45
+            return (loaded, fits_free, efficiency)
+
+        vision_models.sort(key=_score_vision, reverse=True)
+        chosen = vision_models[0]
+        if chosen.loaded_in_vram:
+            reason = f"Modello vision '{chosen.name}' già caricato in VRAM."
+        elif vram_free is not None and chosen.estimated_vram_gb <= vram_free:
+            reason = f"Modello vision '{chosen.name}' compatibile con la VRAM libera ({vram_free:.1f} GB)."
+        elif vram_free is not None:
+            reason = (
+                f"Modello vision '{chosen.name}' selezionato con attenzione VRAM "
+                f"(stimati {chosen.estimated_vram_gb:.1f} GB vs {vram_free:.1f} GB liberi; possibile swap/offload)."
+            )
+        else:
+            reason = f"Modello vision locale '{chosen.name}' selezionato."
+        return chosen.name, reason
+
     async def route_request(
         self,
         *,

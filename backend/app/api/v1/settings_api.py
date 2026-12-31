@@ -76,13 +76,21 @@ def _apply_live_settings(request: Request, saved: dict[str, Any], patch: dict[st
             if ("allowed_roots" in patch or "allowed_roots" in sec_patch)
             else None
         )
+        internet_on = bool(sec.get("internet_enabled", saved.get("internet", False)))
         perm_mgr.configure(
-            internet_enabled=bool(sec.get("internet_enabled", saved.get("internet", False))),
+            internet_enabled=internet_on,
             approval_ttl_seconds=int(sec.get("approval_ttl_seconds", 300)),
             allowed_roots=update_roots,
             default_confirmations=bool(saved.get("confirmations", True)),
             autonomy_mode=str(saved.get("autonomy_mode", "balanced")) if "autonomy_mode" in patch else None,
         )
+        if "internet" in patch or "internet_enabled" in sec_patch:
+            try:
+                from app.api.v1.web_api import sync_internet_policies
+
+                sync_internet_policies(perm_mgr, internet_on, actor="user_ui")
+            except Exception:
+                pass
 
     coord = getattr(request.app.state, "gpu_lease_coordinator", None)
     if coord is not None and isinstance(saved.get("resources"), dict):

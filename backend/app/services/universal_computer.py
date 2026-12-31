@@ -115,7 +115,15 @@ _CLIPBOARD_WRITE_RE = re.compile(
 
 _OCR_SCREEN_CUE_RE = re.compile(
     r"\b(?:ocr|screenshot|schermata|cattura\s+lo\s+schermo|leggi\s+(?:il\s+)?testo\s+sullo\s+schermo|"
-    r"cosa\s+c['’]è\s+scritto\s+sullo\s+schermo|cosa\s+ce\s+scritto\s+sullo\s+schermo|leggi\s+lo\s+schermo)\b",
+    r"cosa\s+c['’]è\s+scritto\s+sullo\s+schermo|cosa\s+ce\s+scritto\s+sullo\s+schermo|leggi\s+lo\s+schermo|"
+    r"cosa\s+(?:sto|stiamo|vedi|appare|compare)\s+(?:guardando|vedendo|sullo?\s+schermo|qui|ora)|"
+    r"(?:guarda|osserva|vedi|descrivi|descrivimi|analizza|controlla)\s+"
+    r"(?:lo\s+schermo|la\s+schermata|questa\s+finestra|la\s+finestra|cosa\s+sta\s+succedendo|l'errore|questo\s+errore|"
+    r"questo\s+messaggio|questo\s+pulsante|questo\s+bottone|questo\s+tasto|questo\s+elemento|questo\s+campo|"
+    r"questa\s+icona|questo\s+popup|questo\s+avviso|questa\s+dialog|il\s+desktop)|"
+    r"(?:che|quale)\s+(?:errore|messaggio|finestra|popup|avviso)\s+(?:[eè]\s+compars[oa]|compare|vedi|appare|mi\s+[eè]\s+uscit[oa])|"
+    r"dove\s+(?:devo|dovrei|posso)\s+cliccare|"
+    r"look\s+at\s+(?:the|my)\s+screen|what(?:'s| is)\s+on\s+(?:the|my)\s+screen|describe\s+this\s+window|where\s+should\s+i\s+click)\b",
     re.IGNORECASE,
 )
 
@@ -641,10 +649,11 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: Any) -> tup
 _COMPLETION_CLAIM_RE = re.compile(
     r"\b(?:ho\s+(?:aperto|creato|chiuso|avviato|scritto|salvato|eliminato|cancellato|scaricato|"
     r"clicca?to|digitato|impostato|modificato|spostato|rinominato|copiato|riprodotto|messo\s+in\s+pausa|"
-    r"fatto|eseguito|completato|navigato|trovato|letto)|"
-    r"(?:operazione|azione|task|richiesta)\s+(?:completat[ao]|eseguit[ao]|riuscita)|"
-    r"è\s+stato\s+(?:aperto|creato|chiuso|avviato|scritto|salvato|eliminato|eseguito|completato)|"
-    r"i\s+(?:opened|created|closed|started|wrote|saved|deleted|downloaded|clicked|typed|set|completed|executed))\b",
+    r"cercato|ricercato|controllato|verificato|inviato|mandato|navigato|trovato|letto|fatto|eseguito|completato)|"
+    r"(?:sto|vado\s+a)\s+(?:aprendo|cercando|controllando|eseguendo|cliccando|scaricando|leggendo)|"
+    r"(?:operazione|azione|task|richiesta|ricerca)\s+(?:completat[ao]|eseguit[ao]|riuscit[ao]|avviat[ao])|"
+    r"è\s+stato\s+(?:aperto|creato|chiuso|avviato|scritto|salvato|eliminato|eseguito|completato|cercato|trovato)|"
+    r"i\s+(?:opened|created|closed|started|wrote|saved|deleted|downloaded|clicked|typed|set|searched|checked|completed|executed))\b",
     re.IGNORECASE,
 )
 
@@ -1133,7 +1142,137 @@ class UniversalComputerPlanner:
         )
 
 
-def _build_generation_request(system_prompt: str, user_prompt: str) -> Any:
+def build_ollama_tool_schemas(registry: Any | None, *, max_tools: int = 24) -> list[dict[str, Any]]:
+    """Converte i tool registrati e disponibili in schemi nativi Ollama `tools`."""
+    if registry is None or not hasattr(registry, "list_catalog"):
+        return []
+    raw_items = registry.list_catalog()
+    schemas: list[dict[str, Any]] = []
+    for item in raw_items:
+        if len(schemas) >= max_tools:
+            break
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        avail = item.get("availability") if isinstance(item.get("availability"), dict) else {}
+        if avail and not bool(avail.get("available", True)):
+            continue
+        params = item.get("parameters_schema")
+        if not isinstance(params, dict) or params.get("type") != "object":
+            params = {"type": "object", "properties": {}}
+        schemas.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(item.get("description") or item.get("title") or name)[:300],
+                    "parameters": params,
+                },
+            }
+        )
+    return schemas
+
+
+async def run_native_or_json_tool_step(
+    *,
+    goal_text: str,
+    registry: Any | None,
+    provider: Any | None,
+    tool_results_history: list[dict[str, Any]] | None = None,
+    model_name: str | None = None,
+    max_actions: int = 4,
+) -> tuple[list[PlannedAction], str]:
+    """Propone le prossime azioni usando tool calling nativo Ollama con fallback JSON validato.
+
+    Non auto-autorizza MAI permessi: restituisce solo ``PlannedAction`` validate
+    contro il registro reale, pronte per passare da ``ToolExecutionEngine`` -> ``PermissionManager``.
+    """
+    if registry is None or provider is None or not hasattr(provider, "generate"):
+        return [], "unavailable"
+
+    schemas = build_ollama_tool_schemas(registry)
+    if not schemas:
+        return [], "empty_registry"
+    valid_names = {s["function"]["name"] for s in schemas}
+
+    # Verifica capacità reali del modello se supportato dal provider.
+    use_native_tools = False
+    show_fn = getattr(provider, "show_model", None)
+    if callable(show_fn):
+        try:
+            caps = await show_fn(model_name or getattr(provider, "default_model", ""))
+            use_native_tools = bool(getattr(caps, "supports_tools", False))
+        except Exception:
+            use_native_tools = False
+
+    history_block = ""
+    if tool_results_history:
+        history_block = "\n\nEsiti tool già eseguiti:\n" + json.dumps(tool_results_history[-6:], ensure_ascii=False)[:2200]
+
+    # 1) Percorso primario: native Ollama `tools` / `tool_calls`.
+    if use_native_tools:
+        try:
+            from app.providers.base import GenerationRequest, ProviderMessage
+
+            req = GenerationRequest(
+                model=model_name,
+                temperature=0.0,
+                tools=schemas,
+                messages=[
+                    ProviderMessage(
+                        role="system",
+                        content=(
+                            "Sei il planner operativo di JARVIS. Chiama SOLO i tool necessari dal catalogo fornito "
+                            "per soddisfare la richiesta reale dell'utente. Non inventare tool o permessi."
+                        ),
+                    ),
+                    ProviderMessage(role="user", content=f"Richiesta: {goal_text.strip()[:700]}{history_block}"),
+                ],
+            )
+            gen = await provider.generate(req)
+            raw_calls = tuple(getattr(gen, "tool_calls", ()) or ())
+            if raw_calls:
+                planned: list[PlannedAction] = []
+                for tc in raw_calls[:max_actions]:
+                    tname = str(getattr(tc, "name", "") or "").strip().lower()
+                    targs = dict(getattr(tc, "arguments", {}) or {})
+                    if tname not in valid_names:
+                        continue
+                    adapter = registry.get(tname)
+                    if adapter is None:
+                        continue
+                    try:
+                        adapter.validate_args(targs)
+                    except Exception:
+                        continue
+                    planned.append(
+                        PlannedAction(
+                            tool=tname,
+                            args=targs,
+                            reason=f"Tool call nativo ({tname})",
+                            source="native_tool_call",
+                        )
+                    )
+                if planned:
+                    return planned, "native_tool_calls"
+        except Exception:
+            pass
+
+    # 2) Fallback controllato e validato: JSON strutturato (format="json").
+    reasoner = UniversalComputerReasoner(max_actions=max_actions)
+    fallback_actions = await reasoner.plan_goal(
+        goal_text + history_block,
+        registry=registry,
+        provider=provider,
+        max_actions=max_actions,
+        force=True,
+    )
+    return fallback_actions, "json_fallback" if fallback_actions else "no_action"
+
+
+def _build_generation_request(system_prompt: str, user_prompt: str, *, response_format: str | None = "json") -> Any:
     """Costruisce una GenerationRequest compatibile con ModelProvider senza hard-fail nei test isolati."""
     try:
         from app.providers.base import GenerationRequest, ProviderMessage
@@ -1144,6 +1283,7 @@ def _build_generation_request(system_prompt: str, user_prompt: str) -> Any:
                 ProviderMessage(role="user", content=user_prompt),
             ],
             temperature=0.0,
+            response_format=response_format,
         )
     except Exception:
         from types import SimpleNamespace
@@ -1157,6 +1297,8 @@ def _build_generation_request(system_prompt: str, user_prompt: str) -> Any:
             conversation_id=None,
             temperature=0.0,
             num_ctx=None,
+            tools=None,
+            response_format=response_format,
         )
 
 

@@ -76,47 +76,52 @@ async def web_status(request: Request) -> dict[str, Any]:
     }
 
 
+def sync_internet_policies(pm: PermissionManager, enabled: bool, *, actor: str = "user_ui") -> None:
+    """Sincronizza in modo atomico internet_enabled con le policy persistenti pol:web e pol:browser."""
+    pm.configure(internet_enabled=enabled)
+    if enabled:
+        pm.update_policy(
+            scope="web",
+            decision="allow",
+            requires_confirmation=False,
+            description="Accesso web HTTPS controllato (abilitato dall'utente).",
+            actor=actor,
+            tainted=False,
+        )
+        pm.update_policy(
+            scope="browser",
+            decision="ask",
+            requires_confirmation=True,
+            description="Browser (isolato o CDP opt-in; richiede conferma per azioni interattive).",
+            actor=actor,
+            tainted=False,
+        )
+    else:
+        pm.update_policy(
+            scope="web",
+            decision="deny",
+            requires_confirmation=True,
+            description="Accesso web (disabilitato per default).",
+            actor=actor,
+            tainted=False,
+        )
+        pm.update_policy(
+            scope="browser",
+            decision="deny",
+            requires_confirmation=True,
+            description="Browser (disabilitato per default).",
+            actor=actor,
+            tainted=False,
+        )
+
+
 @router.put("/internet")
 async def set_internet_enabled(payload: InternetToggleRequest, request: Request) -> dict[str, Any]:
     pm, ks, _fetcher, searcher, browser = _deps(request)
     enabled = bool(payload.enabled)
-    pm.configure(internet_enabled=enabled)
     try:
-        if enabled:
-            # Sblocca web.search/web.fetch controllati; browser interattivo (click/fill/download) resta HIGH.
-            pm.update_policy(
-                scope="web",
-                decision="allow",
-                requires_confirmation=False,
-                description="Accesso web HTTPS controllato (abilitato dall'utente).",
-                actor="user_ui",
-                tainted=False,
-            )
-            pm.update_policy(
-                scope="browser",
-                decision="ask",
-                requires_confirmation=True,
-                description="Browser isolato (richiede conferma per azioni interattive).",
-                actor="user_ui",
-                tainted=False,
-            )
-        else:
-            pm.update_policy(
-                scope="web",
-                decision="deny",
-                requires_confirmation=True,
-                description="Accesso web (disabilitato per default).",
-                actor="user_ui",
-                tainted=False,
-            )
-            pm.update_policy(
-                scope="browser",
-                decision="deny",
-                requires_confirmation=True,
-                description="Browser isolato (disabilitato per default).",
-                actor="user_ui",
-                tainted=False,
-            )
+        sync_internet_policies(pm, enabled, actor="user_ui")
+        if not enabled:
             await browser.close()
     except Exception:
         pass
@@ -427,6 +432,37 @@ async def browser_download(payload: BrowserDownloadRequest, request: Request) ->
             "violation_code": ev.violation_code,
         }
     return await browser.download(selector=payload.selector, timeout_ms=payload.timeout_ms)
+
+
+class BrowserCdpConnectRequest(BaseModel):
+    endpoint_url: str = Field(default="http://127.0.0.1:9222", min_length=10, max_length=160)
+    user_opt_in: bool = Field(default=False)
+
+
+@router.get("/browser/cdp/status")
+async def browser_cdp_status(request: Request) -> dict[str, Any]:
+    _pm, _ks, _fetcher, _searcher, browser = _deps(request)
+    return browser.cdp_status()
+
+
+@router.post("/browser/cdp/connect")
+async def browser_cdp_connect(payload: BrowserCdpConnectRequest, request: Request) -> dict[str, Any]:
+    _pm, ks, _fetcher, _searcher, browser = _deps(request)
+    if ks.is_active:
+        return {"ok": False, "status": "kill_switch_active", "error": "Kill Switch globale attivo."}
+    if not payload.user_opt_in:
+        return {
+            "ok": False,
+            "status": "opt_in_required",
+            "error": "Per collegare il tuo browser personale via CDP è richiesta conferma esplicita (user_opt_in=true).",
+        }
+    return await browser.connect_cdp(payload.endpoint_url)
+
+
+@router.post("/browser/cdp/disconnect")
+async def browser_cdp_disconnect(request: Request) -> dict[str, Any]:
+    _pm, _ks, _fetcher, _searcher, browser = _deps(request)
+    return await browser.disconnect_cdp()
 
 
 @router.post("/browser/close")

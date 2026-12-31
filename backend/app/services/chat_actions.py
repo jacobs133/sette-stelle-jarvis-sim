@@ -138,7 +138,16 @@ _SPOTIFY_NOW_PLAYING_RE = re.compile(
     r"\b(?:che\s+(?:canzone|brano)\s+(?:sta\s+andando|è\s+in\s+riproduzione|sto\s+ascoltando)|cosa\s+(?:sta\s+suonando|sto\s+ascoltando)|now\s+playing)\b",
     re.IGNORECASE,
 )
-_SCREEN_READ_RE = re.compile(r"\b(?:cosa\s+c['’]è\s+sullo\s+schermo|cosa\s+ce\s+sullo\s+schermo|quale\s+finestra\s+è\s+attiva|finestra\s+attiva|leggi\s+lo\s+schermo)\b", re.IGNORECASE)
+_SCREEN_READ_RE = re.compile(
+    r"\b(?:cosa\s+c['’]è\s+sullo\s+schermo|cosa\s+ce\s+sullo\s+schermo|quale\s+finestra\s+è\s+attiva|"
+    r"finestra\s+attiva|leggi\s+lo\s+schermo|cosa\s+(?:sto|stiamo|vedi|appare|compare)\s+(?:guardando|vedendo|sullo?\s+schermo|qui|ora)|"
+    r"(?:guarda|osserva|vedi|descrivi|descrivimi|analizza|controlla)\s+(?:lo\s+schermo|la\s+schermata|questa\s+finestra|la\s+finestra|cosa\s+sta\s+succedendo|l'errore|questo\s+errore|questo\s+messaggio|questo\s+pulsante|questo\s+bottone|questo\s+tasto|questo\s+elemento|questo\s+campo|questa\s+icona|questo\s+popup|questo\s+avviso|questa\s+dialog|il\s+desktop)|"
+    r"(?:che|quale)\s+(?:errore|messaggio|finestra|popup|avviso)\s+(?:[eè]\s+compars[oa]|compare|vedi|appare|mi\s+[eè]\s+uscit[oa])|"
+    r"dove\s+(?:devo|dovrei|posso)\s+cliccare|"
+    r"cos'[eè]\s+(?:questo|questa)\s+(?:errore|finestra|schermata|pulsante|bottone|icona|avviso|popup)|"
+    r"look\s+at\s+(?:the|my)\s+screen|what(?:'s| is)\s+on\s+(?:the|my)\s+screen|describe\s+this\s+window|where\s+should\s+i\s+click)\b",
+    re.IGNORECASE,
+)
 _FIND_DUPLICATES_RE = re.compile(r"\btrova\s+(?:i\s+)?file\s+duplicati(?:\s+(?:su|sul|in|nel|nella)\s+(desktop|documenti|download|progetto\s+jarvis))?", re.IGNORECASE)
 _ORGANIZE_FILES_RE = re.compile(r"\borganizza\s+(?:i\s+)?file(?:\s+(?:su|sul|sulla|in|nel|nella)\s+(desktop|documenti|download|progetto\s+jarvis))?", re.IGNORECASE)
 
@@ -321,6 +330,7 @@ class ChatActionBridge:
         perception_engine: Any | None = None,
         app_adapters: Any | None = None,
         experience_store: Any | None = None,
+        orchestrator: Any | None = None,
     ) -> None:
         self._tool_engine = tool_engine
         self._pm = permission_manager
@@ -334,9 +344,71 @@ class ChatActionBridge:
         self._perception = perception_engine
         self._app_adapters = app_adapters
         self._experiences = experience_store
+        self._orchestrator = orchestrator
 
     def attach_experience_store(self, experience_store: Any | None) -> None:
         self._experiences = experience_store
+
+    def attach_orchestrator(self, orchestrator: Any | None) -> None:
+        self._orchestrator = orchestrator
+
+    def _map_canonical_task_status(self, ctx: ChatActionContext) -> str:
+        ov = ctx.overall_status
+        mapping = {
+            "succeeded": "succeeded",
+            "partial": "partially_completed",
+            "awaiting_approval": "awaiting_permission",
+            "cancelled": "cancelled",
+            "unavailable": "needs_review",
+            "impossible": "failed",
+            "failed": "failed",
+        }
+        return mapping.get(ov, "needs_review")
+
+    def _sync_orchestrator_task(self, *, goal_text: str, conversation_id: str, ctx: ChatActionContext) -> str | None:
+        """Persiste nel TaskOrchestrator l'esecuzione reale multi-tool avviata dalla chat/voce."""
+        orch = self._orchestrator
+        if orch is None or not ctx.outcomes:
+            return None
+        try:
+            canonical_status = self._map_canonical_task_status(ctx)
+            # Mappa verso gli stati supportati dallo schema SQLite persistente di TaskOrchestrator.
+            ops_status = {
+                "succeeded": "completed",
+                "awaiting_permission": "waiting_approval",
+                "partially_completed": "partially_completed",
+                "needs_review": "needs_review",
+                "failed": "failed",
+                "cancelled": "cancelled",
+            }.get(canonical_status, "needs_review")
+            steps = [
+                {
+                    "seq": idx,
+                    "agent_id": "system",
+                    "description": f"{o.tool}: {o.status}",
+                    "tool_name": o.tool,
+                    "args": o.args,
+                    "idempotent": True,
+                }
+                for idx, o in enumerate(ctx.outcomes[:12], start=1)
+            ]
+            created = orch.create_task(
+                title=goal_text.strip()[:120],
+                goal=goal_text.strip()[:2000],
+                origin="chat",
+                conversation_id=conversation_id,
+                steps=steps,
+            )
+            task_id = str(created["task"]["id"])
+            summary = "; ".join(f"{o.tool}={o.status}" for o in ctx.outcomes[:6])
+            orch._ops.update_task(
+                task_id,
+                status=ops_status,
+                result_summary=f"[{canonical_status}] {summary}"[:600],
+            )
+            return task_id
+        except Exception:
+            return None
 
     def _record_learning_outcome(
         self,
@@ -769,11 +841,11 @@ class ChatActionBridge:
             outcome = self._record_outcome(ctx, "os.app_action", bs_args, res)
             if outcome.status == "succeeded" and outcome.verified:
                 ctx.blocks.append(
-                    f"Azione PC completata: `os.app_action({browser_app}, search, {search_term})` -> {res.summary}."
+                    f"Azione PC completata e verificata: `os.app_action({browser_app}, search, {search_term})` -> {res.summary}."
                 )
             elif outcome.status == "partially_completed":
                 ctx.blocks.append(
-                    f"Browser {browser_app} avviato su '{search_term}' (risultati NON letti direttamente): {outcome.evidence or res.summary}."
+                    f"Browser {browser_app} avviato su '{search_term}' (contenuto pagina non letto direttamente via CDP): {outcome.evidence or res.summary}."
                 )
             elif outcome.status == "awaiting_approval":
                 ctx.blocks.append(
@@ -785,6 +857,55 @@ class ChatActionBridge:
                 ctx.blocks.append(
                     f"Ricerca su {browser_app} per '{search_term}' non eseguita ({outcome.status}): {res.error or res.summary}{extra}"
                 )
+
+            # Se il browser non era collegato via CDP verificato, esegue comunque una ricerca web reale (se autorizzata)
+            # per restituire risultati verificati con fonti anziché fermarsi al lancio cieco della scheda.
+            if (
+                not (outcome.status == "succeeded" and outcome.verified)
+                and self._searcher is not None
+                and self._pm is not None
+                and bool(getattr(self._pm, "internet_enabled", False))
+            ):
+                web_ev = self._pm.evaluate(
+                    PermissionRequest(
+                        operation="web.search",
+                        target_summary=search_term[:200],
+                        actor=direct_actor,
+                        agent_id="research",
+                        task_id=task_tag,
+                        create_approval_if_needed=False,
+                    )
+                )
+                if web_ev.allowed:
+                    try:
+                        sres = await self._searcher.search(search_term, limit=5, language="it")
+                        if sres.get("ok") and sres.get("results"):
+                            ctx.tainted = True
+                            if "web" not in ctx.taint_sources:
+                                ctx.taint_sources.append("web")
+                            items = [
+                                f"- {r.get('title', 'Risultato')}: {r.get('url', '')} — {str(r.get('snippet', ''))[:180]}"
+                                for r in sres["results"][:5]
+                                if isinstance(r, dict)
+                            ]
+                            ctx.blocks.append(
+                                f"Risultati web verificati per '{search_term}' (fonte: {sres.get('provider', 'web')}):\n"
+                                + "\n".join(items)
+                            )
+                            ctx.outcomes.append(
+                                ExecutionOutcome(
+                                    tool="web.search",
+                                    args={"query": search_term},
+                                    status="succeeded",
+                                    stage="result_observed",
+                                    verified=True,
+                                    evidence=f"{len(items)} risultati reali ottenuti",
+                                    summary=f"Ricerca web completata ({len(items)} fonti).",
+                                )
+                            )
+                            ctx.executed_tools.append("web.search")
+                    except Exception:
+                        pass
 
         # 6. Apertura applicazione dinamica (os.open_app — esecuzione diretta per richieste umane non-tainted)
         target_app = _extract_open_app(text) if (browser_search is None and explorer_folder is None) else None
@@ -866,7 +987,7 @@ class ChatActionBridge:
                 res = await self._tool_engine.invoke(
                     "fs.mkdir",
                     mk_args,
-                    actor="chat",
+                    actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Richiesta utente di creare la cartella '{folder_name}'.",
@@ -946,7 +1067,7 @@ class ChatActionBridge:
                 res = await self._tool_engine.invoke(
                     "fs.list",
                     lp_args,
-                    actor="chat",
+                    actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason="Richiesta esplicita utente di elencare una cartella.",
@@ -961,7 +1082,7 @@ class ChatActionBridge:
                 res = await self._tool_engine.invoke(
                     "fs.read",
                     rp_args,
-                    actor="chat",
+                    actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason="Richiesta esplicita utente di leggere un file.",
@@ -1217,20 +1338,31 @@ class ChatActionBridge:
             else:
                 ctx.blocks.append(f"Spotify non eseguito ({v_status}): {res.error or res.summary}")
 
-        # 15. Comprensione schermo / finestra attiva / OCR locale (os.screen_read — LOW)
+        # 15. Comprensione schermo / finestra attiva / OCR + Vision multimodale locale (os.screen_read — LOW)
         if (_SCREEN_READ_RE.search(text) or ocr_requested) and self._tool_engine is not None:
-            scr_args = {"include_ocr": ocr_requested}
+            want_vision = bool(
+                ocr_requested
+                or re.search(
+                    r"\b(guarda|osserva|vedi|descriv|errore|messaggio|popup|avviso|cliccare|succedendo|guardando|vedendo|schermo|finestra)\b",
+                    text,
+                    re.IGNORECASE,
+                )
+            )
+            scr_args: dict[str, Any] = {
+                "include_ocr": bool(ocr_requested or want_vision),
+                "describe_query": text[:300] if want_vision else "",
+            }
             res = await self._tool_engine.invoke(
                 "os.screen_read",
                 scr_args,
                 actor=direct_actor,
                 agent_id="system",
                 task_id=task_tag,
-                reason="Richiesta utente di lettura della finestra attiva/schermo.",
+                reason="Richiesta utente di osservazione visiva della finestra attiva/schermo.",
             )
             outcome = self._record_outcome(ctx, "os.screen_read", scr_args, res)
             if outcome.status == "succeeded" and res.ok:
-                ctx.blocks.append(f"Schermo rilevato ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)}")
+                ctx.blocks.append(f"Schermo rilevato ({res.summary}):\n{json.dumps(res.data, ensure_ascii=False)[:4000]}")
             else:
                 ctx.blocks.append(f"Lettura schermo non disponibile ({outcome.status}): {res.error or res.summary}")
 
@@ -1269,7 +1401,7 @@ class ChatActionBridge:
                 res = await self._tool_engine.invoke(
                     "fs.find_duplicates",
                     dup_args,
-                    actor="chat",
+                    actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Ricerca duplicati SHA-256 in '{base_dir}'.",
@@ -1294,7 +1426,7 @@ class ChatActionBridge:
                 res = await self._tool_engine.invoke(
                     "fs.organize",
                     org_args,
-                    actor="chat",
+                    actor=direct_actor,
                     agent_id="personal_assistant",
                     task_id=task_tag,
                     reason=f"Anteprima organizzazione file in '{base_dir}'.",
@@ -1404,5 +1536,29 @@ class ChatActionBridge:
 
         for recorded in ctx.outcomes:
             self._record_learning_outcome(goal_text=text, outcome=recorded)
+
+        if ctx.outcomes:
+            orch_task_id = self._sync_orchestrator_task(
+                goal_text=text,
+                conversation_id=conversation_id,
+                ctx=ctx,
+            )
+            try:
+                from app.observability.tracing import record_trace_event
+
+                record_trace_event(
+                    event_type="verification",
+                    component="chat_actions",
+                    task_id=orch_task_id or task_tag,
+                    status=self._map_canonical_task_status(ctx),
+                    summary=f"Esito azioni chat: {ctx.overall_status} ({len(ctx.outcomes)} tool)",
+                    data={
+                        "overall_status": ctx.overall_status,
+                        "tools": list(ctx.executed_tools),
+                        "orchestrator_task_id": orch_task_id,
+                    },
+                )
+            except Exception:
+                pass
 
         return ctx

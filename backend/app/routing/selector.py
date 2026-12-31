@@ -275,7 +275,15 @@ class ModelSelectionEngine:
                     stickiness = max(stickiness, round(config.stickiness_margin * 0.75, 4))
 
             disqualified = fits_ram is False and len(usable) > 1
-            total = round(base_total + stickiness - (0.5 if disqualified else 0.0), 4)
+            vision_bonus = 0.0
+            if task.requires_vision:
+                if model.multimodal:
+                    vision_bonus = 0.45
+                else:
+                    vision_bonus = -0.35
+                    if not h_note:
+                        h_note = "senza supporto vision"
+            total = round(base_total + stickiness + vision_bonus - (0.5 if disqualified else 0.0), 4)
 
             scored_pairs.append(
                 (
