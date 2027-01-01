@@ -460,54 +460,58 @@ class TestOrchestratorAndChatContractsV060(unittest.TestCase):
             tmp_path = Path(tmp)
             ops = OperationsStore(data_dir=tmp_path)
             exp = ExperienceStore(db_path=tmp_path / "experience.db")
-            audit = AuditService(ops_store=ops)
-            ks = KillSwitchController(audit=audit)
-            perm = PermissionManager(
-                ops_store=ops,
-                audit=audit,
-                path_guard=PathGuard(allowed_roots=[str(tmp_path)]),
-            )
-            registry = _build_52_tool_registry()
-            engine = ToolExecutionEngine(
-                registry=registry,
-                permission_manager=perm,
-                kill_switch=ks,
-                audit=audit,
-                ops_store=ops,
-            )
-            orch = TaskOrchestrator(
-                ops_store=ops,
-                tool_engine=engine,
-                kill_switch=ks,
-                audit=audit,
-                experience_store=exp,
-            )
+            try:
+                audit = AuditService(ops_store=ops)
+                ks = KillSwitchController(audit=audit)
+                perm = PermissionManager(
+                    ops_store=ops,
+                    audit=audit,
+                    path_guard=PathGuard(allowed_roots=[str(tmp_path)]),
+                )
+                registry = _build_52_tool_registry()
+                engine = ToolExecutionEngine(
+                    registry=registry,
+                    permission_manager=perm,
+                    kill_switch=ks,
+                    audit=audit,
+                    ops_store=ops,
+                )
+                orch = TaskOrchestrator(
+                    ops_store=ops,
+                    tool_engine=engine,
+                    kill_switch=ks,
+                    audit=audit,
+                    experience_store=exp,
+                )
 
-            task_id = orch.begin_live_task(title="Ricerca meteo", goal="Apri Chrome e cerca meteo")
-            self.assertIsNotNone(task_id)
-            assert task_id is not None
+                task_id = orch.begin_live_task(title="Ricerca meteo", goal="Apri Chrome e cerca meteo")
+                self.assertIsNotNone(task_id)
+                assert task_id is not None
 
-            step_id = orch.record_live_step(
-                task_id,
-                seq=1,
-                tool_name="web.search",
-                args={"query": "meteo domani"},
-                status="succeeded",
-                evidence="3 risultati reali ottenuti",
-            )
-            self.assertIsNotNone(step_id)
-            final = orch.finalize_live_task(
-                task_id,
-                status="completed",
-                result_summary="Ricerca completata",
-            )
-            self.assertIsNotNone(final)
-            assert final is not None
-            self.assertEqual(final["status"], "completed")
+                step_id = orch.record_live_step(
+                    task_id,
+                    seq=1,
+                    tool_name="web.search",
+                    args={"query": "meteo domani"},
+                    status="succeeded",
+                    evidence="3 risultati reali ottenuti",
+                )
+                self.assertIsNotNone(step_id)
+                final = orch.finalize_live_task(
+                    task_id,
+                    status="completed",
+                    result_summary="Ricerca completata",
+                )
+                self.assertIsNotNone(final)
+                assert final is not None
+                self.assertEqual(final["status"], "completed")
 
-            hints, avoided = orch.get_experience_guidance("cerca meteo", ["web.search"])
-            self.assertIsInstance(hints, str)
-            self.assertIsInstance(avoided, list)
+                hints, avoided = orch.get_experience_guidance("cerca meteo", ["web.search"])
+                self.assertIsInstance(hints, str)
+                self.assertIsInstance(avoided, list)
+            finally:
+                exp.close()
+                ops.close()
 
     @unittest.skipUnless(HAS_PYDANTIC, "pydantic non installato in questo ambiente Python")
     def test_chat_request_images_validation(self) -> None:
@@ -627,107 +631,110 @@ class TestOrchestratorAndChatContractsV060(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             ops = OperationsStore(data_dir=tmp_path)
-            audit = AuditService(ops_store=ops)
-            ks = KillSwitchController(audit=audit)
-            perm = PermissionManager(
-                ops_store=ops,
-                audit=audit,
-                path_guard=PathGuard(allowed_roots=[str(tmp_path)]),
-            )
-            registry = _build_52_tool_registry()
-            engine = ToolExecutionEngine(
-                registry=registry,
-                permission_manager=perm,
-                kill_switch=ks,
-                audit=audit,
-                ops_store=ops,
-            )
-
-            seen_messages: list[list[Any]] = []
-            turn = {"n": 0}
-
-            class _MultiTurnFakeProvider:
-                name = "fake-ollama"
-                default_model = "qwen2.5:14b"
-
-                async def show_model(self, model_name: str) -> Any:
-                    return SimpleNamespace(supports_tools=True, supports_vision=False)
-
-                def stream_events(self, gen_req: Any) -> Any:
-                    seen_messages.append(list(gen_req.messages))
-                    turn["n"] += 1
-                    current = turn["n"]
-
-                    async def _gen() -> Any:
-                        if current == 1:
-                            yield ProviderStreamEvent(
-                                kind="tool_calls",
-                                tool_calls=(
-                                    ProviderToolCall(
-                                        name="tools.discover",
-                                        arguments={"query": "ricordo memoria"},
-                                        call_id="c1",
-                                    ),
-                                ),
-                            )
-                        elif current == 2:
-                            yield ProviderStreamEvent(
-                                kind="tool_calls",
-                                tool_calls=(
-                                    ProviderToolCall(
-                                        name="memory.search",
-                                        arguments={"query": "compleanno"},
-                                        call_id="c2",
-                                    ),
-                                ),
-                            )
-                        else:
-                            yield ProviderStreamEvent(kind="text", text="Ho trovato il ricordo richiesto.")
-                        yield ProviderStreamEvent(kind="done", model="qwen2.5:14b")
-
-                    return _gen()
-
-            svc = ChatService(
-                provider=_MultiTurnFakeProvider(),  # type: ignore[arg-type]
-                settings=Settings(JARVIS_DATA_DIR=tmp),
-                memory_manager=NoOpMemoryManager(),
-            )
-            svc.attach_action_bridge(SimpleNamespace(_tool_engine=engine, _registry=registry, _ks=ks, _orchestrator=None))
-
-            req = ChatRequest(message="Cerca nei miei ricordi il compleanno")
-            mem_ctx = MemoryContext(items=())
-            block, _ctx, called = asyncio.run(
-                svc._run_native_tool_agent_loop(
-                    request=req,
-                    conversation_id="conv-v061",
-                    memory_context=mem_ctx,
-                    selected_model="qwen2.5:14b",
-                    action_context_block="",
-                    action_ctx=None,
+            try:
+                audit = AuditService(ops_store=ops)
+                ks = KillSwitchController(audit=audit)
+                perm = PermissionManager(
+                    ops_store=ops,
+                    audit=audit,
+                    path_guard=PathGuard(allowed_roots=[str(tmp_path)]),
                 )
-            )
-            self.assertTrue(called)
-            self.assertGreaterEqual(len(seen_messages), 2)
-            # Il risultato della tool discovery (memory.search) deve rientrare come ruolo tool al modello
-            roles_turn2 = [m.role for m in seen_messages[1]]
-            self.assertIn("tool", roles_turn2)
-            self.assertIn("memory.search", block)
-
-            # Kill Switch deve interrompere immediatamente il loop senza eseguire ulteriori tool
-            asyncio.run(ks.trigger(reason="test_stop", actor="user"))
-            turn_before = turn["n"]
-            _b2, _c2, called2 = asyncio.run(
-                svc._run_native_tool_agent_loop(
-                    request=req,
-                    conversation_id="conv-v061-ks",
-                    memory_context=mem_ctx,
-                    selected_model="qwen2.5:14b",
-                    action_context_block="",
-                    action_ctx=None,
+                registry = _build_52_tool_registry()
+                engine = ToolExecutionEngine(
+                    registry=registry,
+                    permission_manager=perm,
+                    kill_switch=ks,
+                    audit=audit,
+                    ops_store=ops,
                 )
-            )
-            self.assertFalse(called2)
-            self.assertEqual(turn["n"], turn_before)
+
+                seen_messages: list[list[Any]] = []
+                turn = {"n": 0}
+
+                class _MultiTurnFakeProvider:
+                    name = "fake-ollama"
+                    default_model = "qwen2.5:14b"
+
+                    async def show_model(self, model_name: str) -> Any:
+                        return SimpleNamespace(supports_tools=True, supports_vision=False)
+
+                    def stream_events(self, gen_req: Any) -> Any:
+                        seen_messages.append(list(gen_req.messages))
+                        turn["n"] += 1
+                        current = turn["n"]
+
+                        async def _gen() -> Any:
+                            if current == 1:
+                                yield ProviderStreamEvent(
+                                    kind="tool_calls",
+                                    tool_calls=(
+                                        ProviderToolCall(
+                                            name="tools.discover",
+                                            arguments={"query": "ricordo memoria"},
+                                            call_id="c1",
+                                        ),
+                                    ),
+                                )
+                            elif current == 2:
+                                yield ProviderStreamEvent(
+                                    kind="tool_calls",
+                                    tool_calls=(
+                                        ProviderToolCall(
+                                            name="memory.search",
+                                            arguments={"query": "compleanno"},
+                                            call_id="c2",
+                                        ),
+                                    ),
+                                )
+                            else:
+                                yield ProviderStreamEvent(kind="text", text="Ho trovato il ricordo richiesto.")
+                            yield ProviderStreamEvent(kind="done", model="qwen2.5:14b")
+
+                        return _gen()
+
+                svc = ChatService(
+                    provider=_MultiTurnFakeProvider(),  # type: ignore[arg-type]
+                    settings=Settings(JARVIS_DATA_DIR=tmp),
+                    memory_manager=NoOpMemoryManager(),
+                )
+                svc.attach_action_bridge(SimpleNamespace(_tool_engine=engine, _registry=registry, _ks=ks, _orchestrator=None))
+
+                req = ChatRequest(message="Cerca nei miei ricordi il compleanno")
+                mem_ctx = MemoryContext(items=())
+                block, _ctx, called = asyncio.run(
+                    svc._run_native_tool_agent_loop(
+                        request=req,
+                        conversation_id="conv-v061",
+                        memory_context=mem_ctx,
+                        selected_model="qwen2.5:14b",
+                        action_context_block="",
+                        action_ctx=None,
+                    )
+                )
+                self.assertTrue(called)
+                self.assertGreaterEqual(len(seen_messages), 2)
+                # Il risultato della tool discovery (memory.search) deve rientrare come ruolo tool al modello
+                roles_turn2 = [m.role for m in seen_messages[1]]
+                self.assertIn("tool", roles_turn2)
+                self.assertIn("memory.search", block)
+
+                # Kill Switch deve interrompere immediatamente il loop senza eseguire ulteriori tool
+                asyncio.run(ks.trigger(reason="test_stop", actor="user"))
+                turn_before = turn["n"]
+                _b2, _c2, called2 = asyncio.run(
+                    svc._run_native_tool_agent_loop(
+                        request=req,
+                        conversation_id="conv-v061-ks",
+                        memory_context=mem_ctx,
+                        selected_model="qwen2.5:14b",
+                        action_context_block="",
+                        action_ctx=None,
+                    )
+                )
+                self.assertFalse(called2)
+                self.assertEqual(turn["n"], turn_before)
+            finally:
+                ops.close()
 
 
 class TestVersionAndPackagingCoherenceV060(unittest.TestCase):
