@@ -34,13 +34,29 @@ hidden_imports += [
     "uvicorn.lifespan.on",
     "anyio._backends._asyncio",
     "sqlite3",
+    "ctypes.wintypes",
+    "pydantic_settings",
+    "pydantic_core",
+    "httpx",
+    "httpcore",
+    "h11",
+    "psutil",
+    "app.api.v1.diagnostics_api",
+    "app.services.universal_computer",
+    "app.tools.computer_perception",
+    "app.tools.computer_autonomy",
+    "app.tools.screen_capture",
+    "app.tools.ui_automation_tool",
+    "app.agents.orchestrator",
+    "app.memory.experience_store",
 ]
 
 binaries = []
 datas = []
 
-# Raccoglie in modo condizionale i motori vocali, vision/OCR e browser isolato se installati nell'ambiente di build.
+# Raccoglie in modo condizionale i motori vocali, vision/OCR, browser isolato e certificati TLS se installati.
 for pkg in (
+    "certifi",
     "faster_whisper",
     "ctranslate2",
     "onnxruntime",

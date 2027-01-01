@@ -16,6 +16,7 @@ import {
   type PersistentTaskDto,
 } from "@/lib/jarvis/autonomy-api";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { JARVIS_APP_VERSION } from "@/lib/jarvis/version";
 import { PageHeading, Badge } from "./shared";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -160,7 +161,7 @@ export function TasksPage() {
   return (
     <div className="page">
       <PageHeading
-        eyebrow="ORCHESTRAZIONE PERSISTENTE · v0.6.0"
+        eyebrow={`ORCHESTRAZIONE PERSISTENTE · v${JARVIS_APP_VERSION}`}
         title="Attività"
         description="Task reali salvati in operations.db con avanzamento percentuale, modelli utilizzati, verifiche e collaborazione tra specialisti."
       />

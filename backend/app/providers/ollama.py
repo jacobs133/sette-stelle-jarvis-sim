@@ -642,16 +642,23 @@ class OllamaProvider(ModelProvider):
         return _event_stream()
 
     def stream(self, request: GenerationRequest) -> AsyncIterator[str]:
+        inner = self.stream_events(request)
+
         async def _text_only() -> AsyncIterator[str]:
             emitted = False
             saw_tool_calls = False
-            async for ev in self.stream_events(request):
-                if ev.kind == "text" and ev.text:
-                    emitted = True
-                    yield ev.text
-                elif ev.kind == "tool_calls" and ev.tool_calls:
-                    saw_tool_calls = True
-            if not emitted and saw_tool_calls:
-                return
+            try:
+                async for ev in inner:
+                    if ev.kind == "text" and ev.text:
+                        emitted = True
+                        yield ev.text
+                    elif ev.kind == "tool_calls" and ev.tool_calls:
+                        saw_tool_calls = True
+                if not emitted and saw_tool_calls:
+                    return
+            finally:
+                aclose = getattr(inner, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
         return _text_only()

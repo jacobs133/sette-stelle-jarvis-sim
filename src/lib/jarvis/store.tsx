@@ -28,6 +28,7 @@ import {
   restartDesktopBackend,
   type DesktopRuntimeStatus,
 } from "./tauri-platform";
+import { JARVIS_APP_VERSION } from "./version";
 import { clearBackendSession, getBackendSessionInfo, setBackendSession } from "./session";
 import { connectJarvisEvents, type JarvisEventPayload } from "./events-api";
 import {
@@ -821,8 +822,19 @@ function useJarvisState() {
     [persistentTasks],
   );
 
+  const expectedAppVersion = desktopStatus?.appVersion ?? JARVIS_APP_VERSION;
+  const versionMismatch = useMemo(() => {
+    const bv = backendStatus.backendVersion?.trim();
+    if (!backendStatus.connected || !bv || bv === expectedAppVersion) return null;
+    return {
+      frontendVersion: expectedAppVersion,
+      backendVersion: bv,
+      message: `Disallineamento versione rilevato: frontend v${expectedAppVersion} vs backend attivo v${bv}. Riavvia l'applicazione o il backend locale per evitare incompatibilità.`,
+    };
+  }, [backendStatus.backendVersion, backendStatus.connected, expectedAppVersion]);
+
   const appUpdater = useAppUpdater(
-    desktopStatus?.appVersion ?? "0.6.0",
+    expectedAppVersion,
     desktopStatus?.updaterReady ?? false,
     desktopStatus !== null,
   );
@@ -856,6 +868,7 @@ function useJarvisState() {
     setCore,
     backendStatus,
     setBackendStatus,
+    versionMismatch,
     backendSessionReady,
     eventsConnected,
     lastEvent,

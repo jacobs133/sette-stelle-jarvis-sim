@@ -1,0 +1,1813 @@
+{
+  "artifact_name": "jarvis-0.6.1-source.zip",
+  "artifact_path": "exports/jarvis-0.6.1-source.zip",
+  "artifact_size_bytes": 1037440,
+  "artifact_sha256": "316fd68189ddaad635d7f9286cb9bd5f76e9ea4789712112c85971b90a17c82e",
+  "generated_at": "2027-01-01T15:20:21.016769+00:00",
+  "target_repository": "https://github.com/jacobs133/sette-stelle-jarvis-sim",
+  "project_version": "0.6.1",
+  "backend_version": "0.6.1",
+  "frontend_version": "0.6.1",
+  "tauri_version": "0.6.1",
+  "baseline_note": "No .git repository present in workspace; modified/new lists track v0.6.0 -> v0.6.1 changes applied in this session.",
+  "main_dependencies": {
+    "frontend": {
+      "react": "^19.2.0",
+      "vite": "8.1.7",
+      "vitest": "^4.1.12",
+      "tailwindcss": "^4.3.5",
+      "@tauri-apps/api": "^2.13.0",
+      "@tauri-apps/cli": null
+    },
+    "backend_core": [
+      "fastapi",
+      "uvicorn[standard]",
+      "pydantic",
+      "pydantic-settings",
+      "httpx",
+      "psutil"
+    ],
+    "backend_optional_extras": [
+      "desktop",
+      "voice",
+      "vision",
+      "browser",
+      "dev"
+    ]
+  },
+  "test_results": {
+    "backend_v060_core_engine_pytest": "20/20 passed (0 failed, 0 skipped) in isolated venv",
+    "backend_targeted_regressions_pytest": "2/2 passed (stream early aclose + duck-typed ChatRequest)",
+    "backend_ruff_F_E9": "passed (0 errors on modified files)",
+    "backend_packaging_py_compile": "passed (jarvis_backend.py, jarvis_backend.spec)",
+    "frontend_vitest": "11 test files, 38/38 passed",
+    "frontend_build_vite": "passed",
+    "frontend_eslint": "passed (0 errors, 11 pre-existing react-refresh warnings)",
+    "live_ollama_windows_tests": "not executed in Linux headless container (requires Windows 11 + Ollama)"
+  },
+  "exclusions": {
+    "dirs": [
+      ".git",
+      ".nitro",
+      ".output",
+      ".pytest_cache",
+      ".ruff_cache",
+      ".tanstack",
+      ".venv",
+      ".vinxi",
+      ".wrangler",
+      "__pycache__",
+      "build",
+      "dist",
+      "dist-ssr",
+      "exports",
+      "gen",
+      "node_modules",
+      "target"
+    ],
+    "dir_prefixes": [
+      "backend/dist",
+      "backend/build",
+      "backend/.venv",
+      "src-tauri/target",
+      "src-tauri/gen"
+    ],
+    "files": [
+      ".DS_Store",
+      ".dev.vars",
+      ".env",
+      ".env.local"
+    ],
+    "suffixes": [
+      ".pyc",
+      ".pyo",
+      ".pyd",
+      ".key",
+      ".pem",
+      ".pfx",
+      ".p12",
+      ".db",
+      ".sqlite",
+      ".sqlite3",
+      ".log",
+      ".jsonl",
+      ".local"
+    ]
+  },
+  "new_files_vs_0_6_0": [
+    "src/lib/jarvis/version.ts",
+    "scripts/verify-windows-runtime.ps1",
+    "docs/RELEASE_NOTES_v0.6.1.md"
+  ],
+  "modified_files_vs_0_6_0": [
+    "package.json",
+    "src-tauri/tauri.conf.json",
+    "src-tauri/Cargo.toml",
+    "backend/pyproject.toml",
+    "backend/app/__init__.py",
+    "backend/app/tools/registry.py",
+    "backend/app/providers/ollama.py",
+    "backend/app/services/chat.py",
+    "backend/app/api/v1/diagnostics_api.py",
+    "backend/packaging/jarvis_backend.spec",
+    "backend/tests/test_v060_core_engine.py",
+    ".github/workflows/windows-release.yml",
+    "scripts/bump-version.mjs",
+    "src/lib/jarvis/diagnostics-api.ts",
+    "src/lib/jarvis/store.tsx",
+    "src/components/jarvis/diagnostics-panel.tsx",
+    "src/components/jarvis/desktop-status-banner.tsx",
+    "src/components/jarvis/shell.tsx",
+    "src/components/jarvis/agents.tsx",
+    "src/components/jarvis/tasks.tsx"
+  ],
+  "total_files": 337,
+  "total_uncompressed_bytes": 3684910,
+  "files": [
+    {
+      "path": ".env.example",
+      "size_bytes": 20,
+      "sha256": "d3aeeb06ce1d3e6e34401e13cd13a958d3bb475e1bdcabe5b956cfd438545edd"
+    },
+    {
+      "path": ".gitignore",
+      "size_bytes": 571,
+      "sha256": "4dd0a10eb4c2408db2ae7e7f65a6806d3890eea5fd3a5376d22f3f63727b4a79"
+    },
+    {
+      "path": ".prettierignore",
+      "size_bytes": 92,
+      "sha256": "52c7c767ff0615eec4eb64cc71265877f7f423eb597d665b5e439f337c661a5a"
+    },
+    {
+      "path": ".prettierrc",
+      "size_bytes": 90,
+      "sha256": "1ed88d3b99eced8dc3b6f58f26645466dd1ceaca6c5a9b818531c941ac28e55b"
+    },
+    {
+      "path": "AGENTS.md",
+      "size_bytes": 2262,
+      "sha256": "084890769c065c127749aeb5602864f3dd90b3ecbc29db900d9e23c917b907ea"
+    },
+    {
+      "path": "IMPLEMENTATION_STATUS.md",
+      "size_bytes": 25869,
+      "sha256": "52b2c88ae8e56689f464315658c660a8df279ee8716bdb2a7c0c7064640969d4"
+    },
+    {
+      "path": "README.md",
+      "size_bytes": 897,
+      "sha256": "606b2f2194ec2186911a675ef8d6c5b44f6fa562984efd2b0c7d139ca939b685"
+    },
+    {
+      "path": "avvia-jarvis.bat",
+      "size_bytes": 4223,
+      "sha256": "15c4c5fd6020f3765af174454b20d2d81a6fd7aab9e8d39a8b416b770a4fca76"
+    },
+    {
+      "path": "bun.lock",
+      "size_bytes": 183525,
+      "sha256": "47fba30bf4a28c4722f8bb1a15a205069adc10964e35d52a1d3cb0a17d8161ca"
+    },
+    {
+      "path": "components.json",
+      "size_bytes": 443,
+      "sha256": "37c484818824d2521eee3367e7aa2c2abbd19635d8103d19734b6e24603d0292"
+    },
+    {
+      "path": "eslint.config.js",
+      "size_bytes": 1263,
+      "sha256": "84c88cc0f86e9747f7b73807c8c1e8409267eed47b5168a9e91ad5a177b37304"
+    },
+    {
+      "path": "metadata.json",
+      "size_bytes": 87,
+      "sha256": "3bef0785431946efa952358cd920263be5c449d3c7e4cfd23d12cd7e5cd16056"
+    },
+    {
+      "path": "package.json",
+      "size_bytes": 4016,
+      "sha256": "b0bcdd8256fe9c7b78c6b50b36827c3dc9de05ebe447860133f96138d8e87441"
+    },
+    {
+      "path": "roadmap.md",
+      "size_bytes": 587,
+      "sha256": "8faffffb188da86d061ab82d7e5e246d60a4e1d5d21c164ebe7b6f5520ab4e8c"
+    },
+    {
+      "path": "tsconfig.json",
+      "size_bytes": 882,
+      "sha256": "e86f30fcb44f4fe5aaa1138e6f432f0fc3c094d4d7ad36bcabfaf1db8ca96a0e"
+    },
+    {
+      "path": "vite.config.ts",
+      "size_bytes": 748,
+      "sha256": "5e02b3d37e0d134c8c1a0ad5f4dc2376da9ce69af31c7c8d0b17e67e7396bf55"
+    },
+    {
+      "path": "vite.standalone.config.ts",
+      "size_bytes": 633,
+      "sha256": "8db7cbd505239eefeba92f66b3bfa19dfcee3a03944afa11f220f621f55b3018"
+    },
+    {
+      "path": "vite.tauri.config.ts",
+      "size_bytes": 822,
+      "sha256": "268bb9d5156b38bf3ac1f2cb856d5ecf56a174abf77322116ad4c77b28a310ad"
+    },
+    {
+      "path": "vitest.config.ts",
+      "size_bytes": 396,
+      "sha256": "0158325852b8c6c2c4c9e2ae02196430b432a7f40772eb546e227ce16b9da97b"
+    },
+    {
+      "path": ".github/workflows/windows-release.yml",
+      "size_bytes": 18026,
+      "sha256": "59d4f70d0aac0f2d1b316db00efad3af568e52b21d4bc33165edc4563d9ecf97"
+    },
+    {
+      "path": ".lovable/project.json",
+      "size_bytes": 124,
+      "sha256": "99483fc63f1c3fe97d329c5de2779f4f67f1447146d34a69c13230db40bd42e4"
+    },
+    {
+      "path": "backend/.env.example",
+      "size_bytes": 1861,
+      "sha256": "879c034494d35733810479ea7e0a0d82613e4e14e528ac4ebe0ea4adcf4d474d"
+    },
+    {
+      "path": "backend/README.md",
+      "size_bytes": 3345,
+      "sha256": "4ebaf7f38c400679f0ea526e67e7f6895280adc2e89c9508a01e38e0b41d6c40"
+    },
+    {
+      "path": "backend/pyproject.toml",
+      "size_bytes": 1620,
+      "sha256": "57b6e6df5af96f3827f049180c8c619ab332d68f7f58e3a938796bab9d0145eb"
+    },
+    {
+      "path": "backend/app/__init__.py",
+      "size_bytes": 78,
+      "sha256": "4c48b6ea3069674e1a940caab608398b6be51a958fc1402643273cf2c447b9e0"
+    },
+    {
+      "path": "backend/app/config.py",
+      "size_bytes": 11931,
+      "sha256": "52cbbc77db78ae97affef6f6d01f441a9d495a5f9934defee6d0909ff34579b2"
+    },
+    {
+      "path": "backend/app/errors.py",
+      "size_bytes": 3547,
+      "sha256": "3c6a9bba06345ec2295b8ac37980239b57003914d9f0e98da4bf787d88040621"
+    },
+    {
+      "path": "backend/app/logging_config.py",
+      "size_bytes": 2351,
+      "sha256": "c0bd761ef2eae4bbdf70a55a576db7b735bf25da8580d2b1bda010b985405b75"
+    },
+    {
+      "path": "backend/app/main.py",
+      "size_bytes": 29569,
+      "sha256": "7dd4704fe6fdcae62a87858471d9801cb6369e49067cc52973d5a8bb23ae93ed"
+    },
+    {
+      "path": "backend/app/settings_store.py",
+      "size_bytes": 29979,
+      "sha256": "28cda794a0f317dae76e6d5b7eb5c042816383dcf8bf0ee37460460b40d38c3e"
+    },
+    {
+      "path": "backend/app/agents/__init__.py",
+      "size_bytes": 380,
+      "sha256": "0e64538f2e703d31a31a521cc8c118e4211bc71796eb197434e1b29b1005d287"
+    },
+    {
+      "path": "backend/app/agents/base.py",
+      "size_bytes": 3685,
+      "sha256": "153d11116d11b6f2cd293c186c3e86a667877f552ff41d85c2dce3772786bd86"
+    },
+    {
+      "path": "backend/app/agents/intelligent_orchestrator.py",
+      "size_bytes": 16836,
+      "sha256": "c861a683067fea8769b575a7291be332818576bd5d46b118528dc0069b725abc"
+    },
+    {
+      "path": "backend/app/agents/orchestrator.py",
+      "size_bytes": 57572,
+      "sha256": "3ed8945041e3841c36206fb564decd088c4d07ffffe0dd1163919d5433ddde9e"
+    },
+    {
+      "path": "backend/app/agents/specialists.py",
+      "size_bytes": 12810,
+      "sha256": "4f7a8881605199946b37a999da037762a5d965bbcbf327fbe70de2c894260134"
+    },
+    {
+      "path": "backend/app/api/__init__.py",
+      "size_bytes": 26,
+      "sha256": "a370be0536e588d0041dfd253749538689e3e6e44f0e17bfc9382585a680476e"
+    },
+    {
+      "path": "backend/app/api/v1/__init__.py",
+      "size_bytes": 33,
+      "sha256": "42f2daaacbee216babc4a652bb34e40ea8e8625b301b16e3eb372fd5d631befe"
+    },
+    {
+      "path": "backend/app/api/v1/agents_api.py",
+      "size_bytes": 13127,
+      "sha256": "35f8fac31f7f260e0e6e00e3d94005578278618aeb791bb0664a6b156e43c64d"
+    },
+    {
+      "path": "backend/app/api/v1/audit_api.py",
+      "size_bytes": 1937,
+      "sha256": "019a49330bfe4a90301d2371c8ede462f939d0d08a72d95157cf8da273742cd0"
+    },
+    {
+      "path": "backend/app/api/v1/chat.py",
+      "size_bytes": 8805,
+      "sha256": "5ceedc65aaa3ff9cd1121bafa05063b2c7bd59773983af47a4f7391c56d5eecf"
+    },
+    {
+      "path": "backend/app/api/v1/diagnostics_api.py",
+      "size_bytes": 21257,
+      "sha256": "08e5717da6d6533e00b97314fc6f474e6000e97520e54fe75b293df192ecc299"
+    },
+    {
+      "path": "backend/app/api/v1/events.py",
+      "size_bytes": 4132,
+      "sha256": "a7bc66aa7ed0de0c8568d1135875c7c2bcf976ba7f23aefb87b7e3b329261557"
+    },
+    {
+      "path": "backend/app/api/v1/health.py",
+      "size_bytes": 2068,
+      "sha256": "022aeb82398a049f8345598869fab9705502fc4098bf64fc14c1ff89d521192d"
+    },
+    {
+      "path": "backend/app/api/v1/memory.py",
+      "size_bytes": 21426,
+      "sha256": "db07f791ad542e1797ddf931c9e9a7c32730725aee62421b25ccbc793f81c4f6"
+    },
+    {
+      "path": "backend/app/api/v1/permissions_api.py",
+      "size_bytes": 8858,
+      "sha256": "29b8b30e5a35b54d26d4cfa4930b33720899259cee466ce4e74132fe883bd167"
+    },
+    {
+      "path": "backend/app/api/v1/proactive_api.py",
+      "size_bytes": 4569,
+      "sha256": "2d6b49e3c86871412d4d8c08a08e81ee3eb25975909d06da885500b01e7f4ec1"
+    },
+    {
+      "path": "backend/app/api/v1/resources_api.py",
+      "size_bytes": 2691,
+      "sha256": "fee4f56f8b16215ad3d59bb9f682e8785e9727b79b04405a436979f8a242afb0"
+    },
+    {
+      "path": "backend/app/api/v1/router.py",
+      "size_bytes": 1192,
+      "sha256": "3ff03b6ff59ff08b759e95970778ba1c5d179753c9e4f03877ed2b913060951d"
+    },
+    {
+      "path": "backend/app/api/v1/router_api.py",
+      "size_bytes": 10676,
+      "sha256": "3174c2c3a3e2f0ea3b938339eeca0455620b0440243ec020a74743ca961be3ef"
+    },
+    {
+      "path": "backend/app/api/v1/settings_api.py",
+      "size_bytes": 8936,
+      "sha256": "9a0367b5eabf668843212aa617d8c7301f101b6368ab44754c334f6d078f84bd"
+    },
+    {
+      "path": "backend/app/api/v1/system_api.py",
+      "size_bytes": 1632,
+      "sha256": "8372fc979b2a907c758aaf1002f5b8f556b714acd6cefa97ec748cc5a4b29c47"
+    },
+    {
+      "path": "backend/app/api/v1/tools_api.py",
+      "size_bytes": 3038,
+      "sha256": "fc960d0a8abddd9b70267b885220545fbf0abe3de22331909e61c36e24e21470"
+    },
+    {
+      "path": "backend/app/api/v1/voice.py",
+      "size_bytes": 15966,
+      "sha256": "033a79354890332aa6e052f0be34a6a38256f1339fb808fc879d8d61823f1549"
+    },
+    {
+      "path": "backend/app/api/v1/web_api.py",
+      "size_bytes": 20386,
+      "sha256": "ed0981f4fbc43d5060eaa9b05e528b13cbbce1470edd3d9edcf7754dca674a71"
+    },
+    {
+      "path": "backend/app/events/__init__.py",
+      "size_bytes": 226,
+      "sha256": "3b6dce9ab56f9f9d46c3b2e2a4e58efa5456a8781224157859449ba1b0e62e9b"
+    },
+    {
+      "path": "backend/app/events/bus.py",
+      "size_bytes": 10308,
+      "sha256": "6c9105f5922e07902bde8fe4a24c4738c9b89737cbc11685e4eda8cdb0493e1b"
+    },
+    {
+      "path": "backend/app/memory/__init__.py",
+      "size_bytes": 217,
+      "sha256": "a25bb343f10a7aa8bfdad43a5d66194bbe4a6e93714effe1d3e7913b764eae3a"
+    },
+    {
+      "path": "backend/app/memory/base.py",
+      "size_bytes": 8528,
+      "sha256": "fb9123f0f7d723775e39cea0b733b21bad7b3b9849e4441c38ee74b648600a2c"
+    },
+    {
+      "path": "backend/app/memory/conversations.py",
+      "size_bytes": 22680,
+      "sha256": "699948cacfd4038cde27c8773aa4d8b7d335d229ce65796c3fa5ca917cdc260c"
+    },
+    {
+      "path": "backend/app/memory/embeddings.py",
+      "size_bytes": 12793,
+      "sha256": "49511262f45a1e5f656bbb0ba5ddbc12bf04eaa5b8736314fbcfe7b81f09e3dd"
+    },
+    {
+      "path": "backend/app/memory/experience_store.py",
+      "size_bytes": 69819,
+      "sha256": "e4ff9fe89bbfc23c3da8b77c4a91801bb0e7dcc79c5b396bcd725cf46cc870b0"
+    },
+    {
+      "path": "backend/app/memory/extractor.py",
+      "size_bytes": 34880,
+      "sha256": "acea1634ae07b0f4f5e502ac9a431b9c5d41b18ec3a1109bac4071f8fb4d690d"
+    },
+    {
+      "path": "backend/app/memory/schema.py",
+      "size_bytes": 13642,
+      "sha256": "453eafce64d276d0e739fe88a9c84dd9379cd1aacec5e024ae6199a078472d2b"
+    },
+    {
+      "path": "backend/app/memory/sqlite_manager.py",
+      "size_bytes": 74808,
+      "sha256": "6ccf7ab6cd39e24bbed58ea6b5b9c9b3669339606f3676a70d02b7c6f8bdef02"
+    },
+    {
+      "path": "backend/app/observability/__init__.py",
+      "size_bytes": 639,
+      "sha256": "f81dc5aeb2ea4d338cbb4c3abafe24670bca847df7f74ae5a3e99ea809f00ac5"
+    },
+    {
+      "path": "backend/app/observability/tracing.py",
+      "size_bytes": 17551,
+      "sha256": "60f8a371f76354e3f6da045edba78517baa4bf71a712ce950ac579578f244682"
+    },
+    {
+      "path": "backend/app/ops_store/__init__.py",
+      "size_bytes": 383,
+      "sha256": "e358a0f48a440d2011f3cdb8e6b303bbb9b0e9e5d705aaa3c745d9f0d7adfef8"
+    },
+    {
+      "path": "backend/app/ops_store/repository.py",
+      "size_bytes": 71484,
+      "sha256": "24be15c1145b285729711085b04927a6c37e8882a5b5f468f1c538f95ef51c65"
+    },
+    {
+      "path": "backend/app/ops_store/schema.py",
+      "size_bytes": 18976,
+      "sha256": "50203a4311838cbf576443a220c391cedca51b1c446ba8670fbacb2c0630a4d2"
+    },
+    {
+      "path": "backend/app/ports/__init__.py",
+      "size_bytes": 74,
+      "sha256": "4994553c255c0c89d8b4f7d894ff0a19e87fac8798f06b67012d0300f52283b5"
+    },
+    {
+      "path": "backend/app/ports/future.py",
+      "size_bytes": 3926,
+      "sha256": "6f0aca88f78d231054505d126c59233b2a76bcad95342389c3e703b08144593e"
+    },
+    {
+      "path": "backend/app/proactive/__init__.py",
+      "size_bytes": 151,
+      "sha256": "8d7ce88769bed9e2dc77db51b2bdfe39d9cf8f2ab4933b8e8d240f042538bff4"
+    },
+    {
+      "path": "backend/app/proactive/engine.py",
+      "size_bytes": 10119,
+      "sha256": "85d0f08929fd9ba04dbf23f3333030de7df696691a27fc3a86e26445bb423f01"
+    },
+    {
+      "path": "backend/app/providers/__init__.py",
+      "size_bytes": 70,
+      "sha256": "cfcbeccf4820ab7d1e756955107f34a8a9c69e7761fef2c32715e31b23c3b11f"
+    },
+    {
+      "path": "backend/app/providers/base.py",
+      "size_bytes": 4834,
+      "sha256": "0bc4eb60856a9cdcc1c923348ac1a95182604467a0f1ee7a95b0bc43b0965eaf"
+    },
+    {
+      "path": "backend/app/providers/ollama.py",
+      "size_bytes": 26933,
+      "sha256": "ff092df31ee1636cf453ba0dfeda2e36dd9287df87d6656d5d0f5b47b2953782"
+    },
+    {
+      "path": "backend/app/providers/registry.py",
+      "size_bytes": 904,
+      "sha256": "5c769b285ec3b467e7b6b0be0f3f1a5240e5d9047542fb341caa044bc994fb16"
+    },
+    {
+      "path": "backend/app/routing/__init__.py",
+      "size_bytes": 1226,
+      "sha256": "df96fad687c4873cbc334a318db9dc06a3c6dabae508a3d08728a039fe190390"
+    },
+    {
+      "path": "backend/app/routing/base.py",
+      "size_bytes": 6819,
+      "sha256": "69d87a1ca41aeef7accc2c706cd93c18375bf39a5e95d7f5ef4002ee213e1e98"
+    },
+    {
+      "path": "backend/app/routing/classifier.py",
+      "size_bytes": 13307,
+      "sha256": "b67759f5ac259acf185bcb195a4817ac31a21f8424ed0b55691b6add5b811243"
+    },
+    {
+      "path": "backend/app/routing/discovery.py",
+      "size_bytes": 14078,
+      "sha256": "6fe49b5e30b41a1a4b0e394d6cb3d05ed42e542bdd86ebbbc957cc8f48b5c902"
+    },
+    {
+      "path": "backend/app/routing/hardware.py",
+      "size_bytes": 10288,
+      "sha256": "fa0892e8519328715ead6cf2f0614777bbb41070200a41417f6ff6e706402ed4"
+    },
+    {
+      "path": "backend/app/routing/leases.py",
+      "size_bytes": 30963,
+      "sha256": "c8ffa15e3418f46ec95dd0e5c520e4ab8c824151faf58b47a5f63ec75aa14736"
+    },
+    {
+      "path": "backend/app/routing/schemas.py",
+      "size_bytes": 5264,
+      "sha256": "362d47f0cd846986ca83fae11bce2159725f8626bdb6bde4ad6b64bffab6c648"
+    },
+    {
+      "path": "backend/app/routing/selector.py",
+      "size_bytes": 16763,
+      "sha256": "b17afde7b7353b1309a05abc2b91fb81bf86a68bd02afb208f0c717d16c08c42"
+    },
+    {
+      "path": "backend/app/routing/service.py",
+      "size_bytes": 18736,
+      "sha256": "17e2d321cf992daf83ed393d73ecd5ffb5a13cd98d923c4938d21846e778cd2e"
+    },
+    {
+      "path": "backend/app/schemas/__init__.py",
+      "size_bytes": 37,
+      "sha256": "8605c38f2c5c0ca2010e7de533413f35f0774c0a6648fe37fef72eaa82caf1ef"
+    },
+    {
+      "path": "backend/app/schemas/chat.py",
+      "size_bytes": 4579,
+      "sha256": "5d48432d7f822ba656fc809a90fbf3f8ce72a9bbbe3d3144595913523ce38989"
+    },
+    {
+      "path": "backend/app/schemas/health.py",
+      "size_bytes": 1648,
+      "sha256": "0d5ba6785db77f67d3eb64a48ffc04417539df4885a03ea323cf586bd7793593"
+    },
+    {
+      "path": "backend/app/schemas/memory.py",
+      "size_bytes": 4031,
+      "sha256": "49fe4a2db1f8879dc333c2911594805deecf072a4f9118dd013f2512625b91cb"
+    },
+    {
+      "path": "backend/app/security/__init__.py",
+      "size_bytes": 433,
+      "sha256": "51448e2da7c6f4516b6f033db4e878a9dad449df53bc11a91284d4b6e5bce6d6"
+    },
+    {
+      "path": "backend/app/security/audit.py",
+      "size_bytes": 4364,
+      "sha256": "47957f4bd78b224cb57831f8ba952be1eca1bbb38fe52254436f6c9ba5bd502f"
+    },
+    {
+      "path": "backend/app/security/auth.py",
+      "size_bytes": 9289,
+      "sha256": "0768373f2740956254db7473eb42382e9ca1e2a52b4b989172e732e900b79d3f"
+    },
+    {
+      "path": "backend/app/security/path_guard.py",
+      "size_bytes": 18319,
+      "sha256": "ded60a4caac22d21c20d8754d6e15254ccf8e365f8cf22ddb977de3b865bc7d0"
+    },
+    {
+      "path": "backend/app/security/permissions.py",
+      "size_bytes": 66336,
+      "sha256": "e8a4598ca170aba41fa467fd3c4fce984e993dd6b16823304969a50036eb3913"
+    },
+    {
+      "path": "backend/app/services/__init__.py",
+      "size_bytes": 75,
+      "sha256": "0a11fe65e34adc9e8d32bc16495fd79fa53ac48d8106150e5208dd3b102d87a6"
+    },
+    {
+      "path": "backend/app/services/chat.py",
+      "size_bytes": 60385,
+      "sha256": "7a669ee154a95d80ec94c761af4f7020495b12ad82c16f011a4f917c5b56f362"
+    },
+    {
+      "path": "backend/app/services/chat_actions.py",
+      "size_bytes": 78476,
+      "sha256": "d0fe65f9abe7d52db558e658aef4ff88e6a3ebba2f5915d7211a5faaf394700c"
+    },
+    {
+      "path": "backend/app/services/universal_computer.py",
+      "size_bytes": 63342,
+      "sha256": "ac2ca20097d75e0bb5aae421149bad4b0554f7b75dcf256fda410aae923083ee"
+    },
+    {
+      "path": "backend/app/tools/__init__.py",
+      "size_bytes": 509,
+      "sha256": "1e32c8494ca655ca5a3a7459e37442f5961471a7bf7bfd597fd5d43a8edfd552"
+    },
+    {
+      "path": "backend/app/tools/app_adapters.py",
+      "size_bytes": 6226,
+      "sha256": "ec9081dfd7eff9b2b4f8ae97c194e221f1260b523054be7055f5479ac4ba5505"
+    },
+    {
+      "path": "backend/app/tools/app_launcher.py",
+      "size_bytes": 34911,
+      "sha256": "df35d79922402247ba04cd3f4d3faff0b935879402e85c0e299806a71915df3e"
+    },
+    {
+      "path": "backend/app/tools/base.py",
+      "size_bytes": 5161,
+      "sha256": "418c404d08673cc03b74a5024bbf1a5bc91570a02062c85c1ba2597f56c91b38"
+    },
+    {
+      "path": "backend/app/tools/browser_tools.py",
+      "size_bytes": 24838,
+      "sha256": "cee8d66d116e1ee84dc09b7c0f88e89a96fa6d8d85545962eb44c784428af615"
+    },
+    {
+      "path": "backend/app/tools/computer_autonomy.py",
+      "size_bytes": 81162,
+      "sha256": "c0c071d5f9e6f318aea1959ca96f45e1b2a47cd70421bedb9eba06656588c7bc"
+    },
+    {
+      "path": "backend/app/tools/computer_perception.py",
+      "size_bytes": 55827,
+      "sha256": "128dc81f2b642334dca29059b4b9a17d866518f8045e2a3493969f684c0e292c"
+    },
+    {
+      "path": "backend/app/tools/dev_tools.py",
+      "size_bytes": 12052,
+      "sha256": "15d7b4f7e9fb0f5cfa27a6b74f78973f325358f3d04e2b22e782578c2eb3506b"
+    },
+    {
+      "path": "backend/app/tools/engine.py",
+      "size_bytes": 21266,
+      "sha256": "a878af8dd863a9813acb2a2bd052bc309a2f73c0ae9970aee4cc19312ebe4fc1"
+    },
+    {
+      "path": "backend/app/tools/fs_tools.py",
+      "size_bytes": 19220,
+      "sha256": "47ee24ed9311e43da03c8bfb252144f46c6d0b088377d3cd8ffb9fd28161eaff"
+    },
+    {
+      "path": "backend/app/tools/lifecycle.py",
+      "size_bytes": 8881,
+      "sha256": "ac9d00b953252794d4200bc6abd608a22b9384a4a4704198adfc73fa5e3358cf"
+    },
+    {
+      "path": "backend/app/tools/memory_tools.py",
+      "size_bytes": 6531,
+      "sha256": "1771f3f46e494760f1b1f58915df9f6277d8d0540c343723d1e5036e8ae37a26"
+    },
+    {
+      "path": "backend/app/tools/powershell_tool.py",
+      "size_bytes": 6360,
+      "sha256": "972d1c7358d2ced70ef95234b2b6452a0a4ec0915b8d0d4b76ebb83d0cd25916"
+    },
+    {
+      "path": "backend/app/tools/registry.py",
+      "size_bytes": 15738,
+      "sha256": "7c706f4fa3bf532281fd7a2428376207399cab524de9d36e0fa15500bb0fe581"
+    },
+    {
+      "path": "backend/app/tools/screen_capture.py",
+      "size_bytes": 27352,
+      "sha256": "cbacd8f5fd5f0d0fcd7949f8a9d95f0cdc3653ad5bfa19f2a09be8e9b7140b40"
+    },
+    {
+      "path": "backend/app/tools/spotify_control.py",
+      "size_bytes": 25796,
+      "sha256": "bf270f2f6575c817c2235987a45711c479679656488ab1418e8c6986c069087c"
+    },
+    {
+      "path": "backend/app/tools/system_tools.py",
+      "size_bytes": 22704,
+      "sha256": "72f99797dd94ce48aaa63a2a618c5fa60f6ce4f99dc149e5afed8192d56bda5d"
+    },
+    {
+      "path": "backend/app/tools/ui_automation_tool.py",
+      "size_bytes": 23734,
+      "sha256": "4c6197a754842b4982365b83174488f277dab4ed566ae3dad3a9086f24922bf0"
+    },
+    {
+      "path": "backend/app/tools/win32_helpers.py",
+      "size_bytes": 9737,
+      "sha256": "f85b486fcd783269d086919e23bf383f154625254fb19a73027ba6812b9f6a36"
+    },
+    {
+      "path": "backend/app/tools/windows_paths.py",
+      "size_bytes": 11924,
+      "sha256": "495ebdc1a80e5110c7871e8610554aac002b062bef8e6f7fe6da690505c95b02"
+    },
+    {
+      "path": "backend/app/voice/__init__.py",
+      "size_bytes": 1873,
+      "sha256": "57285adba67477b7ca98f555b89c2c5fa74723e53fd2b2afbdb6b76bf4204003"
+    },
+    {
+      "path": "backend/app/voice/base.py",
+      "size_bytes": 6735,
+      "sha256": "f10e939f5a3da54a0b5429058b666bacc0ea337000b3dfbd3689b505ad005d34"
+    },
+    {
+      "path": "backend/app/voice/benchmark.py",
+      "size_bytes": 5030,
+      "sha256": "86e9fccd1f6a046522e9d5ba2d509e8bda6ed4e39834409dc44002839fa456f7"
+    },
+    {
+      "path": "backend/app/voice/disabled.py",
+      "size_bytes": 6089,
+      "sha256": "1cb0a8cf61d0165a06411b54a6f0efb54c06306212b2cce11ddbfe72ea0a8d58"
+    },
+    {
+      "path": "backend/app/voice/registry.py",
+      "size_bytes": 5726,
+      "sha256": "0bf8f96cdeec4231bffee90a836ec1c692a5212dd2b23cc585050e0576d2b24d"
+    },
+    {
+      "path": "backend/app/voice/schemas.py",
+      "size_bytes": 5379,
+      "sha256": "2f98edc91dd9281cbdfae53904f105dd16cb26312a759844366892da113cc53c"
+    },
+    {
+      "path": "backend/app/voice/service.py",
+      "size_bytes": 43200,
+      "sha256": "a22d2b2c18b9560fa4da252f1c9c93c9ac040bf20e2f2e6a6c2270999cedf477"
+    },
+    {
+      "path": "backend/app/voice/providers/__init__.py",
+      "size_bytes": 479,
+      "sha256": "717da555ee8c77907e811722cc322d8e88b35489f38665f662a89772cf519a1b"
+    },
+    {
+      "path": "backend/app/voice/providers/audio_utils.py",
+      "size_bytes": 2351,
+      "sha256": "c72853d99a760bca307e97aafe6c022f807e1a4b1879b70ece662d1ebcf5cf9c"
+    },
+    {
+      "path": "backend/app/voice/providers/faster_whisper_stt.py",
+      "size_bytes": 8140,
+      "sha256": "dddc7fb2a3414fdb4cb4a36e27be11ff82d5d64d9afd53a2dba1b7645f4568af"
+    },
+    {
+      "path": "backend/app/voice/providers/installer.py",
+      "size_bytes": 14030,
+      "sha256": "d38074da28afb64d52ffd8c7cb42e503ed11805623914ab330de81b0be961b03"
+    },
+    {
+      "path": "backend/app/voice/providers/piper_tts.py",
+      "size_bytes": 14539,
+      "sha256": "3033ca5d171ebfca094e0c179e6da3a14b26e0382b073261574aac6c0d3c0b7d"
+    },
+    {
+      "path": "backend/app/voice/providers/session_manager.py",
+      "size_bytes": 5380,
+      "sha256": "ed24bb6cee5cd8b597c9a842ead393f0f66f4be4c99485374212dce6fd0df689"
+    },
+    {
+      "path": "backend/app/voice/providers/silero_vad.py",
+      "size_bytes": 8722,
+      "sha256": "34b454efb9487e1c35dfa79cc84dcc3a87abf668cf63d70995572a5e142bed6e"
+    },
+    {
+      "path": "backend/app/voice/providers/turn_manager.py",
+      "size_bytes": 9408,
+      "sha256": "35e833834907eb52ae69476890af91a85484a2656afbcbb00ea6b87196bc6b8a"
+    },
+    {
+      "path": "backend/app/voice/providers/wakeword.py",
+      "size_bytes": 30449,
+      "sha256": "87ed63bb02bfec8593f886417d8006713da9677cfa5d52d28021203328899439"
+    },
+    {
+      "path": "backend/app/web/__init__.py",
+      "size_bytes": 449,
+      "sha256": "0a359c2dc3c07b5f4dc14aa222c1ef29c70eedd3e02e2f39d6df0396ead8c258"
+    },
+    {
+      "path": "backend/app/web/browser_adapter.py",
+      "size_bytes": 43027,
+      "sha256": "8716729b1227060bd7ce4cfda5c9975c9b7a6c0b93a3b708445b3d2937867d83"
+    },
+    {
+      "path": "backend/app/web/fetch_client.py",
+      "size_bytes": 8601,
+      "sha256": "66c8f054dee1ac76b160887f626b3ca1d50378b7340e77d3415a2c3cca1a4d92"
+    },
+    {
+      "path": "backend/app/web/policy.py",
+      "size_bytes": 7039,
+      "sha256": "dd04ecc53988643c97be51e115a29a4f7a5e49e786b799374038444b6a38c555"
+    },
+    {
+      "path": "backend/app/web/research_synthesizer.py",
+      "size_bytes": 8583,
+      "sha256": "0446792a40e67417fd4b6925ce61e0663b386ef065790e08527690310afde798"
+    },
+    {
+      "path": "backend/app/web/search_provider.py",
+      "size_bytes": 26848,
+      "sha256": "1bb781dc2bbd3ff09c97a4e51df16cc1c54d5fe29d97ef7e506e1366172457f4"
+    },
+    {
+      "path": "backend/packaging/jarvis_backend.py",
+      "size_bytes": 2995,
+      "sha256": "bfe13339796cc2a8a5be542277042c961f805eb8dc1b79c88d30f393c66ae6ed"
+    },
+    {
+      "path": "backend/packaging/jarvis_backend.spec",
+      "size_bytes": 3096,
+      "sha256": "55b96c3bde0bc8e2ce8d9b2e46ed713e2876fb9aaa7d2c5ae27f70c5239ea6f8"
+    },
+    {
+      "path": "backend/tests/__init__.py",
+      "size_bytes": 51,
+      "sha256": "51162dadd601b91672767143951c69c1bdf5700da793d95c05884b3a13a83cff"
+    },
+    {
+      "path": "backend/tests/conftest.py",
+      "size_bytes": 3694,
+      "sha256": "d9ac56f90b8a2e4761bd3f551dd3873d9916bacff40a5da2ba7ff3765c229d81"
+    },
+    {
+      "path": "backend/tests/test_chat.py",
+      "size_bytes": 10017,
+      "sha256": "07fd71c6d32815dacaf3cc7661b258cc71730d840d8eba02b31e98c9bdbcf12b"
+    },
+    {
+      "path": "backend/tests/test_chat_actions_and_ddg.py",
+      "size_bytes": 5249,
+      "sha256": "6598c23abec1f65e290be3237a87525cfbf4d6eb4442ec1c88b77d50062be09c"
+    },
+    {
+      "path": "backend/tests/test_critical_fixes.py",
+      "size_bytes": 15886,
+      "sha256": "9d7c6cabd573842ca551292b8b28992ba6df4360b5038d2f791cf26eed5a5cc6"
+    },
+    {
+      "path": "backend/tests/test_f1_foundation.py",
+      "size_bytes": 9825,
+      "sha256": "f56683b5a8bf0a30282faa1c7426c9101de5f26795322b565f61db43aa5fa7a3"
+    },
+    {
+      "path": "backend/tests/test_f2_security_and_leases.py",
+      "size_bytes": 11306,
+      "sha256": "3c92ac07d47218a0de1cc9e3d1304cd1c9d1fe5295fc702eeb3bbfbc59d2e8c3"
+    },
+    {
+      "path": "backend/tests/test_f3_tools.py",
+      "size_bytes": 5571,
+      "sha256": "b6345d6965a9eed1eedd90c42ccb985b18f48c3a2242102b69d3562348db79f0"
+    },
+    {
+      "path": "backend/tests/test_f4_web_browser.py",
+      "size_bytes": 2093,
+      "sha256": "38cc4e878140c77175ea298ad1bb74dc32457863707588dac90008a5c8a76012"
+    },
+    {
+      "path": "backend/tests/test_f5_agents_tasks.py",
+      "size_bytes": 4003,
+      "sha256": "a6f6b5e3c97d8728b83390aa2aedbf0bd96dfa49da3c05b218961d028ad94f8f"
+    },
+    {
+      "path": "backend/tests/test_f6_voice_proactive.py",
+      "size_bytes": 3952,
+      "sha256": "3edb72c3bb4582189a97b5ca403b1b1187f41c312ac53377f8be4be0b67dcc6d"
+    },
+    {
+      "path": "backend/tests/test_health.py",
+      "size_bytes": 3478,
+      "sha256": "1a0158c1583596430269074c1dd9b0c7ba00ce39c1100243eecc35e4739a9290"
+    },
+    {
+      "path": "backend/tests/test_memory_port.py",
+      "size_bytes": 2729,
+      "sha256": "dc068f605196c987d616466f12183722101a7f763b5a2d3d99b21543ce0b0f72"
+    },
+    {
+      "path": "backend/tests/test_memory_v4.py",
+      "size_bytes": 14344,
+      "sha256": "fc068c7be680d6f585976058381be2fb084c70bf9fa33fd18eb12658f21e7355"
+    },
+    {
+      "path": "backend/tests/test_provider_ollama.py",
+      "size_bytes": 14841,
+      "sha256": "389645e5f87de5b91a5b61f2358200dc409e0f3be3dcef7a33807fba7b89a9bf"
+    },
+    {
+      "path": "backend/tests/test_router_v3.py",
+      "size_bytes": 26097,
+      "sha256": "d3818d9ddb5cd0d9c77a19ce0fa49165a9988f4b7fb445207f40165e35c7740d"
+    },
+    {
+      "path": "backend/tests/test_settings_persistence.py",
+      "size_bytes": 3966,
+      "sha256": "d365a7e9cb4b734cce0eae8c4edd493e77a107dc0a1e9eb8374fe9c9663870b8"
+    },
+    {
+      "path": "backend/tests/test_universal_computer_control.py",
+      "size_bytes": 25334,
+      "sha256": "8f8f3b074a8e5a973cf52e42a9683c1a7a6ccd818c88eecb6c020d293b70fb4d"
+    },
+    {
+      "path": "backend/tests/test_v043_orchestration_autonomy.py",
+      "size_bytes": 17133,
+      "sha256": "b6b0ea587d6ab0926e272ee7930a782732d2199b4169216866adefd485718e38"
+    },
+    {
+      "path": "backend/tests/test_v045_reasoning_and_persistence.py",
+      "size_bytes": 16504,
+      "sha256": "6fef5b17e3ef0ad37473d946d28b0ccc9b1dfcb533d37ab0774e288704e3de15"
+    },
+    {
+      "path": "backend/tests/test_v046_reliability.py",
+      "size_bytes": 24290,
+      "sha256": "f7fef151d656fb06cf4b27a8929aac8c2641e150acd1f372d62c6b41aee98079"
+    },
+    {
+      "path": "backend/tests/test_v050_capri_autonomy.py",
+      "size_bytes": 17897,
+      "sha256": "61297b80b332a43cf3627e4465f58eb6c29f42aedca853747e1e34576c2aab68"
+    },
+    {
+      "path": "backend/tests/test_v051_autonomy.py",
+      "size_bytes": 19354,
+      "sha256": "544c688351c59d1b7913a1137bbac62a99c628878f70107a9828f1b400dc0768"
+    },
+    {
+      "path": "backend/tests/test_v052_autonomy_repair.py",
+      "size_bytes": 30799,
+      "sha256": "5a68b037aee1f97d800a0a842c3ee61ded5c3c0d5997d2b526504c99932735ca"
+    },
+    {
+      "path": "backend/tests/test_v052_continuous_learning.py",
+      "size_bytes": 14542,
+      "sha256": "d3da0f6dea919f61fdfa0967d76bd841673bdbe4c834e21ecd1a654e2090e4de"
+    },
+    {
+      "path": "backend/tests/test_v052_generalization.py",
+      "size_bytes": 15107,
+      "sha256": "472650e2d401a58b44d8a9e1a8446e258e32dea6f9472f0745e28c7469cf33d2"
+    },
+    {
+      "path": "backend/tests/test_v053_architecture.py",
+      "size_bytes": 20133,
+      "sha256": "a289057ed8e66cbca9c5ecb1305afe3470d58f287b1cabaf75d75be3ea71fbf4"
+    },
+    {
+      "path": "backend/tests/test_v060_core_engine.py",
+      "size_bytes": 35886,
+      "sha256": "9dab87d9f5f36bf718f55db2fd7913dba693dc298c83a987dee351625a1e6b30"
+    },
+    {
+      "path": "backend/tests/test_voice.py",
+      "size_bytes": 15730,
+      "sha256": "c9ffc2fee4bf3f1dad84c49102c8ac302076e4749ff22c06e6d8bc56882a3751"
+    },
+    {
+      "path": "backend/tests/test_voice_settings_persistence.py",
+      "size_bytes": 17385,
+      "sha256": "9b2ca1370f1b10e7eb334b5ddb2eb9c5b7acd1a3fb8cc2fecf592db969bee97b"
+    },
+    {
+      "path": "backend/tests/test_voice_v3.py",
+      "size_bytes": 9440,
+      "sha256": "de21d202f0c4d469ab612a607a7965a50469a1595791467431ac18978abc599d"
+    },
+    {
+      "path": "docs/API_SPECIFICATION.md",
+      "size_bytes": 7536,
+      "sha256": "13cb798129e62a030c732f98c5fa3adab3ea6dfe2fe8a6705169125bb893fe40"
+    },
+    {
+      "path": "docs/ARCHITECTURE.md",
+      "size_bytes": 3393,
+      "sha256": "8062d80848095a743275443cc06f915442bf5bf8d88d27537853629d8b5b1941"
+    },
+    {
+      "path": "docs/DESKTOP_WINDOWS.md",
+      "size_bytes": 4444,
+      "sha256": "54d0264bc547a67fd5402a6d75f20ae65fdd42d4ce2f2317a4e983b7dcd7da3d"
+    },
+    {
+      "path": "docs/DEVELOPMENT_GUIDE.md",
+      "size_bytes": 2121,
+      "sha256": "0616075b2c388374c6cdc951cb83420c7726bbbfc9bc2780c1a7ce7f6c453529"
+    },
+    {
+      "path": "docs/DEVELOPMENT_ROADMAP.md",
+      "size_bytes": 1546,
+      "sha256": "51bc31d876fd9e45e900c75fdec0fee53cc2bd3cddb7544e22a133407c60b2c1"
+    },
+    {
+      "path": "docs/MEMORY_ARCHITECTURE.md",
+      "size_bytes": 4795,
+      "sha256": "9f31cf4b122987be339c4f64337ec5e3d1a964584c583bee0c11e1c0930d2b90"
+    },
+    {
+      "path": "docs/MEMORY_V4.md",
+      "size_bytes": 3482,
+      "sha256": "b325e7cc238d3e8283f7d0d0b92493b6bc913fc58538157518f95276984b0ee4"
+    },
+    {
+      "path": "docs/MODEL_ROUTER_V3.md",
+      "size_bytes": 5476,
+      "sha256": "30943d389c4cecf322008cc9b74a754607f52a6f0af8eb7feb9b034741a67046"
+    },
+    {
+      "path": "docs/PROJECT_VISION.md",
+      "size_bytes": 722,
+      "sha256": "6a241f24e5a5503bb11911da147142766d88a03dad395d6aac6f157e5f7d6b84"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.4.0.md",
+      "size_bytes": 11239,
+      "sha256": "81781dfd470d55025700de06bfb3a99878337c279dec3408604c0afb889658c5"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.4.1.md",
+      "size_bytes": 4888,
+      "sha256": "1f8e937a36d0ddf16233a9418bf168d4cd71cc7ba963da02c18b2f494871449f"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.4.3.md",
+      "size_bytes": 4923,
+      "sha256": "f372d0f23c6f4ab6bc77081cb3cc163e0cdc363a12f61390816d26a3fe1235c7"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.4.4.md",
+      "size_bytes": 5266,
+      "sha256": "5244f840442432709fc974ded0eab96f40ee282fbdbf568511b4b49540b75d73"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.4.5.md",
+      "size_bytes": 7279,
+      "sha256": "bba57f57477363f62fe07d195480b33294b760d28d41a9d3858e6111b1be2fde"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.4.6.md",
+      "size_bytes": 6437,
+      "sha256": "f381e90ee646f51254e33f402bee27c25aadfeebb5971b1e83c5f2e5e02fb9c5"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.5.0.md",
+      "size_bytes": 5948,
+      "sha256": "1e792308fe915f694edc240fb9c7cf606e9e90de22f1563a9c16f50072e4d032"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.5.1.md",
+      "size_bytes": 5967,
+      "sha256": "634d7e20a1c4b097537c7e4d8c4e851d0536274e3ff563d3d646b33ec8ede095"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.5.2.md",
+      "size_bytes": 8196,
+      "sha256": "a7c99a11ead38002f49bfef0fc8f5be5ddc757fd8edca813a241149f7685213e"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.5.3.md",
+      "size_bytes": 5352,
+      "sha256": "65124b8533f02f2c15a95c09ea9abc9353ea5ae2bdabdae20514898f72a1a5a5"
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.6.1.md",
+      "size_bytes": 3210,
+      "sha256": "1c7b9ce149779412bc6b01ff60748dcb68dad2107b54918a8bf6af9d2955cfeb"
+    },
+    {
+      "path": "docs/SECURITY.md",
+      "size_bytes": 3621,
+      "sha256": "433686296e42c6bc3d50100d9cc086f9636c758fabeaaf9a568fcd866fc3e816"
+    },
+    {
+      "path": "docs/TECHNOLOGY_DECISIONS.md",
+      "size_bytes": 2343,
+      "sha256": "6e2ac0adefd3c33363233f6a4a3b72e929bbd7ce56a900d37ec09faf2a8dde4c"
+    },
+    {
+      "path": "docs/UPDATER_V4.md",
+      "size_bytes": 2620,
+      "sha256": "84af86ea53f298dc45631cc95cbbd017d5d207fc819ef10ad5d1832540e4924b"
+    },
+    {
+      "path": "docs/VOICE_ARCHITECTURE.md",
+      "size_bytes": 7619,
+      "sha256": "7240d03532f343bc761654f56557f86e80d513af64dfe77ff9c937cd2dd13b4f"
+    },
+    {
+      "path": "docs/VOICE_V3.md",
+      "size_bytes": 5228,
+      "sha256": "2509f66e7150df9031bf24a1759f5c25d60954421eb921458e418c8664ff0bb5"
+    },
+    {
+      "path": "public/favicon.svg",
+      "size_bytes": 301,
+      "sha256": "6ffb851d6f01a211ddd80d0231de3a68760b04e06c204ce3c804b63a2d9e7717"
+    },
+    {
+      "path": "public/robots.txt",
+      "size_bytes": 160,
+      "sha256": "a3d27b3ca5ce32341fa9f96f01169b521b1657c05d1860c45d1e53a6258e9e8b"
+    },
+    {
+      "path": "public/assets/aistudio/Paste_December_27__2026_-_10_13AM_5dda8ccc",
+      "size_bytes": 26983,
+      "sha256": "5dda8ccc961efb9920704f1be21418b7401d426f7949e4664c33bb4c213c609b"
+    },
+    {
+      "path": "public/assets/aistudio/Paste_December_28__2026_-_12_09PM_7a2b5da7",
+      "size_bytes": 31270,
+      "sha256": "7a2b5da7645780ce9bb476b717f6ba927fa856b79ccad2de6263995dc0bb86f1"
+    },
+    {
+      "path": "scripts/bump-version.mjs",
+      "size_bytes": 1518,
+      "sha256": "c967da8dde2a202735cbfcf3fc707870a8a93474e45c75a925b32c1893730dda"
+    },
+    {
+      "path": "scripts/configure-updater.mjs",
+      "size_bytes": 2796,
+      "sha256": "21675b32ae2d9083eaae829015c5c56c55278d34c2ea435a515576376cf5b190"
+    },
+    {
+      "path": "scripts/prepare-tauri-dist.mjs",
+      "size_bytes": 1336,
+      "sha256": "567e21fadb0f731e17afd3fa9c2da8febd8057defbd2c55e333749b6add0a9b7"
+    },
+    {
+      "path": "scripts/verify-windows-runtime.ps1",
+      "size_bytes": 6910,
+      "sha256": "901e88ca032c98a690ef7d49412caf500eb8532ff83ef615e9b41cece1352150"
+    },
+    {
+      "path": "src/routeTree.gen.ts",
+      "size_bytes": 5713,
+      "sha256": "5d5e3f3a335a60d80c311894cbfa18883bc17e3d071e4a6e06870d83779989ce"
+    },
+    {
+      "path": "src/router.tsx",
+      "size_bytes": 580,
+      "sha256": "5beed290518eaf596ea66202efb3a01f6bd8d97313563b87b2ec387f54f4ca08"
+    },
+    {
+      "path": "src/server.ts",
+      "size_bytes": 2385,
+      "sha256": "5fc4f16136da5c54b4594e859dea35e5c0c34adde76755f8d566c8e3e1fc6d1c"
+    },
+    {
+      "path": "src/start.ts",
+      "size_bytes": 1449,
+      "sha256": "8d14a8f08be12af9a8495b4d2479edc1f5f7e35fd549d08b7bab8ad2dd4ab9a1"
+    },
+    {
+      "path": "src/styles.css",
+      "size_bytes": 32263,
+      "sha256": "3065a0fda372dbf12a1e06603fbbf19337d0b268c0206abc9b60e7bb80da98fd"
+    },
+    {
+      "path": "src/components/jarvis/agents.tsx",
+      "size_bytes": 17062,
+      "sha256": "45853d47ae4fdd0063dc33f114eff99a1ed6e7b1b62c9fb201dc6095e8031b62"
+    },
+    {
+      "path": "src/components/jarvis/autonomy-panel.tsx",
+      "size_bytes": 24609,
+      "sha256": "0d307856ff459004079b299f47b9825cd8421b3284b65c5169b3fda2aa4c9c39"
+    },
+    {
+      "path": "src/components/jarvis/chat.tsx",
+      "size_bytes": 14189,
+      "sha256": "8eaea66fa06536bb8063f890bef9dc9eda699b21d3b3635423a6775681a3f1e6"
+    },
+    {
+      "path": "src/components/jarvis/computer-activity-panel.tsx",
+      "size_bytes": 9779,
+      "sha256": "e84973ab6e43f51e7aa0cb610c102307404f95821c9409effc6864a0e65be2b4"
+    },
+    {
+      "path": "src/components/jarvis/core.tsx",
+      "size_bytes": 3385,
+      "sha256": "1ab696027696fac5b643d65324ed8f43082f064780834d5ae0a0dfbf225f107d"
+    },
+    {
+      "path": "src/components/jarvis/dashboard.tsx",
+      "size_bytes": 10651,
+      "sha256": "c916f31d44a77576615604f227a9fcb259a7b71aab060c2517a6bf247c49cf5f"
+    },
+    {
+      "path": "src/components/jarvis/desktop-status-banner.tsx",
+      "size_bytes": 5032,
+      "sha256": "33d55f6b2ed49dcbb0b7d52eb00093774b7b356a3afa163dbb20dcf2709b0a4e"
+    },
+    {
+      "path": "src/components/jarvis/diagnostics-panel.tsx",
+      "size_bytes": 19706,
+      "sha256": "f7cd8b18e4cfaf8618a9d0785c1791dc249696eabc9ba136488e20ff99a050c5"
+    },
+    {
+      "path": "src/components/jarvis/governance-panel.tsx",
+      "size_bytes": 25295,
+      "sha256": "cdf530f035b702d92e0cf1f22f3c87f5e15960232f77341e7fb1d24f8e1bc8d1"
+    },
+    {
+      "path": "src/components/jarvis/memory.tsx",
+      "size_bytes": 55750,
+      "sha256": "86f17a4e6f7104453ab7afddc08c4ec29aeb96c5b2280723b33c6ef22785ff69"
+    },
+    {
+      "path": "src/components/jarvis/router-settings-panel.tsx",
+      "size_bytes": 19692,
+      "sha256": "adfb669078b5d3dc8c4d09385213e2f3a76e660341ed9e85e269581d4e17773c"
+    },
+    {
+      "path": "src/components/jarvis/settings.tsx",
+      "size_bytes": 15447,
+      "sha256": "2d34a5ba4f398a2db7a60bc3909d50629428825f3ada25b51147b2eef2b86b92"
+    },
+    {
+      "path": "src/components/jarvis/shared.tsx",
+      "size_bytes": 1566,
+      "sha256": "0d1a35c0cbb3a46587275c98fc3fc0bcf0a34218b1837c387eb194562c724ce6"
+    },
+    {
+      "path": "src/components/jarvis/shell.tsx",
+      "size_bytes": 17433,
+      "sha256": "7b53a3d32f609518cb3df5bbea21c9101093e30df86d3b9385e0b6ea1f1afe12"
+    },
+    {
+      "path": "src/components/jarvis/system.tsx",
+      "size_bytes": 7434,
+      "sha256": "ec75fcf6326c3b13388413398e9bfa09633b8a3aa64d60f8d31f1a041b64438d"
+    },
+    {
+      "path": "src/components/jarvis/tasks.tsx",
+      "size_bytes": 16927,
+      "sha256": "abada8682bbafd68d8e88449213e1bb0d77368f6bcc0f1408bdf1275f1622a5e"
+    },
+    {
+      "path": "src/components/jarvis/updater-banner.tsx",
+      "size_bytes": 6210,
+      "sha256": "af9789a8ddf4523337e61cd9b86ca1a0f41bc2b389bbd543b98e0c20748e7899"
+    },
+    {
+      "path": "src/components/jarvis/updater-settings-panel.tsx",
+      "size_bytes": 5459,
+      "sha256": "9a7060eb6d44a9923826b87b425011cf789e5de73ff7bd90d4cdc8a95bde3ccd"
+    },
+    {
+      "path": "src/components/jarvis/voice-settings-panel.tsx",
+      "size_bytes": 48706,
+      "sha256": "c2d6302a58f16908f35b4cc1b99078f2a939780624a4141bc1ffecdfc19aea33"
+    },
+    {
+      "path": "src/components/ui/accordion.tsx",
+      "size_bytes": 2015,
+      "sha256": "0903efcd7b746eef0a10c954a541b0dfa7aa1172f3c380a1a88f4e19a317fda3"
+    },
+    {
+      "path": "src/components/ui/alert-dialog.tsx",
+      "size_bytes": 4183,
+      "sha256": "ee4d7f3341a1e5592787b7dac8e924bd226189492819f6704d8a7faf8fe64d20"
+    },
+    {
+      "path": "src/components/ui/alert.tsx",
+      "size_bytes": 1589,
+      "sha256": "e7f4c2e6f78c59270905b4152b7d3ef4d5c6b9e3b2d370daa7b301aa7cbd27b3"
+    },
+    {
+      "path": "src/components/ui/aspect-ratio.tsx",
+      "size_bytes": 143,
+      "sha256": "d72c73d629e37995a0a71647d851d68d6fdcd7ec120797f36ab83a8ee89f2cab"
+    },
+    {
+      "path": "src/components/ui/avatar.tsx",
+      "size_bytes": 1413,
+      "sha256": "0326c9041c5a0b1ba31ff29822c51950b6aeac485cd0985e7df714741a54e7f4"
+    },
+    {
+      "path": "src/components/ui/badge.tsx",
+      "size_bytes": 1125,
+      "sha256": "11b6db2503dffa9a95e1a50c69c92b58131d0b289f3efbbbcdf3e478782599ae"
+    },
+    {
+      "path": "src/components/ui/breadcrumb.tsx",
+      "size_bytes": 2749,
+      "sha256": "d5224e87344b3ac0f8b002e5dda6a71ff8fee296db8a5fbe6b034d06bd5c2ae1"
+    },
+    {
+      "path": "src/components/ui/button.tsx",
+      "size_bytes": 2067,
+      "sha256": "2ece4620749ebef5f60ae693e018d8d45f07542abc9aa2a964e57c5b3b7500bd"
+    },
+    {
+      "path": "src/components/ui/calendar.tsx",
+      "size_bytes": 7226,
+      "sha256": "e883f2245873fdf360764f77fc8f391426bef5776c6397537012c46970ebd6ee"
+    },
+    {
+      "path": "src/components/ui/card.tsx",
+      "size_bytes": 1817,
+      "sha256": "f13878a0078a5ef9f3e92af29259fc1e93ea56ea80cb992e0c4dea4e35396459"
+    },
+    {
+      "path": "src/components/ui/carousel.tsx",
+      "size_bytes": 6200,
+      "sha256": "568e00e8edbfab8af67ee902ca9ef5ceb6d5ed6f3045e7f9b3c15b4f7ef9e974"
+    },
+    {
+      "path": "src/components/ui/chart.tsx",
+      "size_bytes": 10570,
+      "sha256": "81b1f692f9334ba3030213ff37eeaf2dd762b644e5d96e51ada7072109f07430"
+    },
+    {
+      "path": "src/components/ui/checkbox.tsx",
+      "size_bytes": 1045,
+      "sha256": "dd5e83985de5fe1148022c29c7ef82f3df99cc9acc59f8a94f70a5b7d4070049"
+    },
+    {
+      "path": "src/components/ui/collapsible.tsx",
+      "size_bytes": 335,
+      "sha256": "5f0a45d8f6ca72d37ed10bf0a85306158b67d7cbc386319186ce013ead9bc0a6"
+    },
+    {
+      "path": "src/components/ui/command.tsx",
+      "size_bytes": 4899,
+      "sha256": "4d708a574d14f19c2049e9d915473314032e76cd349067e05ab617ed87ae26db"
+    },
+    {
+      "path": "src/components/ui/context-menu.tsx",
+      "size_bytes": 7392,
+      "sha256": "9b8f132b97fbeae54e250ed5f2ef0e0a2311eab76ac0cf6abf8644501a38a7a0"
+    },
+    {
+      "path": "src/components/ui/dialog.tsx",
+      "size_bytes": 3656,
+      "sha256": "29f834591c07b8c9d392130f5aadaf29c13906d22350dc3776093dde910c8ba4"
+    },
+    {
+      "path": "src/components/ui/drawer.tsx",
+      "size_bytes": 2973,
+      "sha256": "478c487f66245641d5fa0f0d1c53a07d68bd60c4b3c497ec4c41ce08b482e14b"
+    },
+    {
+      "path": "src/components/ui/dropdown-menu.tsx",
+      "size_bytes": 7597,
+      "sha256": "3aa1c23a08db202bbefa337ad6b6aac3acb5b9c2c78a2c175840ead559060be6"
+    },
+    {
+      "path": "src/components/ui/form.tsx",
+      "size_bytes": 4201,
+      "sha256": "1ed53d4ab564a64708938643de590f2bef3718b0b2a309c1019c57e9c1fde23f"
+    },
+    {
+      "path": "src/components/ui/hover-card.tsx",
+      "size_bytes": 1246,
+      "sha256": "69dc172ece56ac77bf3a044a1cd60ed601b0041945d16b5da4c6cc4f42116988"
+    },
+    {
+      "path": "src/components/ui/input-otp.tsx",
+      "size_bytes": 2232,
+      "sha256": "45b7c4fd518616f76dd611b9da13bc60bece1352e050878bf943e1cc6a4ed678"
+    },
+    {
+      "path": "src/components/ui/input.tsx",
+      "size_bytes": 778,
+      "sha256": "5bb9f5351cbf66c2f0ac643757423e761984e8806c6fb4b1629be0260efe1d69"
+    },
+    {
+      "path": "src/components/ui/label.tsx",
+      "size_bytes": 716,
+      "sha256": "9f72e2ecf16206593aa9e3c4fbc14cd8e81aa8488d57d92d4a950b30935a9fa9"
+    },
+    {
+      "path": "src/components/ui/menubar.tsx",
+      "size_bytes": 8555,
+      "sha256": "15ed8ae1899245630c3686c5089c04ec4b4238319352495c8c7c75a0ff2f857d"
+    },
+    {
+      "path": "src/components/ui/navigation-menu.tsx",
+      "size_bytes": 5154,
+      "sha256": "e795cf704e796adffd06e109ad53ed2b941a778a9204ebfe60ed9ef8fad57c1f"
+    },
+    {
+      "path": "src/components/ui/pagination.tsx",
+      "size_bytes": 2739,
+      "sha256": "cbe8559c578ee2d34c7daef5ee75dc3afeb795851e294b111dec375ba44a9a2d"
+    },
+    {
+      "path": "src/components/ui/popover.tsx",
+      "size_bytes": 1352,
+      "sha256": "861c18577ea5988c6f5ca00d1c677200319fd427cf8b424e59a5cca6ff24f830"
+    },
+    {
+      "path": "src/components/ui/progress.tsx",
+      "size_bytes": 799,
+      "sha256": "232991be7c6745fce95559369c801693dc2f1d016e5e80a8847d4cae0bd2f1d2"
+    },
+    {
+      "path": "src/components/ui/radio-group.tsx",
+      "size_bytes": 1415,
+      "sha256": "30f0a0419f0708e99574103c7791e6c9fa3dcf74374c0cc309a278ae57cdf0d1"
+    },
+    {
+      "path": "src/components/ui/resizable.tsx",
+      "size_bytes": 1554,
+      "sha256": "50d07e44f92698fe9b12e436f8978ba804ced08e8109edf45da188f0b47b88ad"
+    },
+    {
+      "path": "src/components/ui/scroll-area.tsx",
+      "size_bytes": 1635,
+      "sha256": "b607f562455152a079d70a22538c95072b0267e0d59a1a1cf16a905a2e373a6f"
+    },
+    {
+      "path": "src/components/ui/select.tsx",
+      "size_bytes": 5847,
+      "sha256": "7cb1024d00bd5a1b40deb8e00894b9ae44d6f05a619e1a0620f67f4c025c0908"
+    },
+    {
+      "path": "src/components/ui/separator.tsx",
+      "size_bytes": 723,
+      "sha256": "bf5838b692e5f74fde7083280b99492dd402bce6966e912e79f5e23f14bc98eb"
+    },
+    {
+      "path": "src/components/ui/sheet.tsx",
+      "size_bytes": 4250,
+      "sha256": "64a2667f96c4a92f21b270e854f7ddac6d6437037b0aae787de94e2c52f20fce"
+    },
+    {
+      "path": "src/components/ui/sidebar.tsx",
+      "size_bytes": 24055,
+      "sha256": "ccfd11344f8d6e67a08fe709e5c570cba57a46fbc21234a8804bf3b343e79a67"
+    },
+    {
+      "path": "src/components/ui/skeleton.tsx",
+      "size_bytes": 239,
+      "sha256": "f4c42257d73925b0b856a3500e2cbdd918fe6744fcd6be87ef28bb88e7eb7366"
+    },
+    {
+      "path": "src/components/ui/slider.tsx",
+      "size_bytes": 1027,
+      "sha256": "d5f5f54b0395638d33a2e6b01b097b53cbe1a969abb44d0491d0ec0388a266a1"
+    },
+    {
+      "path": "src/components/ui/sonner.tsx",
+      "size_bytes": 734,
+      "sha256": "3ad40f66c339e799b1a57c00e10b4627294c7d580d99d8a48ae0d8d4c13cf931"
+    },
+    {
+      "path": "src/components/ui/switch.tsx",
+      "size_bytes": 1158,
+      "sha256": "0fdda36c2c84678a2f1b0b10e6f1d92d641594dfe18d43d394eae2977789cd61"
+    },
+    {
+      "path": "src/components/ui/table.tsx",
+      "size_bytes": 2820,
+      "sha256": "1e945e564c2cc5ca3ef33019ba7da7a8b94cbc73feb3cbc2b7b33c36ea648d92"
+    },
+    {
+      "path": "src/components/ui/tabs.tsx",
+      "size_bytes": 1938,
+      "sha256": "ae7b5eb08be2adf77e0f7b2ef88fd0abd313e935cc3d3d0f223ddd224c8ac9b2"
+    },
+    {
+      "path": "src/components/ui/textarea.tsx",
+      "size_bytes": 679,
+      "sha256": "c618c10cbc19630ffb2e8cad9bb2eeed2b50eefb866467db2e28b928b9415afd"
+    },
+    {
+      "path": "src/components/ui/toggle-group.tsx",
+      "size_bytes": 1752,
+      "sha256": "d59cd3937c967a3e221fdfcfe4ea5cd57eb97cbe37e1ac98126664c9c7db49c1"
+    },
+    {
+      "path": "src/components/ui/toggle.tsx",
+      "size_bytes": 1536,
+      "sha256": "ac3a732baf5bcc6b0b5d7a49320d571ff92b60c95a13762d88cde6e26a53179d"
+    },
+    {
+      "path": "src/components/ui/tooltip.tsx",
+      "size_bytes": 1278,
+      "sha256": "9682690fc3755d0f4b8684f2d7b1f77945876d41a45b723d0761b26804ad5010"
+    },
+    {
+      "path": "src/hooks/use-app-updater.ts",
+      "size_bytes": 9956,
+      "sha256": "a0dd1fc0c8be003df4aab1024dcdf2851a57327d609594f8a873af2167b06662"
+    },
+    {
+      "path": "src/hooks/use-mobile.tsx",
+      "size_bytes": 576,
+      "sha256": "21eff740f9e5c965c7f0782925a7e8f67ddfcdf0f58b6613550f99c3e1c454e9"
+    },
+    {
+      "path": "src/hooks/use-voice-assistant.ts",
+      "size_bytes": 30860,
+      "sha256": "62ee7c26a37ab6a5b3ee4185428edc9cd7f40f814bf53132b1eee4e2cda40b86"
+    },
+    {
+      "path": "src/lib/error-capture.ts",
+      "size_bytes": 2898,
+      "sha256": "d6fa7756cbc4c399f4e891b174c2dce8160e2354972c2ae68413dfd1db843088"
+    },
+    {
+      "path": "src/lib/error-page.ts",
+      "size_bytes": 1379,
+      "sha256": "3162d773c34c63d65b51e1320d96381dd4afa45cd2ce6a52c56b7e8a3a80f0f5"
+    },
+    {
+      "path": "src/lib/lovable-error-reporting.ts",
+      "size_bytes": 2219,
+      "sha256": "0a2e8b5f3ffd2dd682ab78be1a9b0998b73284a6525080e4960f85827cd608d3"
+    },
+    {
+      "path": "src/lib/utils.ts",
+      "size_bytes": 169,
+      "sha256": "d1f1e0d62cb8d8d1e04c26e14de842d8a151f75812d81b046c65b5d1fe8e4b27"
+    },
+    {
+      "path": "src/lib/jarvis/activity.ts",
+      "size_bytes": 1554,
+      "sha256": "eb7edd7be98b6ae6b113d69d3de26d4c1eca1bbf6a22f53800aa12d0327a9c63"
+    },
+    {
+      "path": "src/lib/jarvis/api.ts",
+      "size_bytes": 20570,
+      "sha256": "4a1b7f1c5eb193535bcbde56c5b1c8c001c8f86a64ff12fd2eded9f7dc02182d"
+    },
+    {
+      "path": "src/lib/jarvis/autonomy-api.ts",
+      "size_bytes": 18675,
+      "sha256": "b0942fb76eef22dabb249038a3e54ab0142020dad1a370c16474426a5db2e544"
+    },
+    {
+      "path": "src/lib/jarvis/contracts.ts",
+      "size_bytes": 4730,
+      "sha256": "9c730a4c5e6bfb59278d1e90d663cd0f8c93ee17554c3d741591b5d2b6fe48f0"
+    },
+    {
+      "path": "src/lib/jarvis/demo.ts",
+      "size_bytes": 3403,
+      "sha256": "4b0e83b3f18078a00a9439b475474552defa329a15d49e21fbc81b557843a1be"
+    },
+    {
+      "path": "src/lib/jarvis/diagnostics-api.ts",
+      "size_bytes": 5822,
+      "sha256": "517a6654c304107cdbb0cda4379118ca5daedd48b2c4504c3cc99fdbdf447b51"
+    },
+    {
+      "path": "src/lib/jarvis/events-api.ts",
+      "size_bytes": 6248,
+      "sha256": "56eea94415bd1fe33e2c15fac37bc430287781215b1e430a254bdda01a3bf9da"
+    },
+    {
+      "path": "src/lib/jarvis/memory-api.ts",
+      "size_bytes": 16172,
+      "sha256": "676ab596fe9ff26767c620d7cf63fe11683b0210757fabb97904a079be741e3b"
+    },
+    {
+      "path": "src/lib/jarvis/permissions-api.ts",
+      "size_bytes": 8856,
+      "sha256": "bd1b2d6242a55208e56a311e31ab44a6c37304b1c89bd6836b4a8cf79d2eaa71"
+    },
+    {
+      "path": "src/lib/jarvis/platform.ts",
+      "size_bytes": 771,
+      "sha256": "107b083abb2b273592eca927591e855e6eb79a811402a693af60c1b76f431d71"
+    },
+    {
+      "path": "src/lib/jarvis/router-api.ts",
+      "size_bytes": 7431,
+      "sha256": "b55fe02cdfd56922cd2976e774c9b5c5705cbab70060f6787c720b4975427e89"
+    },
+    {
+      "path": "src/lib/jarvis/session.ts",
+      "size_bytes": 3387,
+      "sha256": "e91a878b8e77c5be3925204f116ae275918eb06a156e69e45ff632cad657a881"
+    },
+    {
+      "path": "src/lib/jarvis/store.tsx",
+      "size_bytes": 31732,
+      "sha256": "245dd97bf31c9758bc894451b5e1a451cd18c9a62d16b2f696a55c58f5d58684"
+    },
+    {
+      "path": "src/lib/jarvis/tauri-platform.ts",
+      "size_bytes": 3329,
+      "sha256": "3698586fd93da86b1676a7067ed6d23e2ab5df0f1a9a767b120bd4ced17521d7"
+    },
+    {
+      "path": "src/lib/jarvis/version.ts",
+      "size_bytes": 132,
+      "sha256": "775a689bd8f644f6a633636d46b9e0f12cd56c3d2260cd22a5e6bb8d98469277"
+    },
+    {
+      "path": "src/lib/jarvis/voice-api.ts",
+      "size_bytes": 16117,
+      "sha256": "682cb45dcbafb5965627040f892090d5e94fe4ccb6d64ba24d6d21107c489497"
+    },
+    {
+      "path": "src/lib/jarvis/voice-audio.ts",
+      "size_bytes": 23273,
+      "sha256": "7ef237cb29bb16f1e9445c1f7ce8721205fed3a5017db76bd796903d0227848d"
+    },
+    {
+      "path": "src/routes/README.md",
+      "size_bytes": 835,
+      "sha256": "5c8187dbe79dac7a3c494f2600585508f5d15e75f04f21ea364d0de14de10575"
+    },
+    {
+      "path": "src/routes/__root.tsx",
+      "size_bytes": 4453,
+      "sha256": "0585606580bcd937cf0756fa9bbf94d240ff17fa4a8a4810b6ab932819e9028f"
+    },
+    {
+      "path": "src/routes/agenti.tsx",
+      "size_bytes": 275,
+      "sha256": "b903e905b86b8da415cdc3024277a066a9f38c171fd20efb70988722c284ab02"
+    },
+    {
+      "path": "src/routes/attivita.tsx",
+      "size_bytes": 431,
+      "sha256": "6c3663bc3732bba02d7e0c64e298332326531e5093e000fc0be6e973381583cd"
+    },
+    {
+      "path": "src/routes/conversazione.tsx",
+      "size_bytes": 283,
+      "sha256": "e3d9297bcadb81f860a08bb52e6ba65253aa3ef2453eee09045780b8a2a1f7f7"
+    },
+    {
+      "path": "src/routes/impostazioni.tsx",
+      "size_bytes": 293,
+      "sha256": "272a705199ae36ed165ae20e190eaa07c665d896fc57e9eedf9effb201f04e81"
+    },
+    {
+      "path": "src/routes/index.tsx",
+      "size_bytes": 273,
+      "sha256": "5c45025778fc669ec606a6516b2eee501a214739c185578f4bde66ce19b3ddfd"
+    },
+    {
+      "path": "src/routes/memoria.tsx",
+      "size_bytes": 533,
+      "sha256": "fc05958ddd74cceeb060cfdef95190b0705b0e360ec0d23f2c68fbd457d6e4c6"
+    },
+    {
+      "path": "src/routes/sistema.tsx",
+      "size_bytes": 277,
+      "sha256": "7fc2b15acf14b0ed8c0c0c0025f0331802976d54e120b530053a84bdd8756117"
+    },
+    {
+      "path": "src/test/app-routing.test.tsx",
+      "size_bytes": 698,
+      "sha256": "c817058668430273e00a43620a835f562b8cfe1234ee361c057958c06470cee3"
+    },
+    {
+      "path": "src/test/critical-fixes.test.ts",
+      "size_bytes": 4498,
+      "sha256": "ebb02785be5dcf307fb72f853b6639241cd7128bd55f7d80c749ea5acff6cfc3"
+    },
+    {
+      "path": "src/test/f1-session-sse.test.ts",
+      "size_bytes": 4156,
+      "sha256": "72eba2d400e24c49bbb83f0e2241da11d8333e44d38a8b051995d6f1afb6c812"
+    },
+    {
+      "path": "src/test/f2-permissions-api.test.ts",
+      "size_bytes": 1890,
+      "sha256": "7649392f3f21c1256b6f1f4269fd525ecd1a95b3b537b350a483e01f5c9f6059"
+    },
+    {
+      "path": "src/test/f3-f6-autonomy-api.test.ts",
+      "size_bytes": 6719,
+      "sha256": "975d9931531b28b3b26d1fd90a241f65b76e1cbfb2f31da93d1b8cb413c566cd"
+    },
+    {
+      "path": "src/test/jarvis.test.ts",
+      "size_bytes": 4194,
+      "sha256": "9d96436e700a15eae50d4c5479ddf525b1aa059ef17a0f46104ae3d6c5d7a007"
+    },
+    {
+      "path": "src/test/router-api.test.ts",
+      "size_bytes": 5485,
+      "sha256": "ca8595c33eb7e7ee7cb0b8848c1de9fa3aac9e924e47feef1b7eab9642070716"
+    },
+    {
+      "path": "src/test/settings-persistence.test.ts",
+      "size_bytes": 8172,
+      "sha256": "eed42118fcca9d06cf12f2e092baa6dd5698b957978762fe1251e563aec5f624"
+    },
+    {
+      "path": "src/test/setup.ts",
+      "size_bytes": 446,
+      "sha256": "049fd55d8c3bf8742482f5684ecf15407eadd752bad5e86907032112dc05a558"
+    },
+    {
+      "path": "src/test/v043-agent-center.test.ts",
+      "size_bytes": 3252,
+      "sha256": "983094b60e8f801ba3fcc513811c3a7495a49c524a789746e908048c43af2cb6"
+    },
+    {
+      "path": "src/test/v051-autonomy.test.ts",
+      "size_bytes": 1908,
+      "sha256": "d7f3529f84a9c63de47beddd23fdea2b5ec6077ca8e268ea5b389f849097a5c5"
+    },
+    {
+      "path": "src/test/voice-audio.test.ts",
+      "size_bytes": 2196,
+      "sha256": "3a6ed785b232bd2c79bdd8fa2e3569183488b1172f26c431ca980647e088bb70"
+    },
+    {
+      "path": "src-tauri/Cargo.toml",
+      "size_bytes": 906,
+      "sha256": "19ce61c44acafbd7bcd188c9d513177ab0ed70865c70db9df0cc0453bd39a750"
+    },
+    {
+      "path": "src-tauri/build.rs",
+      "size_bytes": 39,
+      "sha256": "487059eaf8a947b80f20a9aacac038a5047b2ad69d2401b827376c67d6fe847f"
+    },
+    {
+      "path": "src-tauri/tauri.conf.json",
+      "size_bytes": 1641,
+      "sha256": "9b37770afe569cb71e38f1928b0c7330fef3170b2f9f46b854914daf42bd6481"
+    },
+    {
+      "path": "src-tauri/capabilities/default.json",
+      "size_bytes": 392,
+      "sha256": "a4467aa1ccd1f89bc2311371fffb15c36903e96963795b14c5443ccb724e72df"
+    },
+    {
+      "path": "src-tauri/icons/128x128.png",
+      "size_bytes": 4933,
+      "sha256": "6983b96e9b3b71dc38e6c67664d79d401c55b096072c73529cb505b25a6e52c6"
+    },
+    {
+      "path": "src-tauri/icons/128x128@2x.png",
+      "size_bytes": 9288,
+      "sha256": "b43090db05c0c004ff7eb4a0d3b3cc2ad7ba681b25509db1bd41d723b6fc45b7"
+    },
+    {
+      "path": "src-tauri/icons/32x32.png",
+      "size_bytes": 1610,
+      "sha256": "d7ea4b5e76b36415fecb3a2817e4c63d35b67b65ed98711627276c77b43330c6"
+    },
+    {
+      "path": "src-tauri/icons/icon.ico",
+      "size_bytes": 111027,
+      "sha256": "97cc739e6df24f86e389e6f416575968b081ddd0657099216c2c077b69365344"
+    },
+    {
+      "path": "src-tauri/icons/icon.png",
+      "size_bytes": 16463,
+      "sha256": "1e9973e15277b860e0c93c96ffc7856cd393c4967440a2e44f1dada9f613c8a4"
+    },
+    {
+      "path": "src-tauri/src/backend.rs",
+      "size_bytes": 28478,
+      "sha256": "30cc63ed49ee6a33adf06eb4d69e489f762dd8f36931069cee9ecded2a8c03be"
+    },
+    {
+      "path": "src-tauri/src/lib.rs",
+      "size_bytes": 6683,
+      "sha256": "4fb40c4e74b3b7ac6a331dd4379d1831fda2650fd5f2bc4e802b0112d0adbda1"
+    },
+    {
+      "path": "src-tauri/src/main.rs",
+      "size_bytes": 113,
+      "sha256": "d7d8587e786a3d7d81b18716e8fca9bf0a64e12d8320789e8d878de6bf20e0c2"
+    },
+    {
+      "path": "src-tauri/src/ollama.rs",
+      "size_bytes": 2949,
+      "sha256": "f2861c2d886447c2bca95f8b578928829a0020dc6f26983d5c99ee392bf222d0"
+    },
+    {
+      "path": "src-tauri/src/storage.rs",
+      "size_bytes": 5747,
+      "sha256": "0b22bfee6a4e8bed005c42c76868e01a644a87f0297eb27b6ba073f7f520d1b1"
+    },
+    {
+      "path": "src-tauri/src/updater_prefs.rs",
+      "size_bytes": 2731,
+      "sha256": "064a7459b76ce995f57aa4faa2e899be31e21b88a6dac029d627a767c890c98e"
+    }
+  ]
+}

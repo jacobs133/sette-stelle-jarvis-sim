@@ -233,41 +233,42 @@ class TestPerceptionAndVerificationV060(unittest.TestCase):
 
     @unittest.skipUnless(HAS_STARLETTE, "starlette non installato in questo ambiente Python (importato transitivamente da app.security.auth)")
     def test_resolve_async_invokes_async_vision_localizer(self) -> None:
-        from app.tools.computer_perception import ComputerPerceptionEngine, ScreenElement, ScreenSnapshot
+        from app.tools.computer_perception import ComputerPerceptionEngine, PerceptionSnapshot, UIElement
 
         engine = ComputerPerceptionEngine()
 
-        async def _fake_async_vision(image_bytes: bytes, query: str) -> dict[str, Any]:
-            self.assertEqual(image_bytes, b"fake-png")
+        async def _fake_async_vision(snap_obj: Any, query: str) -> dict[str, Any]:
+            self.assertEqual(snap_obj.window_title, "Test")
             self.assertIn("pulsante", query.lower())
             return {"found": True, "x": 320, "y": 180, "confidence": 0.91, "label": "Pulsante Cerca"}
 
         engine.set_async_vision_localizer(_fake_async_vision)
         self.assertTrue(engine.status()["async_vision_localizer_configured"])
 
-        snap = ScreenSnapshot(
+        snap = PerceptionSnapshot(
             snapshot_id="snap-1",
             captured_at="2026-01-01T00:00:00+00:00",
-            active_window_title="Test",
-            active_process_name="chrome.exe",
-            active_hwnd=1,
-            elements=(
-                ScreenElement(
-                    ref="e1",
+            window_title="Test",
+            process_name="chrome.exe",
+            window_hwnd=1,
+            elements=[
+                UIElement(
+                    element_id="e1",
                     name="Altro",
                     control_type="button",
                     bounds={"left": 0, "top": 0, "right": 10, "bottom": 10},
                 ),
-            ),
+            ],
         )
-        res = asyncio.run(
-            engine.resolve_async("pulsante cerca", snapshot=snap, screenshot_bytes=b"fake-png")
-        )
-        self.assertTrue(res.found)
-        self.assertEqual(res.method, "vision_localization")
-        self.assertIsNotNone(res.bounds)
-        self.assertIn("left", res.bounds or {})
-        self.assertIn("width", res.bounds or {})
+        engine._history.append(snap)
+        res = asyncio.run(engine.resolve_async("pulsante cerca"))
+        self.assertTrue(res.get("found"))
+        self.assertEqual(res.get("strategy"), "vision_localization")
+        self.assertEqual(res.get("preferred_method"), "vision_coords")
+        el = res.get("element") or {}
+        bounds = el.get("bounds") or {}
+        self.assertIn("left", bounds)
+        self.assertIn("right", bounds)
 
     def test_verify_tool_result_screen_read_honest_states(self) -> None:
         from app.services.universal_computer import verify_tool_result
@@ -368,21 +369,21 @@ class TestPlannerAndStreamHelpersV060(unittest.TestCase):
                 model_name="qwen2.5:14b",
             )
         )
-        self.assertEqual(mode, "native_tools")
+        self.assertEqual(mode, "native_tool_calls")
         self.assertEqual(seen_models, ["qwen2.5:14b"])
         self.assertEqual(len(actions), 1)
-        self.assertEqual(actions[0].tool_name, "web.search")
+        self.assertEqual(actions[0].tool, "web.search")
 
     @unittest.skipUnless(HAS_STARLETTE, "starlette non installato in questo ambiente Python (importato transitivamente da app.security.auth)")
     def test_complex_natural_request_detection(self) -> None:
-        from app.services.chat_actions import _is_complex_natural_request
+        from app.services.chat_actions import ChatActionBridge
 
         self.assertTrue(
-            _is_complex_natural_request(
+            ChatActionBridge._is_complex_natural_request(
                 "Apri Chrome, cerca il meteo di domani e confronta le temperature"
             )
         )
-        self.assertFalse(_is_complex_natural_request("che ore sono"))
+        self.assertFalse(ChatActionBridge._is_complex_natural_request("che ore sono"))
 
     @unittest.skipUnless(HAS_HTTPX, "httpx non installato in questo ambiente Python")
     def test_ollama_stream_tool_calls_accumulation(self) -> None:
@@ -403,41 +404,110 @@ class TestPlannerAndStreamHelpersV060(unittest.TestCase):
         self.assertEqual(calls[0].arguments, {"query": "meteo domani"})
         self.assertEqual(calls[0].call_id, "call_1")
 
+    @unittest.skipUnless(HAS_HTTPX, "httpx non installato in questo ambiente Python")
+    def test_ollama_stream_events_reassembles_fragmented_ndjson_tool_calls(self) -> None:
+        import httpx
+
+        from app.providers.base import GenerationRequest, ProviderMessage
+        from app.providers.ollama import OllamaProvider
+
+        ndjson_lines = [
+            json.dumps({"model": "qwen2.5:14b", "message": {"role": "assistant", "content": "", "tool_calls": [{"index": 0, "id": "tc_1", "function": {"name": "web.search", "arguments": '{"que'}}]}, "done": False}),
+            json.dumps({"model": "qwen2.5:14b", "message": {"role": "assistant", "content": "", "tool_calls": [{"index": 0, "function": {"arguments": 'ry":"meteo domani"}'}}]}, "done": False}),
+            json.dumps({"model": "qwen2.5:14b", "message": {"role": "assistant", "content": ""}, "done": True}),
+        ]
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content="\n".join(ndjson_lines).encode("utf-8"),
+                headers={"content-type": "application/x-ndjson"},
+            )
+
+        transport = httpx.MockTransport(_handler)
+        provider = OllamaProvider(
+            base_url="http://127.0.0.1:11434",
+            default_model="qwen2.5:14b",
+            transport=transport,
+        )
+
+        async def _run() -> list[Any]:
+            req = GenerationRequest(messages=[ProviderMessage(role="user", content="meteo domani")])
+            return [ev async for ev in provider.stream_events(req)]
+
+        events = asyncio.run(_run())
+        tc_events = [e for e in events if e.kind == "tool_calls"]
+        done_events = [e for e in events if e.kind == "done"]
+        self.assertEqual(len(tc_events), 1)
+        self.assertEqual(len(done_events), 1)
+        self.assertEqual(tc_events[0].tool_calls[0].name, "web.search")
+        self.assertEqual(tc_events[0].tool_calls[0].arguments, {"query": "meteo domani"})
+
 
 class TestOrchestratorAndChatContractsV060(unittest.TestCase):
     @unittest.skipUnless(HAS_STARLETTE, "starlette non installato in questo ambiente Python (importato transitivamente da app.security.auth)")
     def test_orchestrator_live_lifecycle_and_experience_guidance(self) -> None:
         from app.agents.orchestrator import TaskOrchestrator
-        from app.services.experience_store import ExperienceStore
-        from app.storage.operations import OperationsStore
+        from app.memory.experience_store import ExperienceStore
+        from app.ops_store.repository import OperationsStore
+        from app.security.audit import AuditService
+        from app.security.path_guard import PathGuard
+        from app.security.permissions import PermissionManager
+        from app.tools.engine import ToolExecutionEngine
+        from app.tools.lifecycle import KillSwitchController
 
         with tempfile.TemporaryDirectory() as tmp:
-            ops = OperationsStore(Path(tmp) / "ops.db")
-            exp = ExperienceStore(Path(tmp) / "experience.db")
-            orch = TaskOrchestrator(ops_store=ops, experience_store=exp)
+            tmp_path = Path(tmp)
+            ops = OperationsStore(data_dir=tmp_path)
+            exp = ExperienceStore(db_path=tmp_path / "experience.db")
+            audit = AuditService(ops_store=ops)
+            ks = KillSwitchController(audit=audit)
+            perm = PermissionManager(
+                ops_store=ops,
+                audit=audit,
+                path_guard=PathGuard(allowed_roots=[str(tmp_path)]),
+            )
+            registry = _build_52_tool_registry()
+            engine = ToolExecutionEngine(
+                registry=registry,
+                permission_manager=perm,
+                kill_switch=ks,
+                audit=audit,
+                ops_store=ops,
+            )
+            orch = TaskOrchestrator(
+                ops_store=ops,
+                tool_engine=engine,
+                kill_switch=ks,
+                audit=audit,
+                experience_store=exp,
+            )
 
-            live = orch.begin_live_task(goal="Apri Chrome e cerca meteo", model="qwen2.5:14b")
-            task_id = live["id"]
-            self.assertTrue(task_id)
+            task_id = orch.begin_live_task(title="Ricerca meteo", goal="Apri Chrome e cerca meteo")
+            self.assertIsNotNone(task_id)
+            assert task_id is not None
 
-            orch.record_live_step(
-                task_id=task_id,
-                step_index=1,
-                title="Esegui web.search",
+            step_id = orch.record_live_step(
+                task_id,
+                seq=1,
                 tool_name="web.search",
+                args={"query": "meteo domani"},
                 status="succeeded",
-                result={"ok": True},
-                model="qwen2.5:14b",
+                evidence="3 risultati reali ottenuti",
             )
+            self.assertIsNotNone(step_id)
             final = orch.finalize_live_task(
-                task_id=task_id,
+                task_id,
                 status="completed",
-                summary="Ricerca completata",
+                result_summary="Ricerca completata",
             )
+            self.assertIsNotNone(final)
+            assert final is not None
             self.assertEqual(final["status"], "completed")
 
-            guidance = orch.get_experience_guidance("cerca meteo", ["web.search"])
-            self.assertIsInstance(guidance, dict)
+            hints, avoided = orch.get_experience_guidance("cerca meteo", ["web.search"])
+            self.assertIsInstance(hints, str)
+            self.assertIsInstance(avoided, list)
 
     @unittest.skipUnless(HAS_PYDANTIC, "pydantic non installato in questo ambiente Python")
     def test_chat_request_images_validation(self) -> None:
@@ -457,7 +527,7 @@ class TestOrchestratorAndChatContractsV060(unittest.TestCase):
         self.assertIn("awaiting_approval", chat_src)
         self.assertIn("kill_switch", chat_src)
         self.assertIn("select_vision_model", chat_src)
-        self.assertIn("user_images = tuple(request.images or ())", chat_src)
+        self.assertIn('user_images = tuple(getattr(request, "images", None) or ())', chat_src)
         self.assertIn("images=user_images", chat_src)
         # Verifica ordine sintattico in stream_message: _decide_routing -> _run_action_bridge_with_context -> _run_native_tool_agent_loop
         stream_idx = chat_src.index("def stream_message(")
@@ -491,23 +561,194 @@ class TestOrchestratorAndChatContractsV060(unittest.TestCase):
         ):
             self.assertIn(f'"{subsystem}"', diag_src)
 
+    @unittest.skipUnless(HAS_FASTAPI and HAS_HTTPX, "fastapi/httpx non installati")
+    def test_diagnostics_full_endpoint_live_match_and_mismatch(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from app.config import Settings
+        from app.main import create_app
+        from app.security.auth import SessionAuthConfig, SessionAuthManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token = "test-v061-token-" + "a" * 32
+            settings = Settings(
+                JARVIS_DATA_DIR=tmp,
+                JARVIS_AUTH_MODE="required",
+                JARVIS_SESSION_TOKEN=token,
+                JARVIS_INSTANCE_ID="inst-v061",
+            )
+            auth = SessionAuthManager(
+                SessionAuthConfig(
+                    auth_mode="required",
+                    runtime_mode="test",
+                    configured_token=token,
+                    instance_id="inst-v061",
+                )
+            )
+            app = create_app(settings=settings, auth_manager=auth)
+            client = TestClient(app)
+            headers = {"Authorization": f"Bearer {token}"}
+
+            r_unauth = client.get("/api/v1/diagnostics/full")
+            self.assertEqual(r_unauth.status_code, 401)
+
+            r_match = client.get("/api/v1/diagnostics/full?frontend_version=0.6.1", headers=headers)
+            self.assertEqual(r_match.status_code, 200)
+            body = r_match.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["backend_version"], "0.6.1")
+            self.assertTrue(body["version_match"])
+            self.assertIn("checked_at", body)
+            self.assertIn("component_versions", body)
+            self.assertEqual(body["missing_dependencies"]["core"], [])
+            self.assertEqual(len(body["subsystems"]), 13)
+            self.assertGreater(body["tool_registry"]["total_tools"], 0)
+
+            r_mismatch = client.get("/api/v1/diagnostics/full?frontend_version=0.6.0", headers=headers)
+            self.assertEqual(r_mismatch.status_code, 200)
+            m_body = r_mismatch.json()
+            self.assertFalse(m_body["version_match"])
+            self.assertIn("version", m_body["errors"])
+
+    @unittest.skipUnless(HAS_STARLETTE and HAS_PYDANTIC, "dipendenze runtime non installate")
+    def test_chat_native_tool_loop_multiturn_discover_and_kill_switch(self) -> None:
+        from app.config import Settings
+        from app.memory.base import MemoryContext, NoOpMemoryManager
+        from app.ops_store.repository import OperationsStore
+        from app.providers.base import ProviderStreamEvent, ProviderToolCall
+        from app.schemas.chat import ChatRequest
+        from app.security.audit import AuditService
+        from app.security.path_guard import PathGuard
+        from app.security.permissions import PermissionManager
+        from app.services.chat import ChatService
+        from app.tools.engine import ToolExecutionEngine
+        from app.tools.lifecycle import KillSwitchController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ops = OperationsStore(data_dir=tmp_path)
+            audit = AuditService(ops_store=ops)
+            ks = KillSwitchController(audit=audit)
+            perm = PermissionManager(
+                ops_store=ops,
+                audit=audit,
+                path_guard=PathGuard(allowed_roots=[str(tmp_path)]),
+            )
+            registry = _build_52_tool_registry()
+            engine = ToolExecutionEngine(
+                registry=registry,
+                permission_manager=perm,
+                kill_switch=ks,
+                audit=audit,
+                ops_store=ops,
+            )
+
+            seen_messages: list[list[Any]] = []
+            turn = {"n": 0}
+
+            class _MultiTurnFakeProvider:
+                name = "fake-ollama"
+                default_model = "qwen2.5:14b"
+
+                async def show_model(self, model_name: str) -> Any:
+                    return SimpleNamespace(supports_tools=True, supports_vision=False)
+
+                def stream_events(self, gen_req: Any) -> Any:
+                    seen_messages.append(list(gen_req.messages))
+                    turn["n"] += 1
+                    current = turn["n"]
+
+                    async def _gen() -> Any:
+                        if current == 1:
+                            yield ProviderStreamEvent(
+                                kind="tool_calls",
+                                tool_calls=(
+                                    ProviderToolCall(
+                                        name="tools.discover",
+                                        arguments={"query": "ricordo memoria"},
+                                        call_id="c1",
+                                    ),
+                                ),
+                            )
+                        elif current == 2:
+                            yield ProviderStreamEvent(
+                                kind="tool_calls",
+                                tool_calls=(
+                                    ProviderToolCall(
+                                        name="memory.search",
+                                        arguments={"query": "compleanno"},
+                                        call_id="c2",
+                                    ),
+                                ),
+                            )
+                        else:
+                            yield ProviderStreamEvent(kind="text", text="Ho trovato il ricordo richiesto.")
+                        yield ProviderStreamEvent(kind="done", model="qwen2.5:14b")
+
+                    return _gen()
+
+            svc = ChatService(
+                provider=_MultiTurnFakeProvider(),  # type: ignore[arg-type]
+                settings=Settings(JARVIS_DATA_DIR=tmp),
+                memory_manager=NoOpMemoryManager(),
+            )
+            svc.attach_action_bridge(SimpleNamespace(_tool_engine=engine, _registry=registry, _ks=ks, _orchestrator=None))
+
+            req = ChatRequest(message="Cerca nei miei ricordi il compleanno")
+            mem_ctx = MemoryContext(items=())
+            block, _ctx, called = asyncio.run(
+                svc._run_native_tool_agent_loop(
+                    request=req,
+                    conversation_id="conv-v061",
+                    memory_context=mem_ctx,
+                    selected_model="qwen2.5:14b",
+                    action_context_block="",
+                    action_ctx=None,
+                )
+            )
+            self.assertTrue(called)
+            self.assertGreaterEqual(len(seen_messages), 2)
+            # Il risultato della tool discovery (memory.search) deve rientrare come ruolo tool al modello
+            roles_turn2 = [m.role for m in seen_messages[1]]
+            self.assertIn("tool", roles_turn2)
+            self.assertIn("memory.search", block)
+
+            # Kill Switch deve interrompere immediatamente il loop senza eseguire ulteriori tool
+            asyncio.run(ks.trigger(reason="test_stop", actor="user"))
+            turn_before = turn["n"]
+            _b2, _c2, called2 = asyncio.run(
+                svc._run_native_tool_agent_loop(
+                    request=req,
+                    conversation_id="conv-v061-ks",
+                    memory_context=mem_ctx,
+                    selected_model="qwen2.5:14b",
+                    action_context_block="",
+                    action_ctx=None,
+                )
+            )
+            self.assertFalse(called2)
+            self.assertEqual(turn["n"], turn_before)
+
 
 class TestVersionAndPackagingCoherenceV060(unittest.TestCase):
-    def test_version_060_is_aligned_everywhere(self) -> None:
+    def test_version_061_is_aligned_everywhere(self) -> None:
         pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "0.6.0")
+        self.assertEqual(pkg["version"], "0.6.1")
 
         tauri = json.loads((REPO_ROOT / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
-        self.assertEqual(tauri["version"], "0.6.0")
+        self.assertEqual(tauri["version"], "0.6.1")
 
         cargo = (REPO_ROOT / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
-        self.assertRegex(cargo, r'(?m)^version\s*=\s*"0\.6\.0"')
+        self.assertRegex(cargo, r'(?m)^version\s*=\s*"0\.6\.1"')
 
         pyproj = (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertRegex(pyproj, r'(?m)^version\s*=\s*"0\.6\.0"')
+        self.assertRegex(pyproj, r'(?m)^version\s*=\s*"0\.6\.1"')
 
         init_py = (BACKEND_DIR / "app" / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn('__version__ = "0.6.0"', init_py)
+        self.assertIn('__version__ = "0.6.1"', init_py)
+
+        fe_ver = (REPO_ROOT / "src" / "lib" / "jarvis" / "version.ts").read_text(encoding="utf-8")
+        self.assertIn('export const JARVIS_APP_VERSION = "0.6.1";', fe_ver)
 
         # Nessun fallback versione obsoleto nei file UI principali
         for rel in (
@@ -518,7 +759,7 @@ class TestVersionAndPackagingCoherenceV060(unittest.TestCase):
             "src/components/jarvis/diagnostics-panel.tsx",
         ):
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertIsNone(re.search(r"0\.5\.[123]", txt), f"Versione obsoleta residua in {rel}")
+            self.assertIsNone(re.search(r"0\.5\.[123]|0\.6\.0", txt), f"Versione obsoleta residua in {rel}")
 
         # Verifica che gli URL openWakeWord in installer.py NON siano stati alterati
         installer = (BACKEND_DIR / "app" / "voice" / "providers" / "installer.py").read_text(encoding="utf-8")
@@ -530,14 +771,19 @@ class TestVersionAndPackagingCoherenceV060(unittest.TestCase):
             self.assertIn(dep, pyproj)
 
         spec = (BACKEND_DIR / "packaging" / "jarvis_backend.spec").read_text(encoding="utf-8")
-        for mod in ('"mss"', '"PIL"', '"pytesseract"', '"playwright"'):
+        for mod in ('"certifi"', '"mss"', '"PIL"', '"pytesseract"', '"playwright"', '"ctypes.wintypes"'):
             self.assertIn(mod, spec)
 
         wf = (REPO_ROOT / ".github" / "workflows" / "windows-release.yml").read_text(encoding="utf-8")
-        self.assertIn("./backend[desktop,voice,vision,browser]", wf)
+        self.assertIn("./backend[desktop,voice,vision,browser,dev]", wf)
         self.assertIn("$resp.backend_version -eq $expectedVersion", wf)
+        self.assertIn("/api/v1/diagnostics/full", wf)
+        self.assertIn("v0.6.1", wf)
         self.assertIn("TAURI_UPDATER_PUBLIC_KEY", wf)
         self.assertIn("TAURI_SIGNING_PRIVATE_KEY", wf)
+
+        ps_verify = (REPO_ROOT / "scripts" / "verify-windows-runtime.ps1").read_text(encoding="utf-8")
+        self.assertIn("/api/v1/diagnostics/full", ps_verify)
 
         bat = (REPO_ROOT / "avvia-jarvis.bat").read_text(encoding="utf-8")
         self.assertIn("/api/v1/health", bat)

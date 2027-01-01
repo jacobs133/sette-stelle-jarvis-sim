@@ -4,17 +4,8 @@ import { useJarvis } from "@/lib/jarvis/store";
 import { isTauriDesktop } from "@/lib/jarvis/tauri-platform";
 
 export function DesktopStatusBanner() {
-  const { desktopStatus, restartBackend, refreshOllama } = useJarvis();
+  const { desktopStatus, restartBackend, refreshOllama, versionMismatch } = useJarvis();
   const [busy, setBusy] = useState(false);
-
-  if (!isTauriDesktop() || !desktopStatus) return null;
-
-  const isStarting =
-    desktopStatus.backendState === "starting" || desktopStatus.backendState === "restarting";
-  const isBackendError = desktopStatus.backendState === "error";
-  const isOllamaMissing = desktopStatus.backendState === "ready" && !desktopStatus.ollama.available;
-
-  if (!isStarting && !isBackendError && !isOllamaMissing) return null;
 
   const handleRestart = async () => {
     setBusy(true);
@@ -24,6 +15,43 @@ export function DesktopStatusBanner() {
       setBusy(false);
     }
   };
+
+  if (versionMismatch) {
+    return (
+      <div
+        role="alert"
+        className="mx-6 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/50 bg-red-950/45 px-4 py-2.5 text-sm text-red-100"
+      >
+        <div className="flex items-start gap-2.5">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0 text-red-400" />
+          <div>
+            <strong>Incompatibilità versione frontend/backend.</strong>{" "}
+            <span>{versionMismatch.message}</span>
+          </div>
+        </div>
+        {isTauriDesktop() && (
+          <button
+            type="button"
+            onClick={handleRestart}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-md border border-red-400/40 bg-red-900/40 px-3 py-1.5 text-xs font-medium text-red-50 transition-colors hover:bg-red-800/50 disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={busy ? "animate-spin" : ""} />
+            Riavvia backend
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (!isTauriDesktop() || !desktopStatus) return null;
+
+  const isStarting =
+    desktopStatus.backendState === "starting" || desktopStatus.backendState === "restarting";
+  const isBackendError = desktopStatus.backendState === "error";
+  const isOllamaMissing = desktopStatus.backendState === "ready" && !desktopStatus.ollama.available;
+
+  if (!isStarting && !isBackendError && !isOllamaMissing) return null;
 
   const handleCheckOllama = async () => {
     setBusy(true);

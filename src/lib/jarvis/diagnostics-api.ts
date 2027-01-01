@@ -121,6 +121,66 @@ export async function fetchDiagnosticsHealthSummary(
   return requestJson(endpoint, "/api/v1/diagnostics/health-summary");
 }
 
+export interface FullDiagnosticsSubsystemDto {
+  implemented: boolean;
+  loaded: boolean;
+  available: boolean;
+  tested: boolean;
+  operationally_verified: boolean;
+  error?: string | null;
+  missing_deps?: string[];
+  details?: Record<string, unknown>;
+}
+
+export interface FullDiagnosticsReportDto {
+  ok: boolean;
+  checked_at: string;
+  timestamp: string;
+  version: string;
+  backend_version: string;
+  frontend_version: string | null;
+  version_match: boolean | null;
+  version_mismatch_detail: string | null;
+  platform: string;
+  component_versions: Record<string, string | null>;
+  missing_dependencies: {
+    core: string[];
+    optional: string[];
+  };
+  errors: Record<string, string>;
+  ollama: {
+    available: boolean;
+    endpoint: string;
+    installed_models: string[];
+    tool_calling_models: string[];
+    error: string | null;
+  };
+  tool_registry: {
+    loaded: boolean;
+    total_tools: number;
+    domains: Record<string, number>;
+    alphabetical_truncation: boolean;
+  };
+  task_orchestrator: {
+    loaded: boolean;
+    live_lifecycle_wired: boolean;
+    active_tasks_count: number | null;
+    experience_store_attached: boolean;
+  };
+  subsystems: Record<string, FullDiagnosticsSubsystemDto>;
+  non_verified_reason_note: string;
+}
+
+export async function fetchDiagnosticsFullReport(
+  endpoint: string,
+  frontendVersion?: string,
+): Promise<FullDiagnosticsReportDto> {
+  const q = new URLSearchParams();
+  if (frontendVersion) q.set("frontend_version", frontendVersion);
+  const qs = q.toString();
+  return requestJson(endpoint, `/api/v1/diagnostics/full${qs ? `?${qs}` : ""}`);
+}
+
 export async function fetchBrowserCdpStatus(endpoint: string): Promise<CdpStatusDto> {
   return requestJson(endpoint, "/api/v1/web/browser/cdp/status");
 }

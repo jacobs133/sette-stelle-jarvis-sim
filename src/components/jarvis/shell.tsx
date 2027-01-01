@@ -24,6 +24,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import { useJarvis } from "@/lib/jarvis/store";
 import { computeTaskProgress, countActiveAgents } from "@/lib/jarvis/activity";
+import { JARVIS_APP_VERSION } from "@/lib/jarvis/version";
 import { DesktopStatusBanner } from "./desktop-status-banner";
 import { UpdaterBanner } from "./updater-banner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
@@ -138,7 +139,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <Settings size={15} />
           </div>
           <div className="sidebar-version">
-            <span>JARVIS v{desktopStatus?.appVersion ?? "0.6.0"}</span>
+            <span>JARVIS v{desktopStatus?.appVersion ?? JARVIS_APP_VERSION}</span>
             <span>{desktopStatus ? "DESKTOP" : "FRONTEND"}</span>
           </div>
         </div>
@@ -247,7 +248,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <span>
             LOCAL-FIRST <span className="tiny-dot">•</span>{" "}
             {desktopStatus ? "DESKTOP WINDOWS" : "FRONTEND WEB"} <span className="tiny-dot">•</span>{" "}
-            v{desktopStatus?.appVersion ?? "0.6.0"}
+            v{desktopStatus?.appVersion ?? JARVIS_APP_VERSION}
           </span>
         </footer>
       </div>

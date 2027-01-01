@@ -25,6 +25,7 @@ import {
   type StrategyDecisionDto,
 } from "@/lib/jarvis/autonomy-api";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { JARVIS_APP_VERSION } from "@/lib/jarvis/version";
 import { PageHeading, Panel, Badge } from "./shared";
 
 const STRATEGY_LABELS: Record<string, string> = {
@@ -136,7 +137,7 @@ export function AgentsPage() {
   return (
     <div className="page">
       <PageHeading
-        eyebrow="INTELLIGENZA MODULARE · v0.6.0"
+        eyebrow={`INTELLIGENZA MODULARE · v${JARVIS_APP_VERSION}`}
         title="Agent Center"
         description="Sette specialisti locali coordinati automaticamente da JARVIS con allowlist tool rigide, Model Router dinamico e collaborazione tracciata."
         action={

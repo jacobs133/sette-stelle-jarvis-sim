@@ -16,15 +16,18 @@ import {
   connectBrowserCdp,
   disconnectBrowserCdp,
   fetchBrowserCdpStatus,
+  fetchDiagnosticsFullReport,
   fetchDiagnosticsHealthSummary,
   fetchDiagnosticsTraceDetail,
   fetchDiagnosticsTraces,
   type CdpStatusDto,
   type DiagnosticsHealthSummaryDto,
+  type FullDiagnosticsReportDto,
   type TraceDetailDto,
   type TraceStatsDto,
   type TraceSummaryDto,
 } from "@/lib/jarvis/diagnostics-api";
+import { JARVIS_APP_VERSION } from "@/lib/jarvis/version";
 import { Badge, Panel } from "./shared";
 
 function statusTone(status: string): "success" | "amber" | "default" {
@@ -52,12 +55,15 @@ function fmtTime(iso: string): string {
 }
 
 export function DiagnosticsPanel() {
-  const { settings, backendSessionReady } = useJarvis();
+  const { settings, backendSessionReady, desktopStatus } = useJarvis();
   const canQuery = settings.adapter === "http" && !settings.offline && backendSessionReady;
+  const frontendVersion = desktopStatus?.appVersion ?? JARVIS_APP_VERSION;
 
   const [traces, setTraces] = useState<TraceSummaryDto[]>([]);
   const [stats, setStats] = useState<TraceStatsDto | null>(null);
   const [health, setHealth] = useState<DiagnosticsHealthSummaryDto | null>(null);
+  const [fullReport, setFullReport] = useState<FullDiagnosticsReportDto | null>(null);
+  const [fullLoading, setFullLoading] = useState(false);
   const [cdp, setCdp] = useState<CdpStatusDto | null>(null);
   const [filterMode, setFilterMode] = useState<"all" | "errors">("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -66,6 +72,20 @@ export function DiagnosticsPanel() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [cdpUrl, setCdpUrl] = useState("http://127.0.0.1:9222");
   const [cdpMessage, setCdpMessage] = useState<string | null>(null);
+
+  const runFullDiagnostics = useCallback(async () => {
+    if (!canQuery) return;
+    setFullLoading(true);
+    setErrorMsg(null);
+    try {
+      const report = await fetchDiagnosticsFullReport(settings.endpoint, frontendVersion);
+      setFullReport(report);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Errore esecuzione diagnostica completa.");
+    } finally {
+      setFullLoading(false);
+    }
+  }, [canQuery, frontendVersion, settings.endpoint]);
 
   const refresh = useCallback(async () => {
     if (!canQuery) return;
@@ -156,7 +176,7 @@ export function DiagnosticsPanel() {
   const browserMode = String(cdp?.browser_mode ?? health?.browser?.browser_mode ?? "none");
 
   return (
-    <Panel title="Diagnostica & Tracing Esecutivo (v0.6.0)">
+    <Panel title={`Diagnostica & Tracing Esecutivo (v${frontendVersion})`}>
       {!canQuery ? (
         <div className="empty-state">
           Collega il backend locale per ispezionare tracce strutturate, stato vision e collegamento
@@ -250,6 +270,115 @@ export function DiagnosticsPanel() {
               </div>
             </div>
             {cdpMessage && <p className="muted mt-2">{cdpMessage}</p>}
+          </div>
+
+          <div className="rounded-md border border-border/60 bg-background/30 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <strong>Diagnostica operativa completa (13 sottosistemi · 5 livelli)</strong>
+                <p className="muted mt-0.5">
+                  {fullReport
+                    ? `Ultimo controllo: ${fmtTime(fullReport.checked_at)} · Backend v${fullReport.backend_version} · Frontend v${fullReport.frontend_version ?? frontendVersion}`
+                    : "Verifica reale di Ollama, modelli, Tool Registry, dipendenze, compatibilità versioni e sottosistemi."}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="button primary"
+                disabled={fullLoading}
+                onClick={() => void runFullDiagnostics()}
+              >
+                <RefreshCw size={13} className={fullLoading ? "animate-spin" : ""} /> Esegui
+                diagnostica completa
+              </button>
+            </div>
+
+            {fullReport && (
+              <div className="mt-3 space-y-3">
+                {fullReport.version_match === false && (
+                  <div className="demo-notice">
+                    {fullReport.version_mismatch_detail ??
+                      `Disallineamento versione: backend v${fullReport.backend_version} vs frontend v${fullReport.frontend_version}.`}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2">
+                  <Badge tone={fullReport.version_match === false ? "amber" : "success"}>
+                    Versioni:{" "}
+                    {fullReport.version_match === false
+                      ? `MISMATCH (be v${fullReport.backend_version} / fe v${fullReport.frontend_version})`
+                      : `OK v${fullReport.backend_version}`}
+                  </Badge>
+                  <Badge tone={fullReport.ollama.available ? "success" : "amber"}>
+                    Ollama:{" "}
+                    {fullReport.ollama.available
+                      ? `attivo (${fullReport.ollama.installed_models.length} modelli)`
+                      : "non raggiungibile"}
+                  </Badge>
+                  <Badge tone={fullReport.tool_registry.total_tools > 0 ? "success" : "amber"}>
+                    Tool Registry: {fullReport.tool_registry.total_tools} tool
+                  </Badge>
+                  <Badge tone={fullReport.task_orchestrator.loaded ? "success" : "amber"}>
+                    Orchestrator:{" "}
+                    {fullReport.task_orchestrator.loaded
+                      ? `${fullReport.task_orchestrator.active_tasks_count ?? 0} task attivi`
+                      : "assente"}
+                  </Badge>
+                  {fullReport.missing_dependencies.core.length > 0 && (
+                    <Badge tone="amber">
+                      Core mancanti: {fullReport.missing_dependencies.core.join(", ")}
+                    </Badge>
+                  )}
+                  {fullReport.missing_dependencies.optional.length > 0 && (
+                    <Badge tone="default">
+                      Opzionali mancanti: {fullReport.missing_dependencies.optional.join(", ")}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-[11px]">
+                    <thead>
+                      <tr className="border-b border-border/50 text-muted-foreground">
+                        <th className="py-1 pr-2">Sottosistema</th>
+                        <th className="px-2 py-1">Impl.</th>
+                        <th className="px-2 py-1">Caric.</th>
+                        <th className="px-2 py-1">Disp.</th>
+                        <th className="px-2 py-1">Test.</th>
+                        <th className="px-2 py-1">Verif.</th>
+                        <th className="py-1 pl-2">Note / errori</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {Object.entries(fullReport.subsystems).map(([name, info]) => (
+                        <tr key={name} className="border-b border-border/30">
+                          <td className="py-1 pr-2 font-mono">{name}</td>
+                          <td className="px-2 py-1">{info.implemented ? "✓" : "—"}</td>
+                          <td className="px-2 py-1">{info.loaded ? "✓" : "—"}</td>
+                          <td className="px-2 py-1">{info.available ? "✓" : "—"}</td>
+                          <td className="px-2 py-1">{info.tested ? "✓" : "—"}</td>
+                          <td className="px-2 py-1">{info.operationally_verified ? "✓" : "—"}</td>
+                          <td className="muted py-1 pl-2">
+                            {info.error ||
+                              (info.missing_deps && info.missing_deps.length > 0
+                                ? `Mancanti: ${info.missing_deps.join(", ")}`
+                                : "ok")}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="muted text-[11px]">
+                  <strong>Componenti:</strong>{" "}
+                  {Object.entries(fullReport.component_versions)
+                    .map(([k, v]) => `${k}=${v ?? "mancante"}`)
+                    .join(" · ")}
+                </div>
+                <p className="muted text-[11px]">{fullReport.non_verified_reason_note}</p>
+              </div>
+            )}
           </div>
 
           {errorMsg && <div className="demo-notice">{errorMsg}</div>}

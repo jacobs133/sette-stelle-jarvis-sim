@@ -348,12 +348,23 @@ class ToolRegistry:
         if not q_tokens:
             return self._rank_items(items, query, (dom_filter,) if dom_filter else None, None)[: max(1, min(limit, 52))]
 
-        scored: list[tuple[int, str, dict[str, Any]]] = []
+        scored: list[tuple[float, str, dict[str, Any]]] = []
         for item in items:
             blob = f"{item.get('name', '')} {item.get('domain', '')} {item.get('title', '')} {item.get('description', '')}"
-            hits = len(q_tokens & _tokenize(blob))
-            if hits > 0 or (query.strip().lower() in blob.lower()):
-                scored.append((-max(hits, 1), str(item.get("name") or ""), item))
+            blob_low = blob.lower()
+            item_tokens = _tokenize(blob)
+            exact_hits = len(q_tokens & item_tokens)
+            stem_hits = 0
+            for qt in q_tokens:
+                if qt in item_tokens:
+                    continue
+                if len(qt) >= 5:
+                    prefix = qt[:5]
+                    if any(it.startswith(prefix) for it in item_tokens if len(it) >= 5):
+                        stem_hits += 1
+            score = exact_hits * 2.0 + stem_hits * 1.2
+            if score > 0 or (query.strip().lower() in blob_low):
+                scored.append((-max(score, 0.5), str(item.get("name") or ""), item))
         scored.sort(key=lambda t: (t[0], t[1]))
         return [entry[2] for entry in scored[: max(1, min(limit, 52))]]
 

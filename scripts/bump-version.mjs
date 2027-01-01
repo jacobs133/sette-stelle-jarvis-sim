@@ -30,5 +30,10 @@ updateJson("src-tauri/tauri.conf.json");
 updateRegex("src-tauri/Cargo.toml", /^version = "[^"]+"/m, `version = "${rawVersion}"`);
 updateRegex("backend/pyproject.toml", /^version = "[^"]+"/m, `version = "${rawVersion}"`);
 updateRegex("backend/app/__init__.py", /^__version__ = "[^"]+"/m, `__version__ = "${rawVersion}"`);
+updateRegex(
+  "src/lib/jarvis/version.ts",
+  /^export const JARVIS_APP_VERSION = "[^"]+";/m,
+  `export const JARVIS_APP_VERSION = "${rawVersion}";`,
+);
 
 console.log(`Versione coerente impostata ovunque su v${rawVersion}.`);

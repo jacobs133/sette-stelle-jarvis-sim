@@ -771,7 +771,7 @@ class ChatService:
             context_mode = "windowed"
 
         messages.extend(selected_history)
-        user_images = tuple(request.images or ())
+        user_images = tuple(getattr(request, "images", None) or ())
         messages.append(ProviderMessage(role="user", content=effective_user_message, images=user_images))
         effective_model = (
             selected_model
@@ -826,7 +826,7 @@ class ChatService:
             return decision, [decision.selected_model]
 
         # Se la chat allega immagini reali, assicura la selezione di un modello multimodale locale.
-        if request.images and hasattr(self._router, "select_vision_model"):
+        if getattr(request, "images", None) and hasattr(self._router, "select_vision_model"):
             try:
                 vis_model, vis_reason = await self._router.select_vision_model(preferred_model=request.model)
                 if vis_model:
